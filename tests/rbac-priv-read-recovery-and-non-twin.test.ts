@@ -121,12 +121,8 @@ const planOf = (step: TraceStep, mode: TracePlan['mode']): TracePlan => ({
   anonKeepsMutation: false,
   mode,
   witnessMode: 'rbac_setup_free',
-  baselineRead: null,
-  secondaryFk: null,
   hopCredentialBindings: [],
   seedSlots: new Map(),
-  anchor: null,
-  factorySeed: null,
   auxCredMints: [],
   stepCredBindings: new Map(),
 })

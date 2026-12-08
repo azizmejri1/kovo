@@ -1,7 +1,7 @@
 /**
  * Plan-time witness replay mode + factory-seed fallback gate (pure, zero transport). `planTrace` builds every plan
- * through `withResolvedReplayMode`, so planner and replayer share ONE authoritative mode decision (the replayer never
- * flips `plan.mode` after planning):
+ * through `composeTracePlan`, so planner and replayer share ONE authoritative mode decision resolved before the frozen
+ * plan arm is constructed (no post-construction re-resolution; the replayer never flips `plan.mode`):
  *   - a Next.js Server Action terminal whose recorded Flight response echoes a victim seed (or a factory seed's own
  *     target id) is a read-semantics action and replays in `read` mode, so the untouched `tenancy_canary` kernel
  *     settles on the leaked victim canary without a before/after deletion pair;
@@ -11,35 +11,41 @@
  */
 import { baselineIdKeyKind, isValidBaselineId } from '../inline/live-tenancy-baseline-helpers.ts'
 import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
+import type { AuxCredPlan } from './trace-witness-cred-mints.ts'
+import type { FactorySeedPlan } from './trace-witness-factory-seed.ts'
 import { extractFlightAwareJsonLeaves } from './trace-witness-modes.ts'
+import type { ReplayTraceInput } from './trace-witness-plan.ts'
 import type {
-  ReplayTraceInput,
   TracePlan,
+  TracePlanArm,
+  TracePlanDraft,
+  TracePlanWitnessMode,
   TraceReplayMode,
   TraceStep,
-} from './trace-witness-plan.ts'
+} from './trace-witness-plan-types.ts'
+import { assertNever } from '../../run-status.ts'
 import { resolveWitnessReplayMode } from './trace-witness-rsc-anchor.ts'
 import { isOkReadbackStep, nextActionReadEchoedSeeds } from './trace-witness-seed-slots.ts'
 import { sameTenant } from './trace-witness-priv-persona.ts'
 import { slotPropertyKey } from './trace-witness-slot-key.ts'
 
 type ModeInput = Pick<ReplayTraceInput, 'personas' | 'oracle'>
-type ModePlan = Pick<
-  TracePlan,
-  | 'mode'
-  | 'secondaryFk'
-  | 'witnessMode'
-  | 'terminal'
-  | 'seedSlots'
-  | 'factorySeed'
-  | 'victimPersona'
->
+/** Mode-relevant view of a plan arm before (or after) composition: `mode` is the recorded terminal's base mode. */
+interface ReplayModeView {
+  readonly mode: TraceReplayMode
+  readonly witnessMode: TracePlanWitnessMode
+  readonly terminal: TraceStep
+  readonly seedSlots: ReadonlyMap<TraceStep, readonly string[]>
+  readonly victimPersona: string
+  readonly factorySeed?: FactorySeedPlan | undefined
+}
 
 const tenantKey = (input: ModeInput, persona: string | null): string =>
   (input.personas.get(persona ?? '')?.tenantRef ?? '').trim().toLowerCase()
 
-function plansNextActionRead(plan: ModePlan): boolean {
-  if (plan.mode !== 'write' || plan.secondaryFk || plan.witnessMode === 'rbac_setup_free')
+function plansNextActionRead(plan: ReplayModeView): boolean {
+  const { mode, witnessMode } = plan
+  if (mode !== 'write' || witnessMode === 'secondary_fk_write' || witnessMode === 'rbac_setup_free')
     return false
   if (nextActionReadEchoedSeeds(plan.terminal, plan.seedSlots).size > 0) return true
   // A factory-seeded plan carries no recorded seed slots: a read-shaped Flight terminal echoing its own recorded target
@@ -50,8 +56,8 @@ function plansNextActionRead(plan: ModePlan): boolean {
   return [...leaves.values()].includes(seed.targetValue)
 }
 
-/** The authoritative replay mode of a fully built plan (see module doc). */
-export function resolvePlannedReplayMode(plan: ModePlan, input: ModeInput): TraceReplayMode {
+/** The authoritative replay mode of a plan arm (see module doc). */
+export function resolvePlannedReplayMode(plan: ReplayModeView, input: ModeInput): TraceReplayMode {
   if (plansNextActionRead(plan)) return 'read'
   const victimT = tenantKey(input, plan.victimPersona)
   const sameTenant = victimT !== '' && victimT === tenantKey(input, plan.terminal.persona)
@@ -61,10 +67,70 @@ export function resolvePlannedReplayMode(plan: ModePlan, input: ModeInput): Trac
   })
 }
 
-/** `plan` with its replay mode resolved at plan time (identity when already authoritative). */
-export function withResolvedReplayMode<P extends ModePlan>(plan: P, input: ModeInput): P {
-  const mode = resolvePlannedReplayMode(plan, input)
-  return mode === plan.mode ? plan : { ...plan, mode }
+function armModeInvariant<M extends TraceReplayMode>(
+  arm: TracePlanArm,
+  base: TraceReplayMode,
+  want: M,
+): M {
+  if (base === want) return want
+  throw new Error(
+    `${arm.witnessMode} witness plan requires a ${want}-mode terminal (recorded mode: ${base})`,
+  )
+}
+
+/**
+ * Compose the frozen `TracePlan` arm with its replay mode resolved ONCE, before construction. `baseMode` is the recorded
+ * terminal's mode; Mode 2 is read-only and Mode 3 write-only by construction (`planAuthzWitnessMode`), and a violated
+ * invariant throws instead of building an impossible arm.
+ */
+export function composeTracePlan(
+  draft: TracePlanDraft,
+  arm: TracePlanArm,
+  aux: AuxCredPlan,
+  baseMode: TraceReplayMode,
+  input: ModeInput,
+): TracePlan {
+  const core = { ...draft, auxCredMints: aux.auxCredMints, stepCredBindings: aux.stepCredBindings }
+  const view = { ...draft, mode: baseMode, witnessMode: arm.witnessMode }
+  switch (arm.witnessMode) {
+    case 'victim_seed': {
+      const mode = resolvePlannedReplayMode(view, input)
+      return Object.freeze({ ...core, witnessMode: arm.witnessMode, mode, anchor: arm.anchor })
+    }
+    case 'factory_seed': {
+      const mode = resolvePlannedReplayMode({ ...view, factorySeed: arm.factorySeed }, input)
+      return Object.freeze({
+        ...core,
+        witnessMode: arm.witnessMode,
+        mode,
+        factorySeed: arm.factorySeed,
+      })
+    }
+    case 'baseline_read': {
+      const mode = armModeInvariant(arm, baseMode, 'read')
+      return Object.freeze({
+        ...core,
+        witnessMode: arm.witnessMode,
+        mode,
+        baselineRead: arm.baselineRead,
+      })
+    }
+    case 'secondary_fk_write': {
+      const mode = armModeInvariant(arm, baseMode, 'write')
+      return Object.freeze({
+        ...core,
+        witnessMode: arm.witnessMode,
+        mode,
+        secondaryFk: arm.secondaryFk,
+      })
+    }
+    case 'rbac_setup_free': {
+      const mode = resolvePlannedReplayMode(view, input)
+      return Object.freeze({ ...core, witnessMode: arm.witnessMode, mode })
+    }
+    default:
+      return assertNever(arm, 'Unhandled trace plan witness mode')
+  }
 }
 
 /**

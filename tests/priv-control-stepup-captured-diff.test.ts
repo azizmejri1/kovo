@@ -463,12 +463,8 @@ test('sendPrivilegedControl isolates non-delete one-shot REST mutations via RunE
     anonKeepsMutation: false,
     mode: 'write',
     witnessMode: 'rbac_setup_free',
-    baselineRead: null,
-    secondaryFk: null,
     hopCredentialBindings: [],
     seedSlots: new Map(),
-    anchor: null,
-    factorySeed: null,
     auxCredMints: [],
     stepCredBindings: new Map(),
   }

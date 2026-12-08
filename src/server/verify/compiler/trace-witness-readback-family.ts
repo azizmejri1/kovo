@@ -52,7 +52,7 @@ export interface FamilyReadContext {
   readonly victimPersona: string
   readonly responseValues: (s: TraceStep) => ReadonlySet<string>
   readonly created: readonly string[]
-  readonly onTruncated?: LeafTruncationSink
+  readonly onTruncated?: LeafTruncationSink | undefined
 }
 
 // kovo-cap: render:shortest trailing identifier token that can bind a GraphQL family alone (`id` / `by` never do)

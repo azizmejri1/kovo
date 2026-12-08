@@ -12,6 +12,8 @@
  *   - `DynamicRetestVerdict` (`src/domain.ts`)
  *   - `FindingDisposition` (`src/findings-view.ts`)
  *   - `RunStatusCategory` (`src/server/run-status.ts`)
+ *   - `TracePlanWitnessMode` (`src/server/verify/compiler/trace-witness-plan-types.ts`, the `TracePlan` arm key)
+ *   - `AuthzWitnessMode` (`src/server/verify/compiler/trace-witness-modes.ts`, the reported witness mode)
  *
  * Any `switch` statement whose string-literal `case` clauses target one of these guarded
  * unions must:
@@ -154,6 +156,8 @@ export function loadDefaultGuardedUnions(rootDir: string): GuardedUnionSpec[] {
   const replayVerifierPath = join(rootDir, ...replayVerifierRel.split('/'))
   const findingsViewPath = join(rootDir, 'src', 'findings-view.ts')
   const runStatusPath = join(rootDir, 'src', 'server', 'run-status.ts')
+  const tracePlanTypesRel = 'src/server/verify/compiler/trace-witness-plan-types.ts'
+  const witnessModesRel = 'src/server/verify/compiler/trace-witness-modes.ts'
 
   const specs: GuardedUnionSpec[] = []
   const add = (name: string, relPath: string, members: string[]) => {
@@ -180,6 +184,10 @@ export function loadDefaultGuardedUnions(rootDir: string): GuardedUnionSpec[] {
   }
   if (existsSync(runStatusPath)) {
     add('RunStatusCategory', 'src/server/run-status.ts', parseStringUnionFromFile(runStatusPath, 'RunStatusCategory'))
+  }
+  for (const [name, rel] of [['TracePlanWitnessMode', tracePlanTypesRel], ['AuthzWitnessMode', witnessModesRel]] as const) {
+    const abs = join(rootDir, ...rel.split('/'))
+    if (existsSync(abs)) add(name, rel, parseStringUnionFromFile(abs, name))
   }
 
   return specs
@@ -246,6 +254,8 @@ function matchGuardedUnion(
     { re: /retest/, name: 'RetestVerdict' },
     { re: /verdict/, name: 'ReplayVerdict' },
     { re: /finding/, name: 'FindingStatus' },
+    { re: /plan|arm/, name: 'TracePlanWitnessMode' },
+    { re: /witnessmode/, name: 'AuthzWitnessMode' },
   ]
   for (const { re, name } of hintOrder) {
     if (re.test(lowerExpr)) {
