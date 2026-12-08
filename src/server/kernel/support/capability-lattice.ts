@@ -15,6 +15,7 @@ import {
   detectShareOrGrantSignals, hasPublicAccessVeto, hasReflectionInRequest, isHttp2xx, isHttpAuthDenied,
 } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange, FactPredicateOutcome } from '../fact-graph/types.ts'
+import { collectLeaves, leafPaths, recordPeers, recordReportsRole } from './json-leaves.ts'
 import { credentialSecrets, nonCredHeadersMatch } from './request-credentials.ts'
 import { foldOutcome } from './typed-outcome.ts'
 
@@ -212,19 +213,6 @@ export function assessCapabilityDominance(lattice: CapabilityLattice, tenant: st
 const uniqueById = (facts: readonly CapabilityFact[], id: string): CapabilityFact | null => {
   const hits = facts.filter(f => f.exchangeId === id)
   return hits.length === 1 ? hits[0]! : null
-}
-
-/** Case-folded string / number leaves keyed by unambiguous JSON path (array index bare, object key quoted). */
-function leafPaths(node: unknown, out = new Map<string, string>(), at = '', depth = 0): Map<string, string> {
-  if (depth > MAX_VALUE_DEPTH) return out
-  if (Array.isArray(node) || isRec(node)) {
-    for (const [k, v] of Object.entries(node)) leafPaths(v, out, `${at}.${Array.isArray(node) ? k : JSON.stringify(k)}`, depth + 1)
-  } else if (typeof node === 'string' || typeof node === 'number') out.set(at, norm(String(node)))
-  return out
-}
-function collectLeaves(node: unknown, out = new Set<string>()): Set<string> {
-  for (const v of leafPaths(node).values()) out.add(v)
-  return out
 }
 
 /** Case-folded whole path segments, query values and request leaves of `f`. */
@@ -432,21 +420,29 @@ function causalWindowTainted(i: CausalEscalationBase, isMember: (f: FactExchange
 }
 
 /**
- * Observed role change (`[r0, r1, rp]` or null): on one response slot `P` where a privileged read `rp` reports its own
- * role before `pf`, the member's byte-identical read moves from its own role (`r0`, member session, before `pf`) to a
- * role above it that `pf` names (`r1`, after `pf`, member or minted key).
+ * Observed role change in tenant `t` (`[r0, r1, rp]` or null) on one slot `P` whose record a sibling leaf binds to `t`
+ * in all three reads (never a bare index): privileged `rp` reports its own role before `pf`; the member's byte-identical
+ * read moves from its own role (`r0`, session, before `pf`) to a `pf`-named role above it (`r1`, after `pf`, member or
+ * key). A member read after `pf` still reporting the base role on a `t` record (list shift, switched workspace) fails.
  */
 function observedRoleChange(i: MintedCapabilityEscalationInput, memberish: (f: FactExchange) => boolean): FactExchange[] | null {
   const { pf } = i, s = pf.fact.seq, t = norm(i.tenant), named = reqTokens(pf.fact)
-  const reads = i.graph.exchanges.filter(f => f.isReadOperation && isGateSuccess(f)).map(f => [f, leafPaths(f.responseJson)] as const)
+  const view = (f: FactExchange) => { const ups = new Map<string, string>(); return [f, leafPaths(f.responseJson, ups), ups] as const }
+  const reads = i.graph.exchanges.filter(f => f.isReadOperation && isGateSuccess(f)).map(view)
   const own = (f: FactExchange, at: ReadonlyMap<string, string>, p: string): boolean => Boolean(f.role) && at.get(p) === f.role
-  for (const [r1, after] of reads) {
+  for (const [r1, after, ups] of reads) {
     if (r1.seq <= s || !memberish(r1) || i.arm(r1).anon || norm(r1.tenant) !== t) continue
     for (const [p, v] of after) {
       if (!named.has(v) || !i.grantsRole(v)) continue
-      const r0 = reads.find(([f, at]) => f.seq < s && sameGate(f, r1) && isMemberArm(i.arm(f), pf, t) && own(f, at, p))
-      const rp = reads.find(([f, at]) => f.seq < s && sameGate(f, r1) && isPrivilegedArm(i.arm(f), pf, t) && own(f, at, p))
-      if (r0 && rp) return [r0[0], r1, rp[0]]
+      const qs = recordPeers(after, ups, p, t)
+      const ok = (f: FactExchange, at: ReadonlyMap<string, string>): boolean =>
+        f.seq < s && sameGate(f, r1) && own(f, at, p) && qs.some(q => at.get(q) === t)
+      const r0 = reads.find(([f, at]) => ok(f, at) && isMemberArm(i.arm(f), pf, t))
+      const rp = reads.find(([f, at]) => ok(f, at) && isPrivilegedArm(i.arm(f), pf, t))
+      if (!r0 || !rp) continue
+      const key = p.slice((ups.get(p) ?? '').length), base = r0[1].get(p) ?? ''
+      const later = i.graph.exchanges.filter(f => f.seq > s && f.isReadOperation && memberish(f)).map(view)
+      return later.some(([, at, u]) => recordReportsRole(at, u, key, base, t)) ? null : [r0[0], r1, rp[0]]
     }
   }
   return null

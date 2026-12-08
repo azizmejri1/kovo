@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 101,
-    "totalBytes": 2911826,
+    "manifestFiles": 102,
+    "totalBytes": 2914098,
     "over35KB": 11,
     "over160CharLines": 477,
     "is2xxCopies": 0,
@@ -463,7 +463,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/support/capability-lattice.ts": {
-      "bytes": 35652,
+      "bytes": 35732,
       "longLines": 0,
       "maxLineLength": 153,
       "is2xxCopies": 0,
@@ -473,6 +473,13 @@
       "bytes": 22954,
       "longLines": 12,
       "maxLineLength": 370,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/support/json-leaves.ts": {
+      "bytes": 2192,
+      "longLines": 0,
+      "maxLineLength": 140,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },

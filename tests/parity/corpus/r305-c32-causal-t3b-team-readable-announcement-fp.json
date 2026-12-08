@@ -8,6 +8,7 @@
       "src/server/kernel/oracles/intra-tenant-rbac.ts",
       "src/server/kernel/oracles/intra-tenant-rbac-premises.ts",
       "src/server/kernel/support/capability-lattice.ts",
+      "src/server/kernel/support/json-leaves.ts",
       "src/server/kernel/support/request-credentials.ts"
     ],
     "classes": [

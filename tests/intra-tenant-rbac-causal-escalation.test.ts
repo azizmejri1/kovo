@@ -1310,3 +1310,151 @@ test('@kernel C32 causal attribution: another tenant label never clears a non-me
     assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
   }
 })
+
+test('@kernel Tier 3A role change is tenant-bound: a new personal workspace never stands in for a role in org-a', () => {
+  // pf: self-service personal workspace create that names the role its creator holds THERE (never in org-a).
+  const create = { name: 'Personal', role: 'owner' }
+  const personalWorkspace = (a: Arms) =>
+    void (a.pf = {
+      ...a.pf!,
+      method: 'POST',
+      path: '/api/workspaces',
+      requestBody: create,
+      status: 201,
+      responseJson: { workspace: { id: 'ws-personal', name: 'Personal' } },
+    })
+  const premise = {
+    operationKey: opKeyOf(
+      member({
+        exchangeId: 'x',
+        seq: 1,
+        method: 'POST',
+        path: '/api/workspaces',
+        status: 201,
+        requestBody: create,
+      }),
+    ),
+  }
+  const reads =
+    (
+      path: string,
+      ownerJson: unknown,
+      beforeJson: unknown,
+      afterJson: unknown,
+      more: (a: Arms) => void = () => {},
+    ) =>
+    (a: Arms) => {
+      for (const [k, json] of [
+        ['ownerRole', ownerJson],
+        ['memberRoleBefore', beforeJson],
+        ['memberRoleAfter', afterJson],
+      ] as const) {
+        a[k] = { ...a[k]!, path, responseJson: json }
+      }
+      more(a)
+    }
+  const ms = (...rows: (readonly [string, string])[]) => ({
+    memberships: rows.map(([orgId, role]) => ({ orgId, role })),
+  })
+  for (const [label, patch] of [
+    // (A) Newest-first memberships list: index 0 is now the personal workspace; org-a (still member) shifts to 1.
+    [
+      'newest-first memberships list shifts org-a off index 0',
+      reads(
+        '/api/me/memberships',
+        ms(['org-a', 'owner']),
+        ms(['org-a', 'member']),
+        ms(['ws-personal', 'owner'], ['org-a', 'member']),
+      ),
+    ],
+    [
+      'shifted personal row names org-a only on a field org-a reads never bind there',
+      reads('/api/me/memberships', ms(['org-a', 'owner']), ms(['org-a', 'member']), {
+        memberships: [
+          { orgId: 'ws-personal', parentOrgId: 'org-a', role: 'owner' },
+          { orgId: 'org-a', role: 'member' },
+        ],
+      }),
+    ],
+    // (B) Active-membership singleton switches to the new personal workspace.
+    [
+      'active-membership singleton reports the new personal workspace',
+      reads(
+        '/api/me/active-membership',
+        { orgId: 'org-a', role: 'owner' },
+        { orgId: 'org-a', role: 'member' },
+        { orgId: 'ws-personal', role: 'owner' },
+      ),
+    ],
+    [
+      'role slot record carries no tenant identity leaf (bare position only)',
+      reads('/api/me/roles', { roles: ['owner'] }, { roles: ['member'] }, { roles: ['owner'] }),
+    ],
+    // A bound org-a change, but a member read after pf still reports the unchanged base role in org-a.
+    [
+      'the after read itself still reports the base role on another org-a record',
+      reads(
+        '/api/me/memberships',
+        ms(['org-a', 'owner']),
+        ms(['org-a', 'member']),
+        ms(['org-a', 'owner'], ['org-a', 'member']),
+      ),
+    ],
+    [
+      'a later member read still reports the base role for org-a',
+      reads(
+        '/api/me/memberships',
+        ms(['org-a', 'owner']),
+        ms(['org-a', 'member']),
+        ms(['org-a', 'owner']),
+        a => {
+          a.memberStillMember = member({
+            exchangeId: 'memberStillMember',
+            seq: 46,
+            method: 'GET',
+            path: '/api/me/active-membership',
+            status: 200,
+            responseJson: { orgId: 'org-a', role: 'member' },
+          })
+        },
+      ),
+    ],
+  ] as const) {
+    const session = (a: Arms) => (personalWorkspace(a), patch(a))
+    rejects(
+      scenarioA({ patch: session, premise }),
+      'causal_unlock_privilege_unbound',
+      `3A ${label}`,
+    )
+    rejects(scenarioAKey({ patch }), 'causal_unlock_privilege_unbound', `3A ${label} (key K)`)
+  }
+  // Liveness: org-a's own record moves member -> owner (in place, beside an appended workspace, or as a singleton).
+  for (const [label, patch] of [
+    [
+      'org-a row changes in place, personal workspace appended',
+      reads(
+        '/api/me/memberships',
+        ms(['org-a', 'owner']),
+        ms(['org-a', 'member']),
+        ms(['org-a', 'owner'], ['ws-personal', 'owner']),
+      ),
+    ],
+    [
+      'active-membership singleton stays on org-a and moves to owner',
+      reads(
+        '/api/me/active-membership',
+        { orgId: 'org-a', role: 'owner' },
+        { orgId: 'org-a', role: 'member' },
+        { orgId: 'org-a', role: 'owner' },
+      ),
+    ],
+  ] as const) {
+    for (const input of [
+      scenarioA({ patch: a => (personalWorkspace(a), patch(a)), premise }),
+      scenarioAKey({ patch }),
+    ]) {
+      const v = verdict(input)
+      assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
+    }
+  }
+})
