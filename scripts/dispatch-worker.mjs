@@ -82,6 +82,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { kovoStateDir, readJson, reconcileRegistry, writeFileAtomic } from './sync-priorities.mjs'
 import { buildScopeArgs, createMemCap, DEFAULT_WORKER_MEM_MAX, memCapToken, MEM_TIERS, OOM_EXIT_CODE, parseMemSize, resolveMemCapConfig, WORKERS_SLICE } from './lib/worker-memcap.mjs'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
+import { appendSafetyStopLedger, buildSafetyStopEntry, withDefensiveQaBanner } from './check-worker-brief.mjs'
 import { createSubagentInvocationCounter, SUBAGENT_PARALLELISM_LINES } from './lib/dispatch-subagent-velocity.mjs'
 import {
   HANDOFF_POSTCOMMIT_STATUS,
@@ -1365,7 +1366,9 @@ export async function runDispatch(options, deps = {}) {
   }
 
   const velocity = prepareWorkerPrompt(prompt, opts, { worktree, baseEnv: env })
-  const workerPrompt = velocity.prompt
+  // Neutral defensive-QA context (implement/research, Kovo checkouts, same opt-out as the velocity preamble).
+  const bannerOn = opts.preamble !== false && isKovoWorktree(worktree)
+  const workerPrompt = withDefensiveQaBanner(velocity.prompt, { mode: opts.mode, enabled: bannerOn }).prompt
   if (velocity.preamble) {
     const tight = velocity.headroom.filter((h) => h.headroom < TIGHT_HEADROOM_LINES).length
     writeLine(stderr, `[dispatch-worker] velocity preamble injected (${velocity.headroom.length} size-ratchet file(s), ${tight} tight)`)
@@ -1566,6 +1569,15 @@ export async function runDispatch(options, deps = {}) {
     log?.close()
   }
   if (postCommit && res.exitCode === HANDOFF_EXIT_CODE) res = { ...res, postCommit }
+  if (res.exitCode === HANDOFF_EXIT_CODE && res.reason !== SECURITY_ADJACENT_REASON) {
+    const stream = branch && branch !== 'HEAD' ? branch.replace(/^agents\//, '') : basename(worktree)
+    const node = env.KOVO_POOL_NODE || 'local'
+    try {
+      deps.onSafetyStop?.(buildSafetyStopEntry({ stream, mode: opts.mode, model: startModel(opts), node, reason: res.reason, prompt }))
+    } catch (err) {
+      writeLine(stderr, `[dispatch-worker] safety-stop ledger hook failed: ${err?.message ?? err}`)
+    }
+  }
   const ranOpencode = res.action === 'handoff+opencode' || Boolean(res.autoFallback && res.autoFallback.outcome !== 'unavailable')
   const resultText = res.action === 'handoff+opencode' ? opencodeTail.trim() : (ranOpencode && opencodeTail.trim()) || claudeState?.resultText
   const models = claudeState?.detectedModels ?? (res.action === 'handoff+opencode' ? [OPENCODE_MODEL] : [])
@@ -1698,6 +1710,7 @@ async function main() {
         handle = registerWorkerStart(info)
       },
       onWorkerModel: (model) => registerWorkerModel(handle, model),
+      onSafetyStop: (entry) => appendSafetyStopLedger(entry),
     }))
   } finally {
     registerWorkerExit(handle, exitCode, { oom, subagents })
