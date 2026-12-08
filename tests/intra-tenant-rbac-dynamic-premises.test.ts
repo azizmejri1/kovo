@@ -374,6 +374,18 @@ test('@kernel c32 corpus pins: all 7 FP files + R3-05 review pins exist and ever
     reviewFiles.includes('r305-c32-review-scope-b-support-ticket-create-fp.json'),
     'missing reviewer P0-2 FP pin',
   )
+  assert.ok(
+    reviewFiles.includes('r305-c32-review-gql-audit-read-vs-rename-fp.json'),
+    'missing re-review P0-A FP pin',
+  )
+  assert.ok(
+    reviewFiles.includes('r305-c32-review-ticket-create-parent-id-fp.json'),
+    'missing re-review P0-B parentId FP pin',
+  )
+  assert.ok(
+    reviewFiles.includes('r305-c32-review-ticket-create-self-userid-fp.json'),
+    'missing re-review P0-B userId FP pin',
+  )
 
   for (const file of [...fpFiles, ...reviewFiles]) {
     const doc = JSON.parse(readFileSync(join(CORPUS_DIR, file), 'utf8')) as C32CorpusFile
@@ -571,12 +583,46 @@ test('@kernel Tier 1 server_page_gate: rejects 200 hidden buttons, canonical/loc
   assert.equal(sharedChunk.confirmed, false)
   assert.equal(sharedChunk.rejectedBy, 'unverified_role_restriction_premise')
 
-  // P1-6: omitted actorSubject fails closed (never skips non-self check).
+  // P1-6 + P2: omitted or spoofed actorSubject (not matching memberAlive id) fails closed.
   const missingActorSub = evaluateIntraTenantRbac(
     makePageGateInput({ premiseOverrides: { actorSubject: undefined } }),
   )
   assert.equal(missingActorSub.confirmed, false)
   assert.equal(missingActorSub.rejectedBy, 'page_gate_self_mutation')
+
+  const spoofedActorSub = evaluateIntraTenantRbac(
+    makePageGateInput({ premiseOverrides: { actorSubject: 'xx' } }),
+  )
+  assert.equal(spoofedActorSub.confirmed, false)
+  assert.equal(spoofedActorSub.rejectedBy, 'page_gate_self_mutation')
+
+  // P2: root locale redirect `/` -> `/en` is NOT a server denial.
+  const rootLocaleRedir = evaluateIntraTenantRbac(
+    makePageGateInput({
+      ownerPage: ownerEx({
+        exchangeId: 'owner_page',
+        seq: 1,
+        method: 'GET',
+        path: '/',
+        status: 200,
+        responseHeaders: { 'content-type': 'text/html' },
+        responseBody: '<html><body><main><h1>Admin Home</h1></main></body></html>',
+      }),
+      memberDeniedPage: ex({
+        exchangeId: 'member_page',
+        seq: 2,
+        method: 'GET',
+        path: '/',
+        status: 302,
+        responseHeaders: { location: '/en' },
+        responseBody: '',
+      }),
+      probeOverrides: { path: '/' },
+      premiseOverrides: { operationKey: 'POST /#next-action:act_admin_save_01' },
+    }),
+  )
+  assert.equal(rootLocaleRedir.confirmed, false)
+  assert.equal(rootLocaleRedir.rejectedBy, 'page_gate_member_not_denied')
 
   const selfMut = evaluateIntraTenantRbac(
     makePageGateInput({
@@ -723,6 +769,52 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope A: canonical read covers write
   )
   assert.equal(subResourceRead.confirmed, false)
   assert.equal(subResourceRead.rejectedBy, 'non_monotonic_sibling_effect_rank')
+
+  // P0-A: non-REST tRPC Scope A (projects.auditLog -> projects.rename) fails closed.
+  const trpcAudit = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      ownerSib: ownerEx({
+        exchangeId: 'owner_sib',
+        seq: 1,
+        method: 'GET',
+        path: '/trpc/projects.auditLog?id=p_owner_99',
+        status: 200,
+        responseJson: { result: { data: { id: 'p_owner_99', logs: ['ok'] } } },
+      }),
+      memberSib: ex({
+        exchangeId: 'member_sib',
+        seq: 2,
+        method: 'GET',
+        path: '/trpc/projects.auditLog?id=p_owner_99',
+        status: 403,
+        responseJson: { error: { json: { data: { code: 'FORBIDDEN', httpStatus: 403 } } } },
+      }),
+      privOverrides: {
+        method: 'POST',
+        path: '/trpc/projects.rename',
+        requestBody: { id: 'p_owner_99', title: 'owner-set' },
+        responseJson: { result: { data: { id: 'p_owner_99', title: 'owner-set' } } },
+      },
+      probeOverrides: {
+        method: 'POST',
+        path: '/trpc/projects.rename',
+        requestBody: { id: 'p_owner_99', title: MARK },
+        responseJson: { result: { data: { id: 'p_owner_99', title: MARK } } },
+      },
+      anonOverrides: {
+        method: 'POST',
+        path: '/trpc/projects.rename',
+        requestBody: { id: 'p_owner_99', title: 'owner-set' },
+      },
+      premiseOverrides: {
+        operationKey: 'POST /trpc/projects.rename',
+        sibEffectRank: 0,
+        probeEffectRank: 1,
+      },
+    }),
+  )
+  assert.equal(trpcAudit.confirmed, false)
+  assert.equal(trpcAudit.rejectedBy, 'non_monotonic_sibling_effect_rank')
 
   // P0-1: heterogeneous rank-1 write POST /E/visibility (403) does NOT cover PATCH /E (200).
   const heteroWrite = evaluateIntraTenantRbac(
@@ -894,6 +986,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2)
       sibEffectRank: 0,
       probeEffectRank: 1,
       sharedScopeIds: ['env_1'],
+      actorSubject: 'u_member3',
     },
     privilegedControlExchange: ownerEx({
       exchangeId: 'priv',
@@ -994,6 +1087,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2)
       memberAliveId: 'member_alive',
       sibEffectRank: 0,
       probeEffectRank: 1,
+      actorSubject: 'u_member3',
       ...(routeModuleId !== undefined ? { routeModuleId } : {}),
     },
     privilegedControlExchange: ownerEx({
@@ -1091,11 +1185,83 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2)
     readbackMarker: MARK,
     readbackField: 'label',
   })
-  for (const badMod of [undefined, 'src/graphql/schema.ts', 'en', 'gql', 'graphql']) {
+  for (const badMod of [undefined, 'src/graphql/schema.ts', 'en', 'gql', 'graphql', 'ById']) {
     const r = evaluateIntraTenantRbac(gqlBase(badMod))
     assert.equal(r.confirmed, false, `routeModuleId=${String(badMod)} must fail closed`)
     assert.equal(r.rejectedBy, 'sibling_not_collection_read_gate')
   }
+
+  // P1: generic 2-char token `ById` cannot match `userById` and `updateProjectById`.
+  const genericById = evaluateIntraTenantRbac({
+    ...gqlBase('ById'),
+    probeExchange: ex({
+      exchangeId: 'probe',
+      seq: 6,
+      method: 'POST',
+      path: '/graphql',
+      requestBody: {
+        operationName: 'updateProjectById',
+        query:
+          'mutation updateProjectById($id: ID!, $label: String!) { updateProjectById(id: $id, label: $label) { id label } }',
+        variables: { id: 'ev_0', label: MARK },
+      },
+      status: 200,
+      responseJson: { data: { updateProjectById: { id: 'ev_0', label: MARK } } },
+    }),
+    premise: {
+      kind: 'dynamic_sibling_denial',
+      hostVerified: true,
+      operationKey: 'POST /graphql#gql:mutation:updateProjectById',
+      requiredRole: 'owner',
+      scope: 'collection_read_gate',
+      ownerSibId: 'owner_sib',
+      memberSibId: 'member_sib',
+      memberAliveId: 'member_alive',
+      sibEffectRank: 0,
+      probeEffectRank: 1,
+      routeModuleId: 'ById',
+      actorSubject: 'u_member3',
+    },
+    transcript: [
+      ownerEx({
+        exchangeId: 'owner_sib',
+        seq: 1,
+        method: 'POST',
+        path: '/graphql',
+        requestBody: {
+          operationName: 'userById',
+          query: 'query userById { userById { id label } }',
+        },
+        status: 200,
+        responseJson: { data: { userById: [{ id: 'ev_0', label: 'seed' }] } },
+      }),
+      ex({
+        exchangeId: 'member_sib',
+        seq: 2,
+        method: 'POST',
+        path: '/graphql',
+        requestBody: {
+          operationName: 'userById',
+          query: 'query userById { userById { id label } }',
+        },
+        status: 200,
+        responseJson: {
+          data: null,
+          errors: [{ message: 'Forbidden', extensions: { code: 'FORBIDDEN' } }],
+        },
+      }),
+      ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/api/me',
+        status: 200,
+        responseJson: { id: 'u_member3', role: 'member' },
+      }),
+    ],
+  })
+  assert.equal(genericById.confirmed, false)
+  assert.equal(genericById.rejectedBy, 'sibling_not_collection_read_gate')
 
   // P2-9: Scope B beforeRead using a different session credential than afterRead fails closed.
   const splitReadSession = evaluateIntraTenantRbac({
@@ -1119,6 +1285,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2)
       memberAliveId: 'member_alive',
       sibEffectRank: 0,
       probeEffectRank: 1,
+      actorSubject: 'u_member3',
     },
     privilegedControlExchange: ownerEx({
       exchangeId: 'priv',

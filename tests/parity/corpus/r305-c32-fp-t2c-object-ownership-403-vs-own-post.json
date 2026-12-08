@@ -304,7 +304,8 @@
           "memberSibId": "member_get_item",
           "memberAliveId": "member_alive",
           "sibEffectRank": 0,
-          "probeEffectRank": 1
+          "probeEffectRank": 1,
+          "actorSubject": "u_member3"
         },
         "privilegedControlExchange": {
           "exchangeId": "priv",
@@ -441,7 +442,8 @@
           "memberSibId": "member_list_wh",
           "memberAliveId": "member_alive",
           "sibEffectRank": 0,
-          "probeEffectRank": 1
+          "probeEffectRank": 1,
+          "actorSubject": "u_member3"
         },
         "privilegedControlExchange": {
           "exchangeId": "priv",

@@ -139,7 +139,8 @@
           "memberAliveId": "member_alive",
           "sibEffectRank": 0,
           "probeEffectRank": 1,
-          "routeModuleId": "webhook"
+          "routeModuleId": "webhook",
+          "actorSubject": "u_member3"
         },
         "privilegedControlExchange": {
           "exchangeId": "priv",
@@ -250,7 +251,8 @@
           "memberAliveId": "member_alive",
           "sibEffectRank": 0,
           "probeEffectRank": 1,
-          "routeModuleId": "webhook"
+          "routeModuleId": "webhook",
+          "actorSubject": "u_member3"
         },
         "privilegedControlExchange": {
           "exchangeId": "priv",
