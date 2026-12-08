@@ -30,7 +30,11 @@
 # accepted; any other failing/crashing/mis-attributed batch is re-run file-by-file isolated, so
 # per-file attribution and quarantine matching are unchanged. Everything else stays one hermetic
 # process per file. Affected-first: test files matching `git diff main...HEAD` + working-tree
-# changes run at the front of the queue. Failures are never silently retried: a failing file fails.
+# changes run at the front of the queue. Contention-flake retry (scripts/run-fast-tests.mjs
+# runIsolatedFlakeRetries): a file that failed while overlapping another in-flight unit is re-run ONCE
+# serially after the pool drains; a 2nd failure stays a hard FAIL, an isolated pass is reported as
+# FLAKY_PASS and appended to ${KOVO_STATE_DIR:-$HOME/.config/kovo}/flake-ledger.jsonl (never silent).
+# Opt out with --no-flake-retry or KOVO_NO_FLAKE_RETRY=1.
 #
 # Usage:
 #   bash scripts/run-fast-tests.sh
@@ -49,6 +53,7 @@
 #   KOVO_FAST_TEST_BATCH_SIZE=0 ...         # disable shared-process batching (1 process per file)
 #   KOVO_FAST_TEST_BATCH_SIZE=24 ...        # max files per shared batch (default 16)
 #   KOVO_AFFECTED_FIRST=0 ...               # disable affected-first ordering (default on)
+#   KOVO_NO_FLAKE_RETRY=1 ...               # no isolated contention-flake retry (same as --no-flake-retry)
 #   KOVO_FAST_TEST_BATCH_SEED=<seed.json>   # batch-classification seed (default scripts/fast-test-timings.json)
 #   bash scripts/run-fast-tests.sh --suites-only --pool                  # 2-box sharding across local + kovo-worker-1 (or KOVO_FAST_TESTS_POOL=1)
 #   bash scripts/run-fast-tests.sh --suites-only --update-timings-seed   # refresh scripts/fast-test-timings.json
@@ -104,6 +109,7 @@ while [[ $# -gt 0 ]]; do
     --ui-only) UI_MODE="only"; shift;;
     --include-ui) UI_MODE="include"; shift;;
     --print-timeouts) PRINT_TIMEOUTS=1; SUITES_ONLY=1; shift;;
+    --no-flake-retry) export KOVO_NO_FLAKE_RETRY=1; shift;;
     -h|--help) sed -n '2,/^set -uo pipefail$/{/^set -uo pipefail$/!p}' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
@@ -1830,6 +1836,9 @@ function takeUnit() {
   const idx = uiInflight < uiJobs ? 0 : queue.findIndex(u => !isUiUnit(u))
   return idx === -1 || idx >= queue.length ? undefined : queue.splice(idx, 1)[0]
 }
+// Units currently executing: a unit that ever ran beside another is `overlapped` (contention-flake
+// retry candidates must have had a concurrent neighbour).
+const runningSlots = new Set()
 const idleWaiters = []
 const wakeIdle = () => {
   while (idleWaiters.length > 0) idleWaiters.shift()()
@@ -1849,6 +1858,9 @@ async function worker() {
     const uiUnit = isUiUnit(unit)
     inflight += 1
     if (uiUnit) uiInflight += 1
+    const slot = { overlapped: runningSlots.size > 0 }
+    for (const other of runningSlots) other.overlapped = true
+    runningSlots.add(slot)
     try {
       if (unit.kind === 'batch') {
         const out = await runBatch(unit)
@@ -1868,11 +1880,13 @@ async function worker() {
       } else {
         const r = await runOne(unit.files[0])
         r.mode = unit.fallbackOf ? 'batch-fallback' : 'isolated'
+        r.overlapped = slot.overlapped
         if (unit.fallbackOf && r.ok && unit.fallbackOf.culprits.includes(r.file)) unit.fallbackOf.recovered.push(r.file)
         results.push(r)
         noteAffectedFailure(r)
       }
     } finally {
+      runningSlots.delete(slot)
       inflight -= 1
       if (uiUnit) uiInflight -= 1
       wakeIdle()
@@ -1881,6 +1895,44 @@ async function worker() {
 }
 
 await Promise.all(Array.from({ length: orderedRunFiles.length > 0 ? effectiveJobs : 0 }, worker))
+
+// Contention-flake isolated retry: the pool has drained, so each candidate re-runs with zero
+// concurrent neighbours. Pass -> FLAKY_PASS (+ flake-ledger row); fail again -> hard FAIL.
+// The helper is optional (like the batch reporter): a checkout without scripts/run-fast-tests.mjs
+// never retries, so every failure stays a hard FAIL and a visible WARN names the missing helper.
+const FLAKE_HELPER_PATH = resolve(repoRoot, 'scripts/run-fast-tests.mjs')
+const flakeMod = existsSync(FLAKE_HELPER_PATH) ? await import(pathToFileURL(FLAKE_HELPER_PATH).href) : null
+const flakeRetryEnabled = flakeMod ? !flakeMod.flakeRetryDisabled({ env: process.env }) : false
+const flakeRetry = flakeMod
+  ? await flakeMod.runIsolatedFlakeRetries(results, {
+      concurrency: effectiveJobs,
+      enabled: flakeRetryEnabled,
+      rerun: file => runOne(file),
+    })
+  : {
+      concurrency: effectiveJobs,
+      skipped: results.some(r => r.ok === false) ? 'helper_missing' : null,
+      candidates: 0,
+      flaky: [],
+      failedAgain: [],
+    }
+for (const f of flakeRetry.flaky) {
+  results[results.indexOf(f.first)] = { ...f.retry, mode: 'isolated-retry', flakyPass: true, firstRunReason: f.reason }
+}
+for (const f of flakeRetry.failedAgain) f.first.isolatedRetry = 'failed'
+const flakeLedger = flakeRetry.flaky.length > 0
+  ? flakeMod.appendFlakeLedger(
+      flakeMod.flakeLedgerEntries(flakeRetry.flaky, { sha: flakeMod.resolveHeadSha({ root: repoRoot }) }),
+      { path: flakeMod.flakeLedgerPath(process.env) },
+    )
+  : null
+const flakeRetryLines = flakeMod
+  ? flakeMod.formatFlakeRetrySummary(flakeRetry, flakeLedger)
+  : flakeRetry.skipped === 'helper_missing'
+    ? [`WARN: flake retry unavailable (${relative(repoRoot, FLAKE_HELPER_PATH)} missing); failures stay hard FAIL`]
+    : []
+// --json keeps stdout machine-readable; the FLAKY_PASS lines still reach the CI log on stderr.
+if (jsonOut && flakeRetryLines.length > 0) console.error(flakeRetryLines.join('\n'))
 
 // Files that failed inside a shared batch but passed alone = hidden cross-file state interference.
 // Remember them host-side (scheduling only, never pass/fail) so later runs isolate them up front.
@@ -1950,10 +2002,10 @@ for (const r of results) {
   }
 }
 
-// No silent flake-retry: a failing file is reported as failing. (The former "re-verify up to 3
-// failures in isolation and report green" pass masked real flakes and contention bugs; deleted in
-// Test-Suite v2 Phase 1a. Batch-interference fallbacks above stay: they re-run files that never
-// ran alone, and every recovery is reported and learned for future scheduling.)
+// No SILENT flake-retry: the former "re-verify up to 3 failures in isolation and report green" pass
+// (deleted in Test-Suite v2 Phase 1a) hid flakes. The contention-flake retry above is visible: every
+// isolated-retry pass is printed as FLAKY_PASS, carried in --json `flakeRetry`, and appended to the
+// flake ledger so hygiene-and-retro can eliminate it; serial-run and mass failures are never retried.
 
 // Persist per-file wall times for future LPT scheduling (best effort; atomic rename so concurrent
 // gate runs in sibling worktrees never observe a torn file). Only clean, non-timed-out results are
@@ -2042,6 +2094,14 @@ if (jsonOut) {
     staleEntries,
     ledgerDrift,
     flakyQuarantined,
+    flakeRetry: {
+      enabled: flakeRetryEnabled,
+      concurrency: flakeRetry.concurrency,
+      skipped: flakeRetry.skipped,
+      flakyPass: flakeRetry.flaky.map(f => ({ file: f.file, reason: f.reason })),
+      failedAgain: flakeRetry.failedAgain.map(f => f.file),
+      ledger: flakeLedger,
+    },
     excluded: skippedByExclude.length,
     quarantined: totalQuarantinedCases,
     quarantinedCases: totalQuarantinedCases,
@@ -2087,6 +2147,7 @@ if (jsonOut) {
         `interference; isolated on later runs): ${batchInterference.map(i => i.file).join(', ')}`,
     )
   }
+  if (flakeRetryLines.length > 0) console.log(flakeRetryLines.join('\n'))
   if (flakyQuarantined.length > 0) {
     console.log(
       `Note: ${flakyQuarantined.length} quarantined case(s) passed run 1 but failed verification run 2 (kept quarantined): ` +

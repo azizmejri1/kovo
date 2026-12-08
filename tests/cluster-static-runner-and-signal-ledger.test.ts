@@ -482,7 +482,9 @@ describe('static-check runner, parse cache, and fast-test batching', async () =>
     writeFileSync(join(testsDir, 'ok.test.ts'), PURE_SRC)
     const qPath = join(dir, 'QUARANTINE.json')
     writeFileSync(qPath, JSON.stringify({ version: 2, maxQuarantinedCases: 0, entries: [] }))
-    const res = runFastRunner(dir, ['--tests-dir', testsDir, '--quarantine', qPath])
+    // The contention-flake retry is visible (FLAKY_PASS + flake ledger, tests/ci-flake-resilience.test.ts);
+    // with it opted out, a first-run failure must still fail the run.
+    const res = runFastRunner(dir, ['--tests-dir', testsDir, '--quarantine', qPath, '--no-flake-retry'])
     assert.notEqual(res.status, 0, `a failing file must fail the run:\n${res.stdout}`)
     const p = res.parsed!
     assert.equal(p.ok, false)
