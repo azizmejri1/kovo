@@ -61,6 +61,7 @@ import {
   withContainerReservations,
 } from './lib/pool-leases.mjs'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
+import { appendPoolEvent } from './lib/pool-events.mjs'
 import { resolveRemoteRepoDir } from './lib/pool-remote-repo-dir.mjs'
 import { DEFAULT_JOB_KIND, DEFAULT_POOL, JOB_PROFILES, RESERVES, leaseTtlMs } from './lib/pool-profiles.mjs'
 import { REMOTE_DISK_PROBE_FIELDS, REMOTE_DISK_PROBE_SH, parseRemoteDiskFields } from './lib/pool-disk-quota.mjs'
@@ -240,6 +241,18 @@ function onPath(bin, env) {
   return false
 }
 
+/** Docker counts as usable only when the daemon socket is writable (docker-group access), not merely on PATH. */
+export function dockerSocketWritable(env = process.env) {
+  const host = String(env.DOCKER_HOST ?? '')
+  const sock = host.startsWith('unix://') ? host.slice('unix://'.length) : '/var/run/docker.sock'
+  try {
+    accessSync(sock, fsConstants.W_OK)
+    return true
+  } catch {
+    return false // absent socket or no docker-group access: the node must not advertise the `docker` cap
+  }
+}
+
 function defaultPs() {
   return new Promise((r) => {
     const opts = { encoding: 'utf8', timeout: 2000, maxBuffer: 8 * 1024 * 1024 };
@@ -247,7 +260,7 @@ function defaultPs() {
   })
 }
 
-/** Probe this host. deps: { env, readFile, loadavg, cpuCount, ps, exists, totalmem, freemem, disk, containers }. */
+/** Probe this host. deps: { env, readFile, loadavg, cpuCount, ps, exists, totalmem, freemem, disk, containers, dockerWritable }. */
 export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
   const env = deps.env ?? process.env
   const readFile = deps.readFile ?? ((p) => readFileSync(p, 'utf8'))
@@ -271,7 +284,7 @@ export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
     memTotalKb,
     memAvailKb,
     hasClaude: onPath('claude', env),
-    hasDocker: onPath('docker', env),
+    hasDocker: onPath('docker', env) && (deps.dockerWritable ?? dockerSocketWritable)(env),
     hasKvm: exists('/dev/kvm'),
     heavyProcs: psText == null ? null : countHeavyProcesses(psText),
     ...(deps.disk ?? probeLocalDiskAndContainers)({ env }),
@@ -293,7 +306,8 @@ export const REMOTE_PROBE_SCRIPT = [
   "t=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)",
   "a=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)",
   'c=0; { command -v claude || [ -x "$HOME/.local/bin/claude" ]; } >/dev/null 2>&1 && c=1',
-  'd=0; command -v docker >/dev/null 2>&1 && d=1',
+  'dsock=/var/run/docker.sock; case "$DOCKER_HOST" in unix://*) dsock="${DOCKER_HOST#unix://}";; esac',
+  'd=0; command -v docker >/dev/null 2>&1 && [ -w "$dsock" ] && d=1',
   'k=0; [ -e /dev/kvm ] && k=1',
   `h=$(ps ${HEAVY_PS_ARGS.join(' ')} 2>/dev/null | awk -v by=1 '${REMOTE_HEAVY_PROC_AWK}')`,
   ...REMOTE_DISK_PROBE_SH,
@@ -375,7 +389,21 @@ export async function probePool({ nodes = loadPoolConfig(), sshTimeoutMs = DEFAU
   const states = await Promise.all(
     nodes.map((n) => (n.local ? probeLocal(n, deps.local) : probeRemote(n, { sshTimeoutMs, exec: deps.exec }))),
   )
-  return { probedAt: Date.now(), nodes: states }
+  const probedAt = Date.now()
+  for (const n of states) if (n.online) appendPoolEvent(probeEvent(n, probedAt))
+  return { probedAt, nodes: states }
+}
+
+/** pool-events `probe` record for one online node: PSI some-avg60 + standing/active container counts. */
+function probeEvent(n, ts) {
+  const count = (v) => (Number.isInteger(v) && v >= 0 ? v : undefined)
+  return {
+    type: 'probe',
+    ts,
+    node: n.name,
+    psi: { cpu: n.psiCpuSome60, mem: n.psiMemSome60 },
+    containers: { standing: count(n.standingWarmContainers), active: count(n.activeEphemeralContainers) },
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1309,11 +1337,12 @@ export function pickWithLeases(state, { job, dryRun = false, noLease = false, le
   const fileOff = !leaseOpts.store && (leaseOpts.path ? false : leasesDisabled(leaseOpts.env ?? process.env))
   const store = leaseOpts.store ?? (fileOff ? (memoryLeaseStore ??= createMemoryLeaseStore()) : undefined)
   try {
-    return transactPlacement({ select, lease, ...leaseOpts, ...(store ? { store } : {}), now })
+    return transactPlacement({ select, lease, jobKind: job, journal: !dryRun, ...leaseOpts, ...(store ? { store } : {}), now })
   } catch (err) {
     const reason = err instanceof Error ? err.name : 'Error'
     process.stderr.write(`[pool-scheduler] POOL_LEASE_UNAVAILABLE job=${job} (${reason}: ${err?.message ?? err}); not placing\n`)
     const decision = { action: 'wait', reason: 'lease_ledger_unavailable', bestHeadroom: null, bestNode: null, rejected: [] }
+    if (!dryRun) appendPoolEvent({ type: 'wait', jobKind: job }, { env: leaseOpts.env ?? process.env })
     return { decision, lease: null, activeLeases: 0 }
   }
 }

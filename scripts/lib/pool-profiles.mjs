@@ -13,7 +13,7 @@
  *    until the cgroup probe can see the containers (folded by `withContainerReservations`).
  *  - LEASE_TTL_MS: cross-process placement lease TTL for EVERY job kind (pool-leases.json; dead owner trees
  *    are pruned sooner, live owners renew via `renewPlacementLease`).
- *  - DEFAULT_POOL: `local` (interactive desktop) + the two headless 96-core workers.
+ *  - DEFAULT_POOL: `local` (interactive desktop) + the three headless workers (kovo-worker-1..3).
  */
 
 export const RESERVES = Object.freeze({
@@ -84,4 +84,5 @@ export const DEFAULT_POOL = Object.freeze([
   Object.freeze({ name: 'local', local: true, interactive: true }),
   Object.freeze({ name: 'kovo-worker-1', host: 'kovo-worker-1', local: false, interactive: false }),
   Object.freeze({ name: 'kovo-worker-2', host: 'kovo-worker-2', local: false, interactive: false }),
+  Object.freeze({ name: 'kovo-worker-3', host: 'kovo-worker-3', local: false, interactive: false }),
 ])

@@ -14,7 +14,7 @@ description: >-
   weekly or post-milestone 6-slice vestigial code and dead-path sweep with
   grep-caller proof that feeds `~/.config/kovo/vestigial-ledger.md` and bounded
   Tier-A deletion batches. Playbooks C–H cover test-suite health, downward
-  baseline ratchets, prompt/runtime/skill drift, local + `kovo-worker-1` GC,
+  baseline ratchets, prompt/runtime/skill drift, GC on every pool node,
   warm-farm / `$0`-cassette freshness, and AGENTS.md / skill meta-hygiene
   (byte budget, dedup, stale citations). Deep sweeps fan out broadly
   (6–12 read-only Opus lenses in one `run-batch.mjs` batch paced by
@@ -49,7 +49,7 @@ delegated, read-only by default, and leaves no trace in chat on green days.
   | C — test suite health | C1 slow list, C2 census, C3 new flakes, C4 quarantine expiry | C1/C2/C4 lens pass |
   | D — downward ratchet | D0 baseline checks + slack | ratchet branch |
   | E — prompt ↔ runtime ↔ skill drift | E0 `sys-contract-canary` | full lens pass; also after any tool-schema / prompt merge |
-  | F — worktree / Docker / log GC | F GC (local + `kovo-worker-1`) + disk / pool reachability | yes |
+  | F — worktree / Docker / log GC | F GC (every pool node) + disk / pool reachability | yes |
   | G — warm-farm & cassette freshness | G1–G3 | yes |
   | H — `AGENTS.md` & skills meta-hygiene | H1 byte budget + H3 stale citations | H2 lenses + H4 diet branch |
 
@@ -73,7 +73,7 @@ image) counts as red.
 | C | C1 one-liner (`>10s` files), C2 `node scripts/lib/fast-test-batches.mjs --json`, C3 one-liner, C4 `bash scripts/run-fast-tests.sh --check-only --quarantine tests/QUARANTINE.json` | no new `>10s` file vs last night, `isolated` not up, `0` unrouted new flakes, C4 exit `0` |
 | D | D0: `node scripts/check-unwired.ts --json` (`resolvedBaselineExports`), `node scripts/check-function-growth.ts --baseline --json` (`baselineEval.unprunedShrinkCount`), `node scripts/check-empty-catch.ts --json` (`retiredByFile`) | all `ok` **and** no slack (all three empty / `0`) |
 | E | E0: `node --test tests/sys-contract-canary.test.ts` (~5s) | pass |
-| F | F1–F5 dry-run counts + deletes, `df` free on `/` (local and `kovo-worker-1`), `node scripts/pool-scheduler.mjs status --json` | nothing refused, `>= 15%` disk free per node, every pool node `online` |
+| F | F1–F5 dry-run counts + deletes, `df` free on `/` (every pool node), `node scripts/pool-scheduler.mjs status --json` | nothing refused, `>= 15%` disk free per node, every pool node `online` |
 | G | G1 farm status, G2 image freshness, G3 cassette playback | farm `3/3`, image fresh, cassettes pass |
 | H | H1 byte budget + H3 stale citations | not `warn`/`over`, `stale: 0` |
 
@@ -484,7 +484,7 @@ rule):
 - Option 7 system prompts must stay byte-stable (prompt-stability gotchas in
   memory). Drift there is a proposal in the morning card, not an auto-fix.
 
-## Playbook F — Local + `kovo-worker-1` worktree / Docker / log GC (daily)
+## Playbook F — Every pool node: worktree / Docker / log GC (daily)
 
 Goal: reclaim disk and remove stale state without ever touching live work.
 Dry-run first, print counts only, then delete.
@@ -502,8 +502,11 @@ Dry-run first, print counts only, then delete.
 4. **Docker:** `docker builder prune --filter until=168h -f` and
    `docker image prune -f` (dangling only). Never prune volumes, the warm-farm
    containers, or tagged `kovo*:local-dev` images.
-5. **`kovo-worker-1`:** run the same steps over BatchMode SSH
-   (`ssh -o BatchMode=yes -- kovo-worker-1 '<cmd>'`), extended through
+5. **Every remote pool node** (iterate `node scripts/pool-scheduler.mjs status --json`
+   `.nodes[]` where `name != "local"` — today `kovo-worker-1..3`;
+   never a hardcoded host list): run the same steps over BatchMode SSH
+   (`ssh -o BatchMode=yes -- <node> '<cmd>'`; Docker GC via
+   `node scripts/pool-scheduler.mjs gc [--node-name <node>] --dry-run` first), extended through
    `foundry/scripts/remote-lab-exec.sh` when a subcommand exists. Also clear
    bundle/result `mktemp` dirs older than 14 days. Never delete under the
    warm-farm dir (`~/warm-farm`) except via `warm-oss-farm.sh down --purge`.
@@ -522,8 +525,10 @@ before anyone needs it.
 
 1. **Warm farm healthy:**
    `foundry/scripts/warm-oss-farm.sh status --json`, run on the node from its
-   foundry checkout (`ssh -o BatchMode=yes -- kovo-worker-1 …`).
-   Expect `documenso`, `formbricks`, and `twenty` all up and healthy. A down
+   foundry checkout (`ssh -o BatchMode=yes -- <node> …`),
+   on each headless node; the 4+4 split lives in `~/.config/kovo/warm-farm-topology.json`
+   (`appToNode`). Expect every app mapped to that node up and healthy, with
+   standing containers `<= maxStandingContainers` (pulse `CONTAINERS_OVER_CAP`). A down
    or unhealthy target gets one `warm-oss-farm.sh up --targets <app>` retry,
    then a `reset --target <app>`. A second failure goes on the card.
 2. **`kovo:local-dev` matches `origin/main`:** after `git fetch origin main`,

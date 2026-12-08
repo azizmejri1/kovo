@@ -84,6 +84,7 @@ describe('pool-scheduler: profiles and reserves', () => {
       ['local', true, true],
       ['kovo-worker-1', false, false],
       ['kovo-worker-2', false, false],
+      ['kovo-worker-3', false, false],
     ])
     assert.equal(pool.MIN_HEADROOM, 0.15)
   })
@@ -269,7 +270,7 @@ describe('pool-scheduler: probes and config', () => {
     writeFileSync(join(dir, 'compute-pool.json'), JSON.stringify(['kovo-worker-1']))
     assert.deepEqual(pool.loadPoolConfig({ env: { KOVO_STATE_DIR: dir } }).map((n: NodeState) => n.name), ['kovo-worker-1'])
     const defaults = pool.loadPoolConfig({ env: { KOVO_STATE_DIR: tmp() } }).map((n: NodeState) => n.name)
-    assert.deepEqual(defaults, ['local', 'kovo-worker-1', 'kovo-worker-2'])
+    assert.deepEqual(defaults, ['local', 'kovo-worker-1', 'kovo-worker-2', 'kovo-worker-3'])
     for (const bad of ['[', '[]', '-oProxyCommand=x', 'a,a', '[{"name":"w","host":"-x"}]', '[{"name":"w","reserveCoresRatio":1}]', '{"x":1}']) {
       assert.throws(() => pool.loadPoolConfig({ env: { KOVO_COMPUTE_POOL: bad } }), pool.PoolConfigError, bad)
     }
