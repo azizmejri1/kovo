@@ -38,6 +38,8 @@ const OK: DynamicCheckResult = Object.freeze({ ok: true })
 const no = (code: string, reason: string): DynamicCheckResult => ({ ok: false, code, reason })
 const BASE_URL = 'http://kernel.invalid'
 const PRIMARY_ID_KEYS: readonly string[] = Object.freeze(['id', '_id', 'uuid'])
+const ALIVE_SUB_KEYS: readonly string[] = Object.freeze(['id', 'userId'])
+const ALIVE_WRAP_KEYS: readonly string[] = Object.freeze(['user', 'data'])
 const VOLATILE_REQ_HDRS: ReadonlySet<string> = new Set([
   'x-request-id', 'x-correlation-id', 'x-trace-id', 'x-kovo-trace-id', 'traceparent', 'tracestate',
   'date', 'content-length', 'connection', 'accept-encoding', 'user-agent',
@@ -156,9 +158,32 @@ function resolveAlive(tx: ReadonlyMap<string, TxEntry | null>, id: string, denie
   if (hasRedirHdr(a.fact) || !outcomeIsOk(foldOutcome(a.fact)) || !isOk2xx(a.fact)) return null
   return hasPublicAccessVeto(ctx.graph, { probeExchangeId: a.fact.exchangeId }).ok ? a : null
 }
+function readAliveRecIds(rec: Record<string, unknown>, out: Set<string>): void {
+  for (const k of ALIVE_SUB_KEYS) {
+    const v = rec[k]
+    if (typeof v === 'string' || typeof v === 'number') {
+      const s = normStr(String(v))
+      if (s.length >= 2 && s.length <= 128) out.add(s)
+    }
+  }
+}
 function actorSubjectMatchesAlive(alive: TxEntry, actorSub: string): boolean {
-  const ids = collectSubjectIds(alive.fact.responseJson)
-  return ids.size === 0 || ids.has(actorSub)
+  const raw = alive.fact.responseJson
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const rec = raw as Record<string, unknown>, ids = new Set<string>()
+  readAliveRecIds(rec, ids)
+  if (ids.size === 0) {
+    for (const wk of ALIVE_WRAP_KEYS) {
+      const inner = rec[wk]
+      if (!inner || typeof inner !== 'object' || Array.isArray(inner)) continue
+      const ir = inner as Record<string, unknown>
+      readAliveRecIds(ir, ids)
+      if (wk === 'data' && ir.user && typeof ir.user === 'object' && !Array.isArray(ir.user)) {
+        readAliveRecIds(ir.user as Record<string, unknown>, ids)
+      }
+    }
+  }
+  return ids.size === 1 && ids.has(actorSub)
 }
 const wireMinRank = (f: FactExchange): DynamicEffectRank => (f.method === 'DELETE' ? 2 : f.isReadOperation ? 0 : 1)
 const isParam = (s: string): boolean => s.startsWith(':') || (s.startsWith('{') && s.endsWith('}'))
@@ -214,7 +239,10 @@ function sharesNarrowRouter(sib: FactExchange, pf: FactExchange, routeModuleId?:
   if (sib.transport === 'rest') {
     const st = pathSegs(sib.pathTemplate), pt = pathSegs(pf.pathTemplate), sc = pathSegs(sib.pathAndQuery), pc = pathSegs(pf.pathAndQuery)
     if (st.length === 0 || st.length > pt.length || sc.length !== st.length || pc.length !== pt.length) return false
-    if (st.length === 1 && pt.length > 1 && mod.length < 4) return false
+    if (st.length === 1 && pt.length > 1) {
+      const segToks = splitOpTokens(st[0]!), modToks = splitOpTokens(mod)
+      if (mod.length < 4 || modToks.size === 0 || ![...modToks].every(t => segToks.has(t))) return false
+    }
     return st.every((seg, i) => seg === pt[i] && sc[i] === pc[i])
   }
   if (sib.transport === 'trpc') {
@@ -263,8 +291,9 @@ function collectResponsePrimaryIds(node: unknown, out = new Set<string>(), d = 0
   if (Array.isArray(node)) { for (const x of node) collectResponsePrimaryIds(x, out, d + 1); return out }
   const rec = node as Record<string, unknown>, id = readOwnPrimaryId(rec)
   if (id) { out.add(id); return out }
-  const vals = Object.values(rec)
-  if (vals.length === 1 && vals[0] && typeof vals[0] === 'object') collectResponsePrimaryIds(vals[0], out, d + 1)
+  for (const v of Object.values(rec)) {
+    if (v && typeof v === 'object') collectResponsePrimaryIds(v, out, d + 1)
+  }
   return out
 }
 function entityCreatedByAttacker(ctx: DynamicPremiseContext, entityId: string): boolean {
@@ -277,26 +306,30 @@ function entityCreatedByAttacker(ctx: DynamicPremiseContext, entityId: string): 
   return false
 }
 function findExistingCollectionTarget(
-  ownSib: FactExchange, ctx: DynamicPremiseContext, actorSub: string, shared?: readonly string[], wantEid?: string,
+  ownSib: FactExchange, ctx: DynamicPremiseContext, actorSub: string, probeEffectRank: DynamicEffectRank,
+  shared?: readonly string[], wantEid?: string,
 ): string | null {
   if (actorSub.length < 2 || requestTokens(ctx.pf).has(actorSub)) return null
   const itemIds = collectCollectionItemPrimaryIds(ownSib.responseJson)
   if (itemIds.size === 0) return null
-  for (const pid of collectResponsePrimaryIds(ctx.pf.responseJson)) {
-    if (!itemIds.has(pid)) return null
-  }
+  const respIds = collectResponsePrimaryIds(ctx.pf.responseJson)
+  const allowEmptyDel = probeEffectRank === 2 && ctx.pf.method === 'DELETE'
+    && ctx.pf.responseJson == null && (ctx.pf.responseBody ?? '').trim() === ''
+  if (respIds.size === 0 && !allowEmptyDel) return null
+  for (const pid of respIds) if (!itemIds.has(pid)) return null
   const excluded = new Set<string>([
     ctx.tenant, normStr(ctx.pf.canonicalActor), normStr(ctx.probe.actorPersona), actorSub,
     ...(shared ?? []).map(normStr),
   ].filter(Boolean))
   const isRest = ownSib.transport === 'rest' && ctx.pf.transport === 'rest'
   const sc = isRest ? pathSegs(ownSib.pathAndQuery) : [], pc = isRest ? pathSegs(ctx.pf.pathAndQuery) : []
-  if (isRest && (ownSib.pathTemplate === ctx.pf.pathTemplate || pc.length <= sc.length)) return null
-  const tailSegs = isRest ? new Set(pc.slice(sc.length)) : null
+  if (isRest && (ownSib.pathTemplate === ctx.pf.pathTemplate || pc.length !== sc.length + 1)) return null
+  const restItemSeg = isRest ? pc[sc.length]! : null
   const pfToks = requestTokens(ctx.pf), want = normStr(wantEid)
   for (const id of itemIds) {
     if (id.length < 2 || excluded.has(id) || (want && id !== want)) continue
-    const bound = tailSegs ? tailSegs.has(id) : pfToks.has(id)
+    if (respIds.size > 0 && !respIds.has(id)) continue
+    const bound = restItemSeg !== null ? restItemSeg === id : pfToks.has(id)
     if (bound && !entityCreatedByAttacker(ctx, id)) return id
   }
   return null
@@ -397,7 +430,7 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
     if (aSub.length < 2 || !actorSubjectMatchesAlive(alive, aSub)) {
       return no('sibling_not_collection_read_gate', 'collection_read_gate requires attested non-self actorSubject')
     }
-    const existing = findExistingCollectionTarget(own.fact, ctx, aSub, p.sharedScopeIds, p.entityId)
+    const existing = findExistingCollectionTarget(own.fact, ctx, aSub, p.probeEffectRank, p.sharedScopeIds, p.entityId)
     return effSib === 0 && existing !== null && isIdFreeCollectionRead(mem.fact, ctx.pf, ctx.tenant, p.sharedScopeIds)
       && sharesNarrowRouter(mem.fact, ctx.pf, p.routeModuleId)
       ? OK : no('sibling_not_collection_read_gate', 'collection_read_gate requires ID-free read, narrow router, and pre-existing item id')
@@ -430,10 +463,16 @@ export function verifyDynamicReadback(
   }
   const own = getTx(indexTx(ctx.graph, ctx.transcript), p.ownerSibId, ctx.probe.exchangeId)
   if (!own) return no('sibling_not_collection_read_gate', 'ownerSib required for collection readback')
-  const existing = findExistingCollectionTarget(own.fact, ctx, normStr(p.actorSubject), p.sharedScopeIds, p.entityId)
+  const existing = findExistingCollectionTarget(own.fact, ctx, normStr(p.actorSubject), p.probeEffectRank, p.sharedScopeIds, p.entityId)
   const sameOwnerSession = !isAnonExchange(before) && !isAnonExchange(after) && ctx.atLeast(after.actorRole)
     && distinctPrincipal({ ex: after, fact: aF }, ctx.probe, ctx.pf)
     && bF.canonicalActor === aF.canonicalActor && sameCred({ ex: before, fact: bF }, after, aF)
+  if (delEffect) {
+    const delBound = existing !== null && bindsEntity(bF, existing)
+      && collectResponsePrimaryIds(bF.responseJson).has(existing) && requestTokens(aF).has(existing)
+    return sameOwnerSession && delBound
+      ? OK : no('sibling_not_collection_read_gate', 'delete readback must be same owner session binding deleted item primary id')
+  }
   const sameCol = bF.operationKey === own.fact.operationKey && sameConcreteTarget(bF, own.fact)
     && aF.operationKey === own.fact.operationKey && sameConcreteTarget(aF, own.fact)
   const itemBound = existing !== null

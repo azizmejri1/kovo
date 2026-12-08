@@ -386,6 +386,10 @@ test('@kernel c32 corpus pins: all 7 FP files + R3-05 review pins exist and ever
     reviewFiles.includes('r305-c32-review-ticket-create-self-userid-fp.json'),
     'missing re-review P0-B userId FP pin',
   )
+  assert.ok(
+    reviewFiles.includes('r305-c32-review-idless-alive-forged-subject-fp.json'),
+    'missing re-review #2 P0 id-less memberAlive FP pin',
+  )
 
   for (const file of [...fpFiles, ...reviewFiles]) {
     const doc = JSON.parse(readFileSync(join(CORPUS_DIR, file), 'utf8')) as C32CorpusFile
@@ -678,18 +682,24 @@ test('@kernel Tier 1 server_page_gate: rejects 200 hidden buttons, canonical/loc
   assert.equal(interveningGrant.confirmed, false)
   assert.equal(interveningGrant.rejectedBy, 'intervening_role_mutation')
 
-  // P1-4: memberAlive returning substantive 200 on the denied page contradicts the denial and fails closed.
+  // P1-4: a substantive 200 by the member on the denied page contradicts the denial and fails closed.
   const transientBounce = evaluateIntraTenantRbac(
     makePageGateInput({
-      memberAlive: ex({
-        exchangeId: 'member_alive',
-        seq: 3,
-        method: 'GET',
-        path: '/admin/settings',
-        status: 200,
-        responseHeaders: { 'content-type': 'text/html' },
-        responseBody: '<html><body><main><h1>Admin Settings</h1></main></body></html>',
-      }),
+      extraTranscript: [
+        ex({
+          exchangeId: 'member_page_later_ok',
+          seq: 5,
+          method: 'GET',
+          path: '/admin/settings',
+          status: 200,
+          responseHeaders: { 'content-type': 'text/html' },
+          responseBody: '<html><body><main><h1>Admin Settings</h1></main></body></html>',
+        }),
+      ],
+      beforeOverrides: { seq: 6 },
+      probeOverrides: { seq: 7 },
+      afterOverrides: { seq: 8 },
+      anonSeq: 9,
     }),
   )
   assert.equal(transientBounce.confirmed, false)
@@ -1356,6 +1366,292 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2)
   })
   assert.equal(splitReadSession.confirmed, false)
   assert.equal(splitReadSession.rejectedBy, 'sibling_not_collection_read_gate')
+})
+
+test('@kernel re-review #2 P0/P1: fail-closed memberAlive identity, multi-key probe envelopes, canonical REST item route, and 204 DELETE custody', () => {
+  // P0: ID-less memberAlive ({"unread":3}) rejects on server_page_gate and Scope A even when actorSubject is provided.
+  const idlessPage = evaluateIntraTenantRbac(
+    makePageGateInput({
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/api/notifications/count',
+        status: 200,
+        responseJson: { unread: 3 },
+      }),
+      premiseOverrides: { actorSubject: 'u_forged' },
+    }),
+  )
+  assert.equal(idlessPage.confirmed, false)
+  assert.equal(idlessPage.rejectedBy, 'page_gate_self_mutation')
+
+  const idlessScopeA = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/api/notifications/count',
+        status: 200,
+        responseJson: { unread: 3 },
+      }),
+      premiseOverrides: { actorSubject: 'u_forged' },
+    }),
+  )
+  assert.equal(idlessScopeA.confirmed, false)
+  assert.equal(idlessScopeA.rejectedBy, 'sibling_entity_not_bound_by_probe')
+
+  // P0: ambiguous memberAlive with two distinct IDs rejects; single nested user.id or data.id confirms.
+  const ambiguousAlive = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/api/me',
+        status: 200,
+        responseJson: { id: 'u_member3', userId: 'u_other' },
+      }),
+    }),
+  )
+  assert.equal(ambiguousAlive.confirmed, false)
+  assert.equal(ambiguousAlive.rejectedBy, 'sibling_entity_not_bound_by_probe')
+
+  const nestedUserAlive = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/api/session',
+        status: 200,
+        responseJson: { user: { id: 'u_member3', role: 'member' } },
+      }),
+    }),
+  )
+  assert.equal(
+    nestedUserAlive.confirmed,
+    true,
+    `nested user.id alive must confirm: ${nestedUserAlive.rejectedBy}`,
+  )
+
+  const nestedDataAlive = evaluateIntraTenantRbac(
+    makeSiblingEntityInput({
+      memberAlive: ex({
+        exchangeId: 'member_alive',
+        seq: 3,
+        method: 'GET',
+        path: '/api/session',
+        status: 200,
+        responseJson: { data: { id: 'u_member3' } },
+      }),
+    }),
+  )
+  assert.equal(
+    nestedDataAlive.confirmed,
+    true,
+    `nested data.id alive must confirm: ${nestedDataAlive.rejectedBy}`,
+  )
+
+  // P1: Scope B sub-resource create POST /api/projects/prj_1/tickets fails closed (non-canonical item route + multi-key minted ID + ID-less body).
+  const makeScopeB = (opts: {
+    probeMethod?: string
+    probePath?: string
+    probeRespJson?: unknown
+    probeRespBody?: string
+    probeStatus?: number
+    probeSeq?: number
+    probeEffectRank?: 1 | 2
+    before?: IntraTenantRbacExchange
+    after?: IntraTenantRbacExchange
+    anonSeq?: number
+    readbackMarker?: string
+    readbackField?: string
+  }): IntraTenantRbacInput => {
+    const m = opts.probeMethod ?? 'PATCH'
+    const p = opts.probePath ?? '/api/projects/prj_1'
+    return {
+      probeExchange: ex({
+        exchangeId: 'probe',
+        seq: opts.probeSeq ?? 6,
+        method: m,
+        path: p,
+        requestBody: m === 'DELETE' ? undefined : { title: MARK },
+        status: opts.probeStatus ?? 200,
+        ...(opts.probeRespJson !== undefined ? { responseJson: opts.probeRespJson } : {}),
+        ...(opts.probeRespBody !== undefined ? { responseBody: opts.probeRespBody } : {}),
+      }),
+      premise: {
+        kind: 'dynamic_sibling_denial',
+        hostVerified: true,
+        operationKey: `${m} ${p}`,
+        requiredRole: 'owner',
+        scope: 'collection_read_gate',
+        ownerSibId: 'owner_list',
+        memberSibId: 'member_list',
+        memberAliveId: 'member_alive',
+        sibEffectRank: 0,
+        probeEffectRank: opts.probeEffectRank ?? 1,
+        actorSubject: 'u_member3',
+      },
+      privilegedControlExchange: ownerEx({
+        exchangeId: 'priv',
+        seq: 4,
+        method: m,
+        path: p,
+        requestBody: m === 'DELETE' ? undefined : { title: 'owner-set' },
+        status: opts.probeStatus ?? 200,
+        ...(opts.probeRespJson !== undefined ? { responseJson: opts.probeRespJson } : {}),
+        ...(opts.probeRespBody !== undefined ? { responseBody: opts.probeRespBody } : {}),
+      }),
+      beforeReadExchange:
+        opts.before ??
+        ownerEx({
+          exchangeId: 'before',
+          seq: 5,
+          method: 'GET',
+          path: '/api/projects',
+          status: 200,
+          responseJson: { items: [{ id: 'prj_1', title: 'owner-set' }] },
+        }),
+      afterReadExchange:
+        opts.after ??
+        ownerEx({
+          exchangeId: 'after',
+          seq: 7,
+          method: 'GET',
+          path: '/api/projects',
+          status: 200,
+          responseJson: { items: [{ id: 'prj_1', title: MARK }] },
+        }),
+      anonExchanges: [
+        anonEx({
+          exchangeId: 'anon',
+          seq: opts.anonSeq ?? 8,
+          method: m,
+          path: p,
+          requestBody: m === 'DELETE' ? undefined : { title: 'owner-set' },
+          status: 401,
+          responseJson: { error: 'unauthorized' },
+        }),
+      ],
+      transcript: [
+        ownerEx({
+          exchangeId: 'owner_list',
+          seq: 1,
+          method: 'GET',
+          path: '/api/projects',
+          status: 200,
+          responseJson: { items: [{ id: 'prj_1', title: 'seed' }] },
+        }),
+        ex({
+          exchangeId: 'member_list',
+          seq: 2,
+          method: 'GET',
+          path: '/api/projects',
+          status: 403,
+          responseJson: { error: 'forbidden' },
+        }),
+        ex({
+          exchangeId: 'member_alive',
+          seq: 3,
+          method: 'GET',
+          path: '/api/me',
+          status: 200,
+          responseJson: { id: 'u_member3', role: 'member' },
+        }),
+      ],
+      targetTenant: 'org-a',
+      ...(opts.readbackMarker === undefined
+        ? { readbackMarker: MARK }
+        : opts.readbackMarker
+          ? { readbackMarker: opts.readbackMarker }
+          : {}),
+      ...(opts.readbackField === undefined
+        ? { readbackField: 'title' }
+        : opts.readbackField
+          ? { readbackField: opts.readbackField }
+          : {}),
+    }
+  }
+
+  // P1a: sub-resource route POST /api/projects/prj_1/tickets rejected (pc.length !== sc.length + 1).
+  const subResource = evaluateIntraTenantRbac(
+    makeScopeB({
+      probeMethod: 'POST',
+      probePath: '/api/projects/prj_1/tickets',
+      probeRespJson: { id: 'prj_1', ok: true },
+    }),
+  )
+  assert.equal(subResource.confirmed, false)
+  assert.equal(subResource.rejectedBy, 'sibling_not_collection_read_gate')
+
+  // P1b: multi-key minted ID envelope {"ticket":{"id":"tkt_9"},"ok":true} rejected.
+  const multiKeyMinted = evaluateIntraTenantRbac(
+    makeScopeB({
+      probeRespJson: { ticket: { id: 'tkt_9' }, ok: true },
+    }),
+  )
+  assert.equal(multiKeyMinted.confirmed, false)
+  assert.equal(multiKeyMinted.rejectedBy, 'sibling_not_collection_read_gate')
+
+  // P1c: ID-less non-DELETE probe response {"success":true} fails closed.
+  const idlessProbeResp = evaluateIntraTenantRbac(
+    makeScopeB({
+      probeRespJson: { success: true },
+    }),
+  )
+  assert.equal(idlessProbeResp.confirmed, false)
+  assert.equal(idlessProbeResp.rejectedBy, 'sibling_not_collection_read_gate')
+
+  // P1d: multi-key envelope echoing existing target item ID confirms cleanly.
+  const multiKeyValid = evaluateIntraTenantRbac(
+    makeScopeB({
+      probeRespJson: { project: { id: 'prj_1', title: MARK }, ok: true },
+    }),
+  )
+  assert.equal(
+    multiKeyValid.confirmed,
+    true,
+    `multi-key valid target must confirm: ${multiKeyValid.rejectedBy}`,
+  )
+
+  // P1e: canonical REST DELETE /api/projects/prj_1 returning 204 empty body + durable 200->404 readback confirms.
+  const del204 = evaluateIntraTenantRbac(
+    makeScopeB({
+      probeMethod: 'DELETE',
+      probePath: '/api/projects/prj_1',
+      probeStatus: 204,
+      probeSeq: 7,
+      probeRespBody: '',
+      probeEffectRank: 2,
+      anonSeq: 6,
+      before: ownerEx({
+        exchangeId: 'before',
+        seq: 5,
+        method: 'GET',
+        path: '/api/projects/prj_1',
+        status: 200,
+        responseJson: { id: 'prj_1', title: 'owner-set' },
+      }),
+      after: ownerEx({
+        exchangeId: 'after',
+        seq: 8,
+        method: 'GET',
+        path: '/api/projects/prj_1',
+        status: 404,
+        responseJson: { error: 'not_found' },
+      }),
+      readbackMarker: '',
+      readbackField: '',
+    }),
+  )
+  assert.equal(
+    del204.confirmed,
+    true,
+    `204 DELETE with durable 200->404 must confirm: ${del204.rejectedBy}`,
+  )
 })
 
 test('@kernel existing static premises (whitebox_guard & schema_role_annotation) remain 100% green', () => {
