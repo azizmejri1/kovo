@@ -936,6 +936,71 @@ describe('dispatch-worker: research mode worker registry', () => {
   })
 })
 
+describe('dispatch-worker: worker registry records the model that actually runs', () => {
+  type Handle = { path: string; stream: string } | null
+  const reg = mod as unknown as {
+    registerWorkerStart(
+      info: { worktree: string; opts: Record<string, string> },
+      deps: { env: Record<string, string | undefined>; spawnImpl: () => { on(): void; unref(): void } },
+    ): Handle
+    registerWorkerModel(handle: Handle, model: string): void
+    runDispatch(opts: Record<string, unknown>, deps: Record<string, unknown>): Promise<DispatchResult>
+  }
+  const OPENCODE = 'opencode-go/deepseek-v4.1-flash'
+  const gitRepo = (): { repo: string; env: Record<string, string | undefined> } => {
+    const repo = makeWorktree()
+    const git = (...args: string[]) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' })
+    assert.equal(git('init', '-q', '-b', 'agents/model-reg').status, 0)
+    const commit = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'i']
+    assert.equal(git(...commit).status, 0)
+    const state = mkdtempSync(join(tmpdir(), 'kovo-dispatch-state-'))
+    tmpRoots.push(state)
+    return { repo, env: { PATH: process.env.PATH, KOVO_STATE_DIR: state } }
+  }
+  const entryOf = (handle: Handle) =>
+    (JSON.parse(readFileSync(handle!.path, 'utf8')) as { workers: Record<string, Record<string, unknown>> }).workers[handle!.stream]
+  const spawnImpl = () => ({ on() {}, unref() {} })
+
+  it('security-adjacent + --fallback opencode registers the opencode model, not Opus', () => {
+    const { repo, env } = gitRepo()
+    const opts = { tier: 'security-adjacent', mode: 'implement', fallback: 'opencode', expectedModel: EXPECTED }
+    const handle = reg.registerWorkerStart({ worktree: repo, opts }, { env, spawnImpl })
+    assert.ok(handle)
+    assert.equal(entryOf(handle).model, OPENCODE)
+  })
+
+  it('standard tier registers Opus, then a mid-run opencode switch updates the running entry', () => {
+    const { repo, env } = gitRepo()
+    const opts = { tier: 'standard', mode: 'implement', fallback: 'handoff', expectedModel: EXPECTED }
+    const handle = reg.registerWorkerStart({ worktree: repo, opts }, { env, spawnImpl })
+    assert.equal(entryOf(handle).model, EXPECTED)
+    reg.registerWorkerModel(handle, OPENCODE)
+    assert.equal(entryOf(handle).model, OPENCODE)
+    assert.equal(entryOf(handle).status, 'running')
+  })
+
+  it('runDispatch logs the opencode start model and signals the switch before spawning opencode', async () => {
+    for (const tier of ['security-adjacent', 'standard'] as const) {
+      const worktree = makeWorktree()
+      const frames = tier === 'standard' ? [init(), assistant('claude-opus-4-8')] : []
+      const { spawnImpl: spawn, calls } = mockSpawn({ frames }, 0)
+      const err = sink()
+      const seen: Array<{ model: string; spawned: number }> = []
+      await reg.runDispatch(
+        { prompt: 'p', tier, fallback: 'opencode', worktree },
+        {
+          spawnImpl: spawn, claudeBin: 'mock-claude', opencodeBin: 'mock-opencode', stdout: sink(), stderr: err,
+          env: { PATH: '/usr/bin' }, killGraceMs: 50, transientRetryDelayMs: 0,
+          onWorkerModel: (model: string) => seen.push({ model, spawned: calls.filter((c) => c.command === 'mock-opencode').length }),
+        },
+      )
+      assert.deepEqual(seen, [{ model: OPENCODE, spawned: 0 }], tier)
+      const start = err.text().split('\n').find((l) => l.startsWith('[dispatch-worker] start '))
+      assert.match(start ?? '', tier === 'standard' ? / model=claude-opus-5-5 / : / model=opencode-go\/deepseek-v4\.1-flash /)
+    }
+  })
+})
+
 // ---------- 4. security-adjacent pre-routing ----------
 
 describe('dispatch-worker: security-adjacent pre-router', () => {

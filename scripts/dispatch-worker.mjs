@@ -104,6 +104,8 @@ export const OPENCODE_MODEL = 'opencode-go/deepseek-v4.1-flash'
 export const NEXT_TIER = 'gemini-neon'
 export const TERTIARY_TIER = OPENCODE_MODEL
 export const SECURITY_ADJACENT_REASON = 'pre-routed:security-adjacent'
+/** Model a dispatch actually starts on: security-adjacent + `--fallback opencode` never spawns claude. */
+export const startModel = (opts) => (opts.tier === 'security-adjacent' && opts.fallback === 'opencode' ? OPENCODE_MODEL : opts.expectedModel)
 export const REVIEW_TOOLS = 'Read,Grep,Glob'
 /**
  * research mode: read-only tools + `Agent`. `--tools` bounds EVERY subagent's tool pool too (built-in
@@ -1402,7 +1404,7 @@ export async function runDispatch(options, deps = {}) {
     if (!quiet) writeLine(stderr, text)
     log?.write(`${text}\n`)
   }
-  writeLine(stderr, `[dispatch-worker] start tier=${opts.tier} mode=${opts.mode} model=${opts.expectedModel} mem_cap=${memCapToken(memCap)} log=${log?.path ?? '-'}${quiet ? '' : ' (stream)'}`)
+  writeLine(stderr, `[dispatch-worker] start tier=${opts.tier} mode=${opts.mode} model=${startModel(opts)} mem_cap=${memCapToken(memCap)} log=${log?.path ?? '-'}${quiet ? '' : ' (stream)'}`)
 
   let opencodeTail = ''
   const captureOpencode = (chunk) => {
@@ -1436,6 +1438,7 @@ export async function runDispatch(options, deps = {}) {
       return { exitCode: HANDOFF_EXIT_CODE, action: 'handoff', reason: record.reason, handoffPath, memPeak, autoFallback }
     }
     if (!resolveExecutable(opencodeBin, env)) return fail('unavailable', 'opencode-binary-not-found')
+    onWorkerModel(OPENCODE_MODEL)
     const beforeHead = gitOut(worktree, ['rev-parse', 'HEAD'])
     const beforeDirty = gitDirtyLines(worktree)
     writeLine(stderr, `[dispatch-worker] auto-fallback: ${stopClass} on ${opts.expectedModel}; running opencode on the preserved worktree (this job only)`)
@@ -1455,6 +1458,14 @@ export async function runDispatch(options, deps = {}) {
     return { exitCode: 0, action: 'auto-fallback', reason: record.reason, handoffPath, memPeak, autoFallback }
   }
 
+  // Keep worker-registry.json's `model` truthful when the job switches to opencode mid-run.
+  const onWorkerModel = (model) => {
+    try {
+      deps.onWorkerModel?.(model)
+    } catch (err) {
+      writeLine(stderr, `[dispatch-worker] worker registry model hook failed: ${err?.message ?? err}`)
+    }
+  }
   const escalate = async (rawRecord, outcome) => {
     const stopClass = outcome.stopClass
     postCommit = opts.mode === 'implement' ? postCommitStop({ startHead, facts: progress() }) : null
@@ -1463,6 +1474,7 @@ export async function runDispatch(options, deps = {}) {
     writeLine(stderr, `[dispatch-worker] handoff written: ${handoffPath} (reason: ${record.reason})`)
     if (stopClass && autoFallbackApplicability(opts).applies) return runAutoFallback(record, handoffPath, stopClass)
     if (opts.fallback === 'opencode') {
+      onWorkerModel(OPENCODE_MODEL)
       const oc = await runOpencode({
         worktree, prompt: workerPrompt, mode: opts.mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput: captureOpencode, signal: deps.signal, memCap,
       })
@@ -1620,7 +1632,7 @@ export function registerWorkerStart({ worktree, opts }, { env = process.env, std
     const stream = research ? `research:${basename(worktree)}:${process.pid}` : basename(worktree)
     const startedAt = new Date().toISOString()
     upsertWorkerRegistry(path, stream, {
-      stream, worktree, ...(research ? { checkoutBranch: branch } : { branch }), tier: opts.tier, mode: opts.mode, model: opts.expectedModel,
+      stream, worktree, ...(research ? { checkoutBranch: branch } : { branch }), tier: opts.tier, mode: opts.mode, model: startModel(opts),
       pid: process.pid, status: 'running', startedAt, exitCode: null, finishedAt: null, headSha: null,
     })
     const child = spawnImpl(process.execPath, syncPrioritiesArgs(path), { detached: true, stdio: ['ignore', 'ignore', 'inherit'], env })
@@ -1630,6 +1642,16 @@ export function registerWorkerStart({ worktree, opts }, { env = process.env, std
   } catch (err) {
     writeLine(stderr, `[dispatch-worker] worker registry start skipped: ${err?.message ?? err}`)
     return null
+  }
+}
+
+/** Record the model a running worker switched to (e.g. the opencode fallback). */
+export function registerWorkerModel(handle, model, { stderr = process.stderr } = {}) {
+  if (!handle) return
+  try {
+    upsertWorkerRegistry(handle.path, handle.stream, { model })
+  } catch (err) {
+    writeLine(stderr, `[dispatch-worker] worker registry model skipped: ${err?.message ?? err}`)
   }
 }
 
@@ -1670,6 +1692,7 @@ async function main() {
       onWorkerStart: (info) => {
         handle = registerWorkerStart(info)
       },
+      onWorkerModel: (model) => registerWorkerModel(handle, model),
     }))
   } finally {
     registerWorkerExit(handle, exitCode, { oom, subagents })
