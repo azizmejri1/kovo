@@ -27,6 +27,7 @@
 import { createHash } from 'node:crypto'
 import { normalizePathTemplate } from '../core/url/path-shape.ts'
 import { semanticHttpStatus, type SemanticOutcome } from '../protocol/index.ts'
+import { mintOperationKey, splitOperationSuffix, type CanonicalOperationKey } from '../protocol/operation-key.ts'
 
 /** Caller-set request header bag (case-insensitive names; array values join with `,`). Used for keying only; never stored. */
 export type NegativeCacheHeaderBag = Readonly<Record<string, string | readonly string[] | undefined>>
@@ -152,9 +153,15 @@ function normalizeOriginKey(origin: string): string {
   return trimmed.length > 1 && trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed
 }
 
-/** Canonical operation key component: the caller's IR key, else the REST-equivalent `METHOD /normalized/path`. */
-function canonicalOperationKey(method: string, pathTemplate: string, operationKey: string | undefined): string {
+/**
+ * Canonical operation key component: the caller's IR key, else the REST-equivalent `METHOD /normalized/path`. A key-less
+ * template carrying a protocol `#<opId>` suffix (`#gql:` / `#next-action:` / `#ns:`) is minted with the suffix split off
+ * BEFORE path normalization, so distinct multiplexed operations never collapse onto one transport path.
+ */
+function canonicalOperationKey(method: string, pathTemplate: string, operationKey: string | undefined): CanonicalOperationKey | string {
   const explicit = typeof operationKey === 'string' ? operationKey.trim() : ''
+  const split = splitOperationSuffix(pathTemplate)
+  if (!explicit && split.opId) return mintOperationKey({ method, endpoint: normalizePathTemplate(split.path), opId: split.opId })
   return explicit.length > 0 ? explicit : `${method.trim().toUpperCase()} ${normalizePathTemplate(pathTemplate)}`
 }
 
@@ -211,7 +218,7 @@ export class NegativeKnowledgeCache {
     const method = input.method.trim().toUpperCase()
     const pathTemplate = normalizePathTemplate(input.pathTemplate)
     const origin = normalizeOriginKey(input.origin)
-    const operationKey = canonicalOperationKey(method, pathTemplate, input.operationKey)
+    const operationKey = canonicalOperationKey(method, input.pathTemplate, input.operationKey)
     const headerDigest = negativeCacheHeaderDigest(input.requestHeaders)
     const key = buildNegativeKey(origin, operationKey, credentialKey, input.stateEpoch, headerDigest)
     const existing = this.entries.get(key)

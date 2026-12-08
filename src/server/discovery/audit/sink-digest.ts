@@ -8,6 +8,8 @@
  * hypotheses into `static_surface_rows` (structural metadata only) plus a counts-and-digest summary for telemetry.
  */
 import { createHash } from 'node:crypto'
+import { splitLeadOperationKey } from '../../core/url/lead-operation-key.ts'
+import { splitOperationSuffix } from '../../protocol/operation-key.ts'
 import type { StaticSurfaceIndex, StaticSurfaceRow } from '../../storage/repos/run-funnel-ledger.ts'
 import type { RouteIRResult } from '../route-ir/index.ts'
 import {
@@ -81,17 +83,19 @@ function enclosingResolver(source: RepoSourceIndex | null) {
   }
 }
 
-/** `[protocol:]METHOD /path` operation key -> its method + path (no route IR record at the entrypoint site). */
+/**
+ * `[protocol:]METHOD /path[#opId]` operation key -> its method + suffix-free path template (no route IR record at the
+ * entrypoint site), via the canonical key splitters. The row keeps the full key verbatim in `operationKey`, so the
+ * protocol opId (`#gql:` / `#next-action:` / `#ns:`) is never lost; `pathTemplate` matches the route-row shape.
+ */
 function methodPathOf(operationKey: string): {
   method: string | null
   pathTemplate: string | null
 } {
-  const space = operationKey.indexOf(' ')
-  const head = space > 0 ? operationKey.substring(0, space) : ''
+  const { method: head, path } = splitLeadOperationKey(operationKey)
   const method = head.substring(head.lastIndexOf(':') + 1)
   if (!method || method !== method.toUpperCase()) return { method: null, pathTemplate: null }
-  const rest = operationKey.substring(space + 1).split(' ')[0] ?? ''
-  return { method, pathTemplate: rest || null }
+  return { method, pathTemplate: splitOperationSuffix(path.split(' ')[0] ?? '').path || null }
 }
 
 /**

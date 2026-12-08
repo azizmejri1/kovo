@@ -15,6 +15,8 @@ import type {
 import { decodeRecordedRequest } from '../verify/inline/role-premise-coverage.ts'
 import { finalRbacPremiseRejectCode } from '../verify/leads/reject-lattice.ts'
 import { leadOrigin } from '../verify/leads/rejection-tap.ts'
+import { splitLeadOperationKey } from '../core/url/lead-operation-key.ts'
+import { splitOperationSuffix, type CanonicalOperationKey } from '../protocol/operation-key.ts'
 import { reject } from './tools/verify-finding-host-claim.ts'
 
 const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
@@ -56,14 +58,18 @@ export interface WeakPermPivot {
 const isMissingPremiseCode = (code: string): boolean =>
   finalRbacPremiseRejectCode(code, 'op_unguarded') !== code
 
+/** True when a `[socketio:]METHOD path[#opId]` key carries a recognized protocol opId (never a bare `#fragment`). */
+const isMultiplexedKey = (key: string): boolean =>
+  splitOperationSuffix(splitLeadOperationKey(key).path).opId !== ''
+
 /** Same transport first: a multiplexed (`#opId`) key ranks first for a non-REST probe, a bare-path key for a REST probe. */
 function pivotHint(transport: string, index: PolicyOperationIndex | null | undefined): string {
   const weak = new Set(index?.weakPermOnly ?? [])
   const multiplexed = transport !== 'rest'
   const premised = (index?.guarded ?? []).filter(k => !weak.has(k))
   const ranked = [
-    ...premised.filter(k => k.includes('#') === multiplexed),
-    ...premised.filter(k => k.includes('#') !== multiplexed),
+    ...premised.filter(k => isMultiplexedKey(k) === multiplexed),
+    ...premised.filter(k => isMultiplexedKey(k) !== multiplexed),
   ]
   // kovo-cap: render:lane=weak_perm_pivot_hint — tail counted below.
   const shown = ranked.slice(0, PIVOT_HINT_KEY_LIMIT)
@@ -81,11 +87,14 @@ function pivotHint(transport: string, index: PolicyOperationIndex | null | undef
 
 export function createWeakPermPivot(deps: WeakPermPivotDeps): WeakPermPivot {
   const memo = new Set<string>()
+  // Memo key: origin + the decoded request's full CanonicalOperationKey (protocol opId included, never path-truncated).
+  const memoKey = (origin: string, op: CanonicalOperationKey): string =>
+    `${leadOrigin(origin)} ${op}`
   const operationOf = (id: string | undefined) => {
     const ex = id ? deps.resolveExchange(id) : undefined
     if (!ex) return null
     const req = decodeRecordedRequest(ex)
-    return { key: `${leadOrigin(ex.origin)} ${req.operationKey}`, transport: req.transport }
+    return { key: memoKey(ex.origin, req.operationKey), transport: req.transport }
   }
   // BH21-04: the target is unambiguous only when explicitly named or singly cited; a multi-cite without a terminal never
   // guesses its trailing id (often a readback), so preGate fails open to the kernel and observe needs the judged probe.
