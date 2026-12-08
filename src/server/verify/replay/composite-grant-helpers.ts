@@ -357,6 +357,7 @@ export function extractTargetTenantFromExchange(ex?: {
   const walkJson = (node: unknown, depth: number): void => {
     if (depth > 2 || !node || typeof node !== 'object') return
     if (Array.isArray(node)) {
+      // kovo-cap: physical:TARGET_TENANT_JSON_FANOUT_GUARD — per-array fan-out of the depth<=2 untrusted response walk.
       for (const item of node.slice(0, 8)) walkJson(item, depth + 1)
       return
     }
