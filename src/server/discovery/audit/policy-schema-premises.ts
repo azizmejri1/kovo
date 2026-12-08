@@ -15,7 +15,7 @@
  */
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
-import { mintOperationKey } from '../../protocol/operation-key.ts'
+import { mintOperationKey, type CanonicalOperationKey } from '../../protocol/operation-key.ts'
 import type { DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 import { orderRepoWalkEntries } from './data-access-obligations.ts'
@@ -34,8 +34,12 @@ import { pairServerActionHolders } from './policy-source-walk.ts'
  * `POST /graphql#gql:<kind>:<field>`: shared by resolver decorators and SDL fields. The transport path is the universal GraphQL
  * default, never inferred from file names; the host matcher binds the `#gql:` operation id on any GraphQL transport endpoint.
  */
-const gqlOperationHint = (kind: string, field: string): string =>
-  `POST /graphql#gql:${kind.toLowerCase()}:${field}`
+const gqlOperationHint = (kind: string, field: string): CanonicalOperationKey =>
+  mintOperationKey({
+    method: 'POST',
+    endpoint: '/graphql',
+    opId: `gql:${kind.toLowerCase()}:${field}`,
+  })
 /**
  * C25: canonical `OperationKey` of a route-shaped role-premise operation hint (`METHOD /path[#opId]`, minted with the
  * identity path normalizer so REST keys stay byte-identical); a non-route hint (`delete team (deleteTeam)`) stays verbatim.
@@ -66,9 +70,14 @@ export interface ResolvedServerAction {
   readonly pageRoute: string
 }
 /** `POST <pageRoute>#next-action:<id>`: the one key shape for a paired Server Action (ids are case-insensitive hex). */
-export const serverActionOperationHint = (a: ResolvedServerAction): string =>
-  `POST ${a.pageRoute}#next-action:${a.actionId.toLowerCase()}`
-const SERVER_ACTION_ID_BAD_RE = /[\s\r\n\0]/
+export const serverActionOperationHint = (a: ResolvedServerAction): CanonicalOperationKey =>
+  mintOperationKey({
+    method: 'POST',
+    endpoint: a.pageRoute,
+    opId: `next-action:${a.actionId.toLowerCase()}`,
+  })
+/** Fail closed: an id with whitespace / NUL or a key delimiter (`#`, `?`) cannot mint a `#next-action:` opId, so never binds. */
+const SERVER_ACTION_ID_BAD_RE = /[\s\0#?]/
 function normServerActionPage(a: Pick<NextServerActionBinding, 'pagePath' | 'pageRoute'>): string {
   const raw = (a.pagePath ?? a.pageRoute ?? '/').trim()
   if (!raw) return '/'
