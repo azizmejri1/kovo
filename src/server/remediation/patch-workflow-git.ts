@@ -14,11 +14,10 @@ import {
   openSync,
   readFileSync,
   readdirSync,
-  realpathSync,
   rmSync,
-  statSync,
 } from 'node:fs'
-import { join, relative, resolve } from 'node:path'
+import { join, relative } from 'node:path'
+import type { ScopedRepoPath } from '../../shared/brands.ts'
 import type {
   CausalEdgeBinding,
   CompositeProofReceipt,
@@ -30,6 +29,11 @@ import type {
   HostSignableRecord,
   HostTranscriptEntry,
 } from '../composite-receipt.ts'
+import {
+  mintScopedRepoPath,
+  mintScopedScratchPath,
+  type ScopedRepoReadPolicy,
+} from '../core/fs/scoped-path.ts'
 import { parseUnifiedDiff } from '../unified-diff.ts'
 import { isSensitiveRepoEntry, isSensitiveRepoRelativePath } from '../verify/inline/exec-verify.ts'
 import {
@@ -44,6 +48,15 @@ import {
 } from './patch-workflow-types.ts'
 
 const NO_FOLLOW = (fsConstants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0
+
+/** H-39 secret exclusion applied by the canonical repo jail to every patch-workflow repo read. */
+const PATCH_REPO_READ_POLICY: ScopedRepoReadPolicy = { isSecretPath: isSensitiveRepoRelativePath }
+/** Mounted repo roots are directories: also refuse a secret-classified DIRECTORY leaf (`.ssh`, `.git`, ...). */
+const PATCH_REPO_DIR_POLICY: ScopedRepoReadPolicy = {
+  isSecretPath: rel =>
+    isSensitiveRepoRelativePath(rel) ||
+    isSensitiveRepoEntry(rel, rel.split('/').pop() ?? rel, true),
+}
 
 export const SKIP_SCAN_DIRS = new Set([
   'node_modules',
@@ -91,47 +104,27 @@ export const normalizeRepoRelPath = (file: string): string =>
     .replace(/\\/g, '/')
     .replace(/^[ab]\//, '')
 
-export function validateRepoPath(reposDir: string, repo: string): string {
+/**
+ * Resolve a mounted repo dir through the canonical jail (`mintScopedRepoPath`): the name must stay inside the
+ * real `reposDir`, contain no `..`/NUL, cross no symlink in any segment, avoid H-39 secret paths, and name an
+ * existing directory. Any rejection throws (fail closed).
+ */
+export function validateRepoPath(reposDir: string, repo: string): ScopedRepoPath {
   const cleanRepo = repo.replace(/^\/+|\/+$/g, '')
-  if (
-    !cleanRepo ||
-    cleanRepo.includes('\0') ||
-    cleanRepo.split('/').some(seg => seg === '..' || seg === '.')
-  ) {
-    throw new Error(`Invalid repository name for patch workflow: "${repo}"`)
+  const repoRoot = cleanRepo ? mintScopedRepoPath(reposDir, cleanRepo, PATCH_REPO_DIR_POLICY) : null
+  if (repoRoot === null || !lstatSync(repoRoot).isDirectory()) {
+    throw new Error(
+      `Mounted repository not found or not patchable (needs a symlink-free, non-secret directory inside the repos root): "${repo}"`,
+    )
   }
-  const baseReal = realpathSync(reposDir)
-  const target = resolve(baseReal, cleanRepo)
-  if (
-    relative(baseReal, target).startsWith('..') ||
-    !existsSync(target) ||
-    !statSync(target).isDirectory()
-  ) {
-    throw new Error(`Mounted repository not found: ${cleanRepo}`)
-  }
-  if (isSymlink(target))
-    throw new Error(`Mounted repository is a symlink and cannot be patched: ${cleanRepo}`)
-  return realpathSync(target)
+  return repoRoot
 }
 
-/** Safely read a repo-relative regular file; refuses traversal, symlinks in any segment, and H-39 sensitive paths. */
+/** Safely read a repo-relative regular file through the canonical jail (traversal, any-segment symlink, H-39 secret paths all refused). */
 export function safeReadRepoFile(repoRoot: string, relFile: string): string | null {
   const clean = normalizeRepoRelPath(relFile)
-  if (
-    !clean ||
-    clean.includes('\0') ||
-    clean.split('/').some(seg => !seg || seg === '.' || seg === '..')
-  )
-    return null
-  if (isSensitiveRepoRelativePath(clean)) return null
-  const full = resolve(repoRoot, clean)
-  if (relative(repoRoot, full).startsWith('..') || !existsSync(full)) return null
-  let cur = repoRoot
-  for (const seg of clean.split('/')) {
-    cur = join(cur, seg)
-    if (isSymlink(cur)) return null
-  }
-  return readRegularFileNoFollow(full)
+  const file = clean ? mintScopedRepoPath(repoRoot, clean, PATCH_REPO_READ_POLICY) : null
+  return file === null ? null : readRegularFileNoFollow(file)
 }
 
 /** Copy a repo into an isolated work dir without following links (optionally excluding H-39 sensitive entries). */
@@ -302,8 +295,10 @@ export function workspaceMatchesBackupForPaths(
   for (const rel of touchedPaths) {
     const clean = normalizeRepoRelPath(rel)
     if (!clean) continue
-    const tPath = join(targetDir, clean),
-      bPath = join(backupDir, clean)
+    // Scratch jail: an escaping, traversing, or symlinked touched path can never prove a clean workspace.
+    const tPath = mintScopedScratchPath(targetDir, clean),
+      bPath = mintScopedScratchPath(backupDir, clean)
+    if (tPath === null || bPath === null) return false
     const tExists = existsSync(tPath),
       bExists = existsSync(bPath)
     if (tExists !== bExists) return false
@@ -319,8 +314,8 @@ export function buildIdentityDiffForDir(
 ): string | null {
   const tryFile = (rel: string): string | null => {
     const clean = normalizeRepoRelPath(rel)
-    if (!clean || isSensitiveRepoRelativePath(clean)) return null
-    const content = readRegularFileNoFollow(join(rootDir, clean))
+    const file = clean ? mintScopedRepoPath(rootDir, clean, PATCH_REPO_READ_POLICY) : null
+    const content = file === null ? null : readRegularFileNoFollow(file)
     if (!content) return null
     const firstLine = content.replace(/\r\n/g, '\n').split('\n')[0] ?? ''
     return [
