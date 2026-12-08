@@ -617,7 +617,8 @@ async function executeWorkerTool(
       : []
     const dedupeKey = `${oracle}|${opId}`
     if (state.confirmedOps.has(dedupeKey) || state.confirmedOps.has(opId)) {
-      return { output: JSON.stringify({ confirmed: true, alreadyConfirmed: true }), done: false }
+      // Dedupe only: the kernel verdict for this op was already recorded; never re-mint one here.
+      return { output: JSON.stringify({ alreadyConfirmed: true, opId }), done: false }
     }
     const verdict = await state.rt.kernel.prove({ oracle, hypothesis, opId, evidenceRefs })
     state.rt.telemetry.recordCounter(
