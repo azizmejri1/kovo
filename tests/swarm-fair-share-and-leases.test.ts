@@ -1,6 +1,6 @@
 /**
  * C29 / C30 swarm cutover seams wired into the live Swarm engine (hermetic, fake drivers, `$0` LLM, < 3s):
- *   (a) 4-lane fair-share admission converges to the registered lane shares at run scale (thousands of queued units);
+ *   (a) 2-lane (leads / surface) fair-share admission converges to the registered lane shares at run scale (thousands of queued units);
  *   (b) finite work-class turn leases: the unit-wide non-confirming verify breaker, the single progress renewal, and
  *       the active-hunter wind-down wrap-up turn (preemptible workers only);
  *   (c) the burn-rate pool pacer widens while spend lags and never passes the LLM concurrency governor limit;
@@ -81,7 +81,7 @@ const unitOf = (module: string, extra: Partial<SwarmWorkUnit> = {}): SwarmWorkUn
   ...extra,
 })
 
-describe('4-lane fair-share admission at run scale', () => {
+describe('2-lane fair-share admission at run scale', () => {
   it('admits 3,500 queued units with every lane converging to its registered share (class-level guard)', () => {
     const units: SwarmWorkUnit[] = []
     for (let i = 0; i < 1_000; i++)
@@ -112,7 +112,7 @@ describe('4-lane fair-share admission at run scale', () => {
     assert.ok(performance.now() - started < 2_500, 'run-scale admission stays fast')
     const window = picks.slice(0, 100)
     for (const lane of Object.keys(SWARM_LANE_SHARES) as SwarmLane[]) {
-      const n = window.filter(u => swarmLaneOf(u.module) === lane).length
+      const n = window.filter(u => swarmLaneOf(u) === lane).length
       assert.ok(Math.abs(n - SWARM_LANE_SHARES[lane] * 100) <= 1, `${lane}: ${n}/100`)
     }
     const hypSpt = picks
@@ -121,7 +121,7 @@ describe('4-lane fair-share admission at run scale', () => {
     assert.deepEqual(
       hypSpt,
       [...hypSpt].sort((a, b) => b - a),
-      'hyp lane serves SPT desc',
+      'surface lane serves hyp units SPT desc',
     )
   })
 })

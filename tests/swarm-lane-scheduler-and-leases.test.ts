@@ -1,6 +1,5 @@
 /**
  * C29 W0A swarm scheduling primitives (pure, hermetic, `$0` LLM):
- *   (a) 4-lane fair-share scheduler admits every `hyp/*` SPT tier (SPT desc) even under heavy `bp/*` bursts;
  *   (b) finite work-class turn leases, the single progress renewal, the non-confirming verify breaker and wind-down;
  *   (c) burn-rate pacer widens 16 -> 32 while spend lags, never past the LLM concurrency governor limit;
  *   (d) resource-grouped Autorize coalescing packs 4-8 operations per unit without dropping any dossier;
@@ -14,7 +13,6 @@ import {
   CODE_AUDITOR_POOL_BOUNDS,
   SWARM_AUTORIZE_COALESCE,
   SWARM_BURN_RATE_PACER,
-  SWARM_LANE_SHARES,
   SWARM_WORK_CLASS_LEASES,
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import { resolveCodeAuditorUsdCeiling } from '../src/server/core/budgets/run-safety-budgets-llm.ts'
@@ -33,14 +31,7 @@ import {
   planAutorizeWorkUnits,
 } from '../src/server/engine/autorize-handoff.ts'
 import type { AutorizeAnomalyDossier } from '../src/server/engine/autorize-confirm.ts'
-import {
-  createLaneDeficits,
-  resolveBurnRatePoolWidth,
-  selectNextLaneUnit,
-  swarmLaneOf,
-  type LaneQueueUnit,
-  type SwarmLane,
-} from '../src/server/engine/swarm-lane-scheduler.ts'
+import { resolveBurnRatePoolWidth } from '../src/server/engine/swarm-lane-scheduler.ts'
 import {
   advanceTurnLease,
   createTurnLeaseState,
@@ -53,67 +44,6 @@ import {
   resolveV9AssetConcurrency,
   sessionAssetSurface,
 } from '../src/server/orchestration/run-session-turn-sources.ts'
-
-const unit = (module: string, spt?: number): LaneQueueUnit => ({
-  module,
-  ...(spt === undefined ? {} : { structuralPriorityTier: spt }),
-})
-
-describe('4-lane fair-share scheduler', () => {
-  it('admits all 20 hyp units across every SPT tier (SPT desc) during a heavy bp burst', () => {
-    const deficits = createLaneDeficits()
-    const spts = Array.from({ length: 20 }, (_, i) => (i * 7) % 18)
-    const queue: LaneQueueUnit[] = spts.map((spt, i) => unit(`hyp/family-${i}/cluster`, spt))
-    let bpSeq = 0
-    const admitted: LaneQueueUnit[] = []
-    for (let pick = 0; pick < 40; pick++) {
-      for (let k = 0; k < 3; k++) queue.push(unit(`bp/blueprint-${bpSeq++}`))
-      const sel = selectNextLaneUnit(queue, deficits)
-      assert.ok(sel)
-      queue.splice(sel.index, 1)
-      admitted.push(sel.unit)
-    }
-    const hyp = admitted.filter(u => swarmLaneOf(u.module) === 'hyp')
-    assert.equal(hyp.length, 20, '20/20 hyp admitted inside 40 picks')
-    assert.ok(
-      hyp.some(u => (u.structuralPriorityTier ?? 0) < 8),
-      'low-SPT hyp units are never locked out',
-    )
-    const order = hyp.map(u => u.structuralPriorityTier ?? 0)
-    assert.deepEqual(
-      order,
-      [...order].sort((a, b) => b - a),
-      'hyp lane drains SPT desc',
-    )
-  })
-
-  it('converges to the lane shares when every lane has work, and steals empty-lane share', () => {
-    const deficits = createLaneDeficits()
-    const queue: LaneQueueUnit[] = []
-    for (let i = 0; i < 100; i++)
-      queue.push(
-        unit(`hyp/f/${i}`, 9),
-        unit(`bp/${i}`),
-        unit(`autorize/rest/op_${i}`),
-        unit(`GET /r${i}`),
-      )
-    const counts: Record<SwarmLane, number> = { hyp: 0, bp: 0, autorize: 0, sweep: 0 }
-    for (let pick = 0; pick < 100; pick++) {
-      const sel = selectNextLaneUnit(queue, deficits)!
-      queue.splice(sel.index, 1)
-      counts[sel.lane]++
-    }
-    for (const lane of Object.keys(SWARM_LANE_SHARES) as SwarmLane[])
-      assert.ok(
-        Math.abs(counts[lane] - SWARM_LANE_SHARES[lane] * 100) <= 1,
-        `${lane}: ${counts[lane]}`,
-      )
-    const only = [unit('bp/x'), unit('GET /a')]
-    const sel = selectNextLaneUnit(only, createLaneDeficits())!
-    assert.deepEqual([...sel.stolenFrom].sort(), ['autorize', 'hyp'])
-    assert.equal(selectNextLaneUnit([], createLaneDeficits()), null)
-  })
-})
 
 describe('finite work-class turn leases', () => {
   it('resolves a finite lease for every work class', () => {

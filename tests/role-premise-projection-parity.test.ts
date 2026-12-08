@@ -3,12 +3,11 @@
  * structural coverage index (`buildPolicyOperationIndex`) read ONE projection (`role-premise-projection.ts`), so
  * `op_guarded` is claimed only where the kernel can bind a premise. A restricted operation the projection cannot bind
  * (weak role-less permission guard, non-privileged role premise, a privileged role absent from the guard evidence)
- * settles `op_guarded_unbindable` and routes into the weak-permission pivot instead of a generic missing-premise loop
+ * settles `op_guarded_unbindable` with a `weak_perm_only` basis instead of a generic missing-premise loop
  * (control vs. variant; the settlement never refutes, never confirms, and the kernel stays untouched).
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createWeakPermPivot } from '../src/server/engine/rbac-weak-perm-pivot.ts'
 import { settleVerifyFindingRejection } from '../src/server/engine/verify-reject-leads.ts'
 import type { RecordedRequestExchange } from '../src/server/verify/compiler/trace-proof-compiler-types.ts'
 import { buildHostRolePremisesFromPolicy as verifierProjection } from '../src/server/verify/inline/live-tenancy-verifier.ts'
@@ -113,17 +112,11 @@ test('(a) a kernel-bindable premise classifies op_guarded and keeps the premise_
   )
 })
 
-test('(b) weak_perm-only and unbindable role premises settle op_guarded_unbindable and route to the weak-perm pivot', () => {
+test('(b) weak_perm-only and unbindable role premises settle op_guarded_unbindable with a weak_perm_only basis', () => {
   const weak = exchange('hx_patch', 'PATCH', '/api/widgets/4021')
   const nonPriv = exchange('hx_share', 'POST', '/api/widgets/4021/share')
   const unnamed = exchange('hx_lock', 'POST', '/api/widgets/4021/lock')
-  const all = [weak, nonPriv, unnamed]
-  const pivot = createWeakPermPivot({
-    resolveExchange: id => all.find(e => e.exchangeId === id),
-    policyIndex: () => INDEX,
-    onEvicted: () => assert.fail('no eviction expected'),
-  })
-  for (const ex of all) {
+  for (const ex of [weak, nonPriv, unnamed]) {
     const { settled, status } = settle(ex)
     assert.deepEqual(
       [
@@ -136,18 +129,6 @@ test('(b) weak_perm-only and unbindable role premises settle op_guarded_unbindab
       [MISSING, 'premise_gap', 'op_guarded_unbindable', 'weak_perm_only', 'needs_follow_up'],
       ex.exchangeId,
     )
-    const args = { oracle: RBAC, terminalExchangeId: ex.exchangeId }
-    assert.equal(
-      pivot.preGate(args, [ex.exchangeId]),
-      null,
-      'the first attempt always reaches the kernel',
-    )
-    const hint = pivot.observe(args, [ex.exchangeId], settled) ?? ''
-    assert.ok(hint.includes('tenancy_canary'), ex.exchangeId)
-    // The pivot hint only offers kernel-bindable operations, never an unbindable one.
-    assert.ok(hint.includes('DELETE /api/widgets/:id'))
-    for (const k of INDEX.guardedUnbindable ?? []) assert.ok(!hint.includes(k), k)
-    assert.equal(pivot.preGate(args, [ex.exchangeId])?.failureCode, 'rbac_weak_perm_only_repeat')
   }
 })
 
@@ -162,16 +143,6 @@ test('(c) zero FP: unguarded stays final, unbound stays a gap, non-premise codes
     [unbound.settled?.reason, unbound.settled?.premiseCoverage, unbound.status],
     [MISSING, 'op_unbound', 'needs_follow_up'],
   )
-  // A non-premise reject code on an unbindable op is never memoized by the pivot (no FP suppression of real gaps).
-  const weak = exchange('hx_patch', 'PATCH', '/api/widgets/4021')
-  const pivot = createWeakPermPivot({
-    resolveExchange: id => (id === weak.exchangeId ? weak : undefined),
-    policyIndex: () => INDEX,
-    onEvicted: () => assert.fail('no eviction expected'),
-  })
-  const args = { oracle: RBAC, terminalExchangeId: weak.exchangeId }
-  assert.equal(pivot.observe(args, [], settle(weak, 'missing_privileged_control').settled), null)
-  assert.equal(pivot.preGate(args, []), null)
   // No model at all: nothing is guarded, unbindable or settled final.
   assert.deepEqual(buildPolicyOperationIndex(null), { guarded: [], unguarded: [] })
 })

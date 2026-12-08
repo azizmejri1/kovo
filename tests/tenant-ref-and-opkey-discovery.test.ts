@@ -17,9 +17,6 @@ import {
 import { projectStaticSurfaceIndex } from '../src/server/discovery/audit/sink-digest.ts'
 import type { CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import { NegativeKnowledgeCache } from '../src/server/engine/negative-knowledge.ts'
-import { createWeakPermPivot } from '../src/server/engine/rbac-weak-perm-pivot.ts'
-import type { RecordedRequestExchange } from '../src/server/verify/compiler/trace-proof-compiler-types.ts'
-import type { PolicyOperationIndex } from '../src/server/verify/inline/role-premise-coverage.ts'
 
 const ORIGIN = 'https://app.example.test'
 const GQL_KEY = 'POST /graphql#gql:mutation:deleteUser'
@@ -120,42 +117,4 @@ test('negative-knowledge: key-less multiplexed templates never collapse onto one
     exchangeId: 'x3',
   })
   assert.equal(restProof?.operationKey, 'GET /api/users/:id')
-})
-
-const exchange = (id: string, method: string, pathAndQuery: string): RecordedRequestExchange => ({
-  exchangeId: id,
-  origin: ORIGIN,
-  method,
-  pathAndQuery,
-  requestHeaders: { 'content-type': 'application/json' },
-  status: 403,
-  timestampMs: 1,
-})
-
-test('rbac-weak-perm-pivot: a bare `#fragment` key ranks as REST; only protocol opIds rank as multiplexed', () => {
-  const index: PolicyOperationIndex = {
-    guarded: [
-      GQL_KEY,
-      SIO_KEY,
-      'GET /docs#section',
-      'POST /api/projects/:id/archive',
-      'DELETE /api/projects/:id',
-    ],
-    weakPermOnly: ['POST /api/projects/:id/archive'],
-    unguarded: [],
-  }
-  const exchanges = new Map([['hx_1', exchange('hx_1', 'POST', '/api/projects/7/archive')]])
-  const pivot = createWeakPermPivot({
-    resolveExchange: id => exchanges.get(id),
-    policyIndex: () => index,
-    onEvicted: () => {},
-  })
-  const hint = pivot.observe(
-    { oracle: 'intra_tenant_rbac_bfla', terminalExchangeId: 'hx_1' },
-    ['hx_1'],
-    { reason: 'missing_role_restriction_premise', premiseBasis: 'weak_perm_only' },
-  )
-  assert.ok(hint, 'weak-perm-only missing premise yields a pivot hint')
-  const listed = hint.slice(hint.indexOf('operation: ') + 'operation: '.length, -1).split(', ')
-  assert.deepEqual(listed, ['GET /docs#section', 'DELETE /api/projects/:id', GQL_KEY, SIO_KEY])
 })

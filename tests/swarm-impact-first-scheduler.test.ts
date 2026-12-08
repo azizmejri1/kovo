@@ -1,7 +1,7 @@
 /**
  * Impact-first swarm scheduling + Code Auditor reasoning-pool ceilings: >= 75% of scheduled slots on high-impact
  * `hyp/*` work over mixed workloads (no CRUD first-round preemption), the workload-scaled CRUD sweep turn cap (12 on a
- * standard run; surface-scaled, run-fraction and finite-max bounded) on a live coordinator, Pass-2 retry eligibility of
+ * standard run; surface-scaled, run-fraction and finite-max bounded) on a live coordinator, zero Pass-2 retries of
  * high-impact units, CVSS-tiered `BlueprintUnitQueue` order, and the reasoning-pool governor (distinct-pool binding,
  * workload-scaled turns / shard (24 standard), <= 20% run USD, clean tactical fallback). Hermetic, < 5s.
  */
@@ -308,8 +308,8 @@ describe('CRUD sweep turn cap', () => {
   })
 })
 
-describe('Pass-2 retries cover high-impact units', () => {
-  it('an unconfirmed hyp/* unit re-mints once after new seed knowledge lands', () => {
+describe('Pass-2 never retries speculative high-impact units', () => {
+  it('an unconfirmed hyp/* unit never re-mints, even after new seed knowledge lands', () => {
     const board = new SwarmBlackboard()
     const ledger = new SwarmFrontierLedger(board)
     const hyp = unit('hyp/query_injection/orders', 'high_impact_sink')
@@ -321,15 +321,10 @@ describe('Pass-2 retries cover high-impact units', () => {
     ledger.noteFinished('hunter-1', false)
     ledger.noteClaimed('hunter-2', sweep, resolveWorkClassLease(sweep))
     ledger.noteFinished('hunter-2', false)
-    assert.equal(ledger.refresh([A], () => false).retried.length, 0, 'no new seed knowledge yet')
     board.attestTenant('tenant-b')
     const res = ledger.refresh([A], () => false)
-    assert.deepEqual(
-      res.units.map(u => [u.module, u.track]),
-      [['hyp/query_injection/orders', 'high_impact_sink']],
-      'the high-impact unit retries; the plain rest sweep does not',
-    )
-    assert.match(res.units[0]!.brief ?? '', /^Pass-2 retry/)
+    assert.deepEqual(res.units, [], 'neither the hyp/* unit nor the plain rest sweep retries')
+    assert.deepEqual(res.retried, [])
   })
 })
 

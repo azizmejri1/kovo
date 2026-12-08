@@ -415,7 +415,7 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
     actions: [{ tool: 'complete', callId: `k_${req.workerId}_${req.turn}`, reason: 'done' }],
   })
 
-  it('a freed hunter slot serves the queued sibling sweep (pinned sweep-lane head) and then the blueprint', async () => {
+  it('a freed hunter slot serves the queued blueprint (leads lane) and then the pinned sibling sweep', async () => {
     const bb = new SwarmBlackboard()
     const log = launchLog(bb)
     let release!: () => void
@@ -462,9 +462,13 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
     await withTimeout(done, 3_000, 'blueprint preemption')
     const bpModule = queued.enqueued ? queued.unit.module : ''
     assert.match(bpModule, /^bp\/\d+\/missing_authentication$/)
-    // sweep (0.3) out-credits bp (0.25) on the first contested pick; the pending spawn heads the sweep lane.
-    assert.equal(log.launched[1], 'sibling_sweep', 'the sibling sweep claims the freed slot first')
-    assert.equal(log.launched[2], bpModule, 'the blueprint takes the next slot (never starved)')
+    // leads (0.6) out-credits surface (0.4) on the first contested pick; the pending spawn heads the surface lane.
+    assert.equal(log.launched[1], bpModule, 'the blueprint claims the freed slot first')
+    assert.equal(
+      log.launched[2],
+      'sibling_sweep',
+      'the sibling sweep takes the next slot (never starved)',
+    )
   })
 
   it('once wound down, blueprints and Tier-0 hyp/* units run and low-tier planned units never launch', async () => {
@@ -492,7 +496,7 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
       routes,
       staticSurface: {
         routeIr: [],
-        // Both Tier-0 hyp/* units are admitted post-wind-down (the sweep lane's larger share takes the first slot).
+        // Both Tier-0 hyp/* units are admitted post-wind-down (a planned surface unit takes the first slot).
         sinkHypotheses: [
           hypothesis,
           { ...hypothesis, id: 'sink_orm_items', operationKey: 'http:POST /api/items' },
@@ -539,7 +543,7 @@ describe('SwarmCoordinator blueprint preemption and Tier-0 wind-down admission',
     const [first, ...afterWindDown] = log.launched
     assert.ok(
       first !== undefined && !/^(hyp|bp|autorize)\//.test(first),
-      `pre-wind-down: the sweep lane (largest share) ran first: ${first}`,
+      `pre-wind-down: a planned surface unit ran first: ${first}`,
     )
     assert.equal(
       afterWindDown.length,

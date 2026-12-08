@@ -10,7 +10,6 @@
     "src/server/boundary/transport/canary-broker.ts": 1,
     "src/server/boundary/transport/origin-budget-breaker.ts": 1,
     "src/server/engine/entity-factory.ts": 1,
-    "src/server/engine/evidence-bus.ts": 1,
     "src/server/engine/index.ts": 1,
     "src/server/engine/matrix-sweep-confirm.ts": 2,
     "src/server/engine/matrix-sweep.ts": 1,

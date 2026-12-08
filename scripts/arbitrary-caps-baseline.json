@@ -67,7 +67,6 @@
     "src/server/engine/branch-compaction.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/engine/broker-policy.ts": { "ARBITRARY-SLICE": 1, "COUNT-CAP-CONST": 2 },
     "src/server/engine/code-graph-tool.ts": { "COUNT-CAP-CONST": 3 },
-    "src/server/engine/evidence-bus.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/engine/host-timeout-breaker.ts": { "COUNT-CAP-CONST": 2 },
     "src/server/engine/index.ts": { "UNPAGED-STORE-READ": 1 },
     "src/server/engine/live-adapters.ts": { "ARBITRARY-SLICE": 1 },

@@ -27,6 +27,7 @@ import type {
   SwarmExploitBlueprint,
   SwarmObservation,
   SwarmProtocolCluster,
+  SwarmWireRecipe,
   SwarmWorkClaim,
   SwarmWorkUnit,
 } from './swarm-blackboard.ts'
@@ -527,7 +528,7 @@ export function requeueFairShare(queue: SwarmWorkUnit[], added: readonly SwarmWo
   queue.splice(0, queue.length, ...interleaveImpactFirst(tracks))
 }
 
-/** A worked unit retryable on Pass 2 once new host seed knowledge (recipes + attested tenants) lands on the board. */
+/** A worked differential lead retryable on Pass 2 once new seed knowledge for its resource lands on the board. */
 export interface Pass2RetryCandidate {
   readonly unit: SwarmWorkUnit
   readonly seedMark: number
@@ -541,8 +542,8 @@ export interface Pass2FrontierInput {
   /** Claim keys of every unit planned / minted so far (never re-minted). */
   readonly knownClaimKeys: ReadonlySet<string>
   readonly retryable: readonly Pass2RetryCandidate[]
-  /** Current board seed mark (`recipes + tenants`). */
-  readonly seedMark: number
+  /** Current resource-scoped seed mark of a lead (`recipes on its resource + attested tenants`). */
+  readonly seedMarkOf: (unit: SwarmWorkUnit) => number
   readonly isQuarantined: (origin: string) => boolean
 }
 
@@ -554,9 +555,9 @@ export interface Pass2FrontierResult {
 
 /**
  * `$0`-LLM Pass-2 frontier refresh: newly observed live (non-404, status-bearing) operation modules no unit covers mint
- * targeted `rest` / `proto` units, and worked-but-unconfirmed lead units whose seed mark the board has since outgrown
- * (new entity recipes / attested tenants) re-mint once on their original track as `pass: 2` units (the lane scheduler
- * never admits one while a Pass-1 unit is queued). Pure; the caller dedupes by claim key.
+ * targeted `rest` / `proto` units, and worked-but-unconfirmed differential leads whose resource-scoped seed mark the
+ * board has since outgrown (a new entity recipe on its resource / a new attested tenant premise) re-mint once on their
+ * original track as `pass: 2` units (never admitted while a Pass-1 unit is queued). Pure; the caller dedupes.
  */
 export function mintPass2FrontierUnits(input: Pass2FrontierInput): Pass2FrontierResult {
   const inScope = new Set(input.origins)
@@ -589,13 +590,14 @@ export function mintPass2FrontierUnits(input: Pass2FrontierInput): Pass2Frontier
       'no work unit covers them. Hunt and verify each one; settle every lead with a verify_finding verdict.',
   }))
   const retried = input.retryable.filter(
-    r => r.seedMark < input.seedMark && !input.isQuarantined(r.unit.origin),
+    r => r.seedMark < input.seedMarkOf(r.unit) && !input.isQuarantined(r.unit.origin),
   )
   const retries = retried.map(r => ({
     ...r.unit,
     pass: 2 as const,
     brief:
-      `Pass-2 retry: the board gained ${input.seedMark - r.seedMark} entity recipe(s) / attested tenant(s) since this ` +
+      `Pass-2 retry: the board gained ${input.seedMarkOf(r.unit) - r.seedMark} entity recipe(s) / attested tenant(s) ` +
+      'for this resource since this ' +
       `unit's first unconfirmed attempt; reuse them to seed the missing evidence.\n${r.unit.brief ?? ''}`.trim(),
   }))
   return { units: [...retries, ...observed], observedModules: observed.length, retried }
@@ -647,14 +649,14 @@ export interface SwarmFrontierBoard {
   leaseExpiryFromNow(ttlMs?: number): number
   expiredClaims(): readonly SwarmWorkClaim[]
   observationsFor(): readonly SwarmObservation[]
-  recipesFor(): readonly unknown[]
+  recipesFor(): readonly Pick<SwarmWireRecipe, 'origin' | 'pathTemplate'>[]
   tenantIds(): readonly string[]
 }
 
 /**
  * Coordinator-owned swarm frontier bookkeeping: every planned / streamed / minted claim key (dedupe), live claim
  * holders (turn heartbeats renew their lease; a holder silent past the lease is recovered once by re-queueing its
- * unit), and worked-but-unconfirmed lead units awaiting a Pass-2 retry.
+ * unit), and worked-but-unconfirmed differential leads awaiting a resource-scoped Pass-2 retry.
  */
 export class SwarmFrontierLedger {
   private readonly known = new Set<string>()
@@ -701,16 +703,15 @@ export class SwarmFrontierLedger {
   }
 
   /**
-   * A claim holder finished; an unconfirmed lead unit (`autorize` / `policy-lead`) or high-impact unit (`hyp/*` on the
-   * `high_impact_sink` / `blueprint` tracks) becomes a Pass-2 retry candidate.
+   * A claim holder finished; ONLY an unconfirmed Plane-1 differential lead (`autorize` / `policy-lead`) becomes a Pass-2
+   * retry candidate. Speculative high-impact units (`hyp/*` sinks, `bp/*` blueprints) never retry.
    */
   noteFinished(workerId: string, confirmed: boolean): void {
     const unit = this.holders.get(workerId)
     this.holders.delete(workerId)
-    const lead =
-      unit?.track === 'autorize' || unit?.track === 'policy-lead' || isHighImpactTrack(unit?.track)
+    const lead = unit?.track === 'autorize' || unit?.track === 'policy-lead'
     if (unit && lead && !confirmed && !this.retried.has(unit.claimKey))
-      this.retryable.push({ unit, seedMark: this.seedMark() })
+      this.retryable.push({ unit, seedMark: this.seedMarkOf(unit) })
   }
 
   /** Turn heartbeat: renew the worker's claim lease; true when a live claim was renewed. */
@@ -744,7 +745,7 @@ export class SwarmFrontierLedger {
       observations: this.board.observationsFor(),
       knownClaimKeys: this.known,
       retryable: this.retryable,
-      seedMark: this.seedMark(),
+      seedMarkOf: u => this.seedMarkOf(u),
       isQuarantined,
     })
     for (const r of res.retried) {
@@ -756,7 +757,16 @@ export class SwarmFrontierLedger {
     return res
   }
 
-  private seedMark(): number {
-    return this.board.recipesFor().length + this.board.tenantIds().length
+  /** Recipes on the lead's resource (its route module for `policy-lead` units, its origin otherwise) + tenants. */
+  private seedMarkOf(unit: SwarmWorkUnit): number {
+    const resource = unit.track === 'policy-lead' ? unit.module : undefined
+    const recipes = this.board
+      .recipesFor()
+      .filter(
+        r =>
+          r.origin === unit.origin &&
+          (resource === undefined || routeModuleOf(r.pathTemplate) === resource),
+      )
+    return recipes.length + this.board.tenantIds().length
   }
 }

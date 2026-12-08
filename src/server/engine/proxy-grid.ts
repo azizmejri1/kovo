@@ -18,8 +18,6 @@
 import { registerRunDisposer } from '../run-disposers.ts'
 import type { SemanticOutcome } from '../protocol/index.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate, type NegativeCacheHeaderBag, type NegativeCacheKeyInput, type NegativeCacheLookupResult } from './negative-knowledge.ts'
-import { probeNewCapabilityAgainstGrid } from './capability-matrix-prober.ts'
-import type { BrokerSendFn, CapabilityProbeOptions, CapabilityProbeTarget, CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 
 export interface GridRoute {
   routeKey: string
@@ -503,10 +501,6 @@ export class ProxyGrid {
     const trimmed = typeof principalId === 'string' ? principalId.trim() : ''
     assertPrincipalAllowed(principalId, policy, { ...context, ...(trimmed ? { principal: this.principals.get(trimmed) } : {}) })
   }
-  probeCapability(target: CapabilityProbeTarget | GridCapability, sendFn: BrokerSendFn, options?: CapabilityProbeOptions): Promise<CapabilityUnlockEvent[]> {
-    this.ensureLive()
-    return probeNewCapabilityAgainstGrid(this, target, sendFn, options)
-  }
 
   /**
    * Strictly one-way, pure read-only compact summary. Deterministic regardless of insertion
@@ -651,4 +645,52 @@ export class ProxyGrid {
       observedAt: stored.observedAt,
     })
   }
+}
+
+/** Generic auth/health/infra segment tokens (lowercase, single-segment). No benchmark route literals. */
+const AUTH_INFRA_SEGMENTS: ReadonlySet<string> = new Set([
+  'token',
+  'tokens',
+  'oauth',
+  'oauth2',
+  'login',
+  'logout',
+  'signin',
+  'signup',
+  'health',
+  'healthz',
+  'ready',
+  'readyz',
+  'metrics',
+  'jwks',
+  'well-known',
+])
+
+/** Generic invite-redemption segment pairs: (invite|invites|invitation|invitations) x (redeem|accept). */
+const AUTH_INFRA_SEGMENT_PAIRS: ReadonlySet<string> = new Set([
+  'invite:redeem',
+  'invites:redeem',
+  'invitation:redeem',
+  'invitations:redeem',
+  'invite:accept',
+  'invites:accept',
+  'invitation:accept',
+  'invitations:accept',
+])
+
+/** Auth/health/infra classification: `route.isAuthInfra`, generic segment tokens, or invite-redemption segment pairs. */
+export function isAuthInfraRoute(route: GridRoute): boolean {
+  if (route.isAuthInfra) return true
+  const segments = route.pathTemplate.split('/').filter(Boolean).map(segment => segment.toLowerCase())
+  for (let i = 0; i < segments.length; i += 1) {
+    const raw = segments[i]!
+    const bare = raw.startsWith('.') ? raw.slice(1) : raw
+    const stem = bare.split('.')[0]!
+    if (AUTH_INFRA_SEGMENTS.has(raw) || AUTH_INFRA_SEGMENTS.has(bare) || AUTH_INFRA_SEGMENTS.has(stem)) {
+      return true
+    }
+    const next = segments[i + 1]
+    if (next !== undefined && AUTH_INFRA_SEGMENT_PAIRS.has(`${raw}:${next}`)) return true
+  }
+  return false
 }

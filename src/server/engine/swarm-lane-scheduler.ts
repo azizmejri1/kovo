@@ -1,44 +1,36 @@
 /**
- * C29 W0A 4-lane fair-share hunter scheduler + burn-rate pacer. Pure structural logic over queued unit modules (zero
+ * C32 2-lane fair-share hunter scheduler + C29 burn-rate pacer. Pure structural logic over queued unit modules (zero
  * app vocabulary, never a model claim):
  *
- *   - `selectNextLaneUnit`: smooth weighted deficit round-robin across the `hyp` / `bp` / `autorize` / `sweep` lanes
- *     (`SWARM_LANE_SHARES`). Only non-empty lanes accrue credit, so an empty lane's share is stolen by the others. The
- *     `hyp` lane admits EVERY structural priority tier, highest SPT first (no SPT floor lockout). Pass-1 before Pass-2:
- *     while ANY untouched Pass-1 unit is queued, Pass-2 retries (`pass: 2`) are invisible to every lane, so a retry can
- *     never preempt fresh surface. The `sweep` lane orders by track (`policy-lead` > `proto` > other, FIFO within).
+ *   - `selectNextLaneUnit`: smooth weighted deficit round-robin across the `leads` / `surface` lanes
+ *     (`SWARM_LANE_SHARES`). `leads` holds Code Auditor `bp/*` blueprints and Plane-1 differential leads
+ *     (`autorize/*` dossiers, `autorize` / `policy-lead` tracks), alternating blueprint vs. differential head while both
+ *     are queued; `surface` holds everything else (pending spawns head it, then unprobed `proto` mutations, then
+ *     high-impact `hyp/*` sinks by SPT, FIFO within). Only non-empty lanes accrue credit (work stealing). Pass-1 before
+ *     Pass-2: while ANY Pass-1 unit is queued, `pass: 2` lead retries are invisible to both lanes.
  *   - `resolveBurnRatePoolWidth`: widens the active hunter pool toward `SWARM_BURN_RATE_PACER.maxWidth` while spend lags
  *     the paced target burn and the provider 429 rate is zero, never past the `LlmConcurrencyGovernor` limit.
  *
- * Never silent: swarm admission (`swarm-unit-admission.ts`) emits every pick as `swarm.scheduler.lane_admitted` (a
- * registered seam counter).
+ * Never silent: swarm admission (`swarm-unit-admission.ts`) emits every pick as `swarm.scheduler.lane_admitted` plus
+ * its per-lane counter (registered seam counters).
  */
 import {
   SWARM_BURN_RATE_PACER,
   SWARM_LANE_SHARES,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
-import { SWARM_BLUEPRINT_UNIT_PREFIX, SWARM_HYPOTHESIS_UNIT_PREFIX } from './swarm-blackboard.ts'
+import { SWARM_BLUEPRINT_UNIT_PREFIX } from './swarm-blackboard.ts'
+import { isHighImpactTrack } from './swarm-impact-rank.ts'
 
 export type SwarmLane = keyof typeof SWARM_LANE_SHARES
 
 /** Lane declaration order: deficit ties resolve to the earlier lane. */
-export const SWARM_LANES: readonly SwarmLane[] = Object.freeze(['hyp', 'bp', 'autorize', 'sweep'])
+export const SWARM_LANES: readonly SwarmLane[] = Object.freeze(['leads', 'surface'])
 
-/** Module prefix of each dedicated lane (every other unit rides `sweep`). Canonical home of the `autorize/` prefix. */
+/** Module prefixes of `leads` lane units. Canonical home of the `autorize/` prefix. */
 export const SWARM_LANE_UNIT_PREFIXES = Object.freeze({
-  hyp: SWARM_HYPOTHESIS_UNIT_PREFIX,
-  bp: SWARM_BLUEPRINT_UNIT_PREFIX,
+  blueprint: SWARM_BLUEPRINT_UNIT_PREFIX,
   autorize: 'autorize/',
 } as const)
-
-/** Lane of a queued unit module. */
-export function swarmLaneOf(module: string): SwarmLane {
-  const p = SWARM_LANE_UNIT_PREFIXES
-  if (module.startsWith(p.hyp)) return 'hyp'
-  if (module.startsWith(p.bp)) return 'bp'
-  if (module.startsWith(p.autorize)) return 'autorize'
-  return 'sweep'
-}
 
 /** Structural view of a queued unit (`SwarmWorkUnit` satisfies it). */
 export interface LaneQueueUnit {
@@ -46,16 +38,34 @@ export interface LaneQueueUnit {
   readonly structuralPriorityTier?: number
   /** Scheduling pass (omitted = Pass 1). Pass-2 retries only run once no Pass-1 unit is queued. */
   readonly pass?: 1 | 2
-  /** Planned scheduling track (`SwarmUnitTrack`); orders the `sweep` lane. */
+  /** Planned scheduling track (`SwarmUnitTrack`); routes differential leads and orders the `surface` lane. */
   readonly track?: string
   /** Pinned ahead of the lane's track order (auto-spawned sibling-sweep / `spawn_worker` workers). */
   readonly laneHead?: boolean
 }
 
-/** Mutable per-run deficit credits (one per lane). */
-export type LaneDeficits = Record<SwarmLane, number>
+const isBlueprintUnit = (u: Pick<LaneQueueUnit, 'module'>): boolean =>
+  u.module.startsWith(SWARM_LANE_UNIT_PREFIXES.blueprint)
 
-export const createLaneDeficits = (): LaneDeficits => ({ hyp: 0, bp: 0, autorize: 0, sweep: 0 })
+/** Plane-1 differential lead: an `autorize/*` dossier unit or a planned `autorize` / `policy-lead` track unit. */
+const isDifferentialLead = (u: Pick<LaneQueueUnit, 'module' | 'track'>): boolean =>
+  u.module.startsWith(SWARM_LANE_UNIT_PREFIXES.autorize) ||
+  u.track === 'autorize' ||
+  u.track === 'policy-lead'
+
+/** Lane of a queued unit: CAM blueprints + differential leads ride `leads`, every other unit rides `surface`. */
+export function swarmLaneOf(unit: Pick<LaneQueueUnit, 'module' | 'track'>): SwarmLane {
+  return isBlueprintUnit(unit) || isDifferentialLead(unit) ? 'leads' : 'surface'
+}
+
+/** Mutable per-run deficit credits (one per lane) + the `leads` blueprint/differential alternation bit. */
+export type LaneDeficits = Record<SwarmLane, number> & { blueprintNext: boolean }
+
+export const createLaneDeficits = (): LaneDeficits => ({
+  leads: 0,
+  surface: 0,
+  blueprintNext: true,
+})
 
 export interface LaneSelection<U extends LaneQueueUnit> {
   readonly unit: U
@@ -69,36 +79,39 @@ export interface LaneSelection<U extends LaneQueueUnit> {
 const sptOf = (u: LaneQueueUnit): number =>
   Number.isFinite(u.structuralPriorityTier) ? (u.structuralPriorityTier as number) : 0
 
-/** `sweep` lane track precedence (lower first): pinned spawns, `policy-lead`, `proto`, then every other track. */
-const SWEEP_TRACK_RANK: Readonly<Record<string, number>> = Object.freeze({
-  'policy-lead': 1,
-  proto: 2,
-})
-const SWEEP_OTHER_RANK = 3
+/** `surface` lane precedence (lower first): pinned spawns, unprobed `proto` mutations, high-impact sinks, the rest. */
+const surfaceRankOf = (u: LaneQueueUnit): number =>
+  u.laneHead ? 0 : u.track === 'proto' ? 1 : isHighImpactTrack(u.track) ? 2 : 3
 
-const sweepRankOf = (u: LaneQueueUnit): number =>
-  u.laneHead
-    ? 0
-    : u.track !== undefined
-      ? (SWEEP_TRACK_RANK[u.track] ?? SWEEP_OTHER_RANK)
-      : SWEEP_OTHER_RANK
+const surfaceBetter = (a: LaneQueueUnit, b: LaneQueueUnit): boolean => {
+  const ra = surfaceRankOf(a)
+  const rb = surfaceRankOf(b)
+  return ra !== rb ? ra < rb : sptOf(a) > sptOf(b)
+}
 
-/**
- * Head of one lane: highest SPT first for `hyp`, track precedence for `sweep` (`sweepRankOf`), FIFO for the other
- * lanes and on every tie.
- */
+/** `leads` head: alternate CAM blueprint vs. differential lead while both are queued (FIFO within each). */
+function leadsHead(
+  queue: readonly LaneQueueUnit[],
+  indices: readonly number[],
+  deficits: LaneDeficits,
+): number {
+  const bp = indices.find(i => isBlueprintUnit(queue[i]!))
+  const diff = indices.find(i => !isBlueprintUnit(queue[i]!))
+  const pick =
+    bp === undefined ? diff! : diff === undefined ? bp : deficits.blueprintNext ? bp : diff
+  deficits.blueprintNext = !isBlueprintUnit(queue[pick]!)
+  return pick
+}
+
 function laneHead(
   queue: readonly LaneQueueUnit[],
   indices: readonly number[],
   lane: SwarmLane,
+  deficits: LaneDeficits,
 ): number {
-  if (lane !== 'hyp' && lane !== 'sweep') return indices[0]!
-  const better =
-    lane === 'hyp'
-      ? (i: number, j: number) => sptOf(queue[i]!) > sptOf(queue[j]!)
-      : (i: number, j: number) => sweepRankOf(queue[i]!) < sweepRankOf(queue[j]!)
+  if (lane === 'leads') return leadsHead(queue, indices, deficits)
   let best = indices[0]!
-  for (const i of indices) if (better(i, best)) best = i
+  for (const i of indices) if (surfaceBetter(queue[i]!, queue[best]!)) best = i
   return best
 }
 
@@ -118,7 +131,7 @@ export function selectNextLaneUnit<U extends LaneQueueUnit>(
   const byLane = new Map<SwarmLane, number[]>()
   queue.forEach((u, i) => {
     if (pass1Only && !isPass1(u)) return
-    const lane = swarmLaneOf(u.module)
+    const lane = swarmLaneOf(u)
     const list = byLane.get(lane) ?? []
     list.push(i)
     byLane.set(lane, list)
@@ -133,7 +146,7 @@ export function selectNextLaneUnit<U extends LaneQueueUnit>(
     if (deficits[lane] > deficits[winner]) winner = lane
   }
   deficits[winner] -= total
-  const index = laneHead(queue, byLane.get(winner)!, winner)
+  const index = laneHead(queue, byLane.get(winner)!, winner, deficits)
   return {
     unit: queue[index]!,
     index,

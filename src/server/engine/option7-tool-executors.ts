@@ -29,7 +29,7 @@ import {
   summarizeText,
   type GridCapabilityTransport,
 } from './option7-helpers.ts'
-import { isAnonPrincipal } from './option7-reject-feedback.ts'
+import { isAnonReplayPersona } from '../core/auth/replay-sentinel-header.ts'
 import type { Option7ToolContext } from './option7-tools.ts'
 import type {
   InvestigatorAction,
@@ -294,15 +294,6 @@ function recordConfirmedVerifyFinding(
     invariantKind,
     source: 'verify_chain',
   })
-  ctx.bus.publish({
-    kind: 'invariant_falsified',
-    assetId: asset.assetId,
-    invariantKind,
-    principalId,
-    findingId,
-    draftId: `verify_finding:${verdict.oracleId}`,
-    summary: verdict.reason,
-  })
   return { findingId, origin, method, path }
 }
 
@@ -310,7 +301,7 @@ function buildPersonasMap(ctx: Option7ToolContext): ReadonlyMap<string, Resolved
   if (ctx.deps.personas) return ctx.deps.personas
   const map = new Map<string, ResolvedPersona>()
   for (const p of ctx.deps.principals) {
-    if (isAnonPrincipal(p.id.toLowerCase())) continue
+    if (isAnonReplayPersona(p.id)) continue
     map.set(p.id, {
       handle: p.id,
       tenantRef: p.tenantId,
@@ -520,7 +511,7 @@ export async function executeRaceBurst(
           rawRequestBody: sub.body ?? null,
           responseHeaders: r.headers ?? {},
           rawResponseBody: r.bodyText ?? null,
-          actor: isAnonPrincipal(principalId.toLowerCase()) ? null : principalId,
+          actor: isAnonReplayPersona(principalId) ? null : principalId,
           sessionRole: 'probe',
           durationMs: r.durationMs,
           ...liveExchangeWallClock({ sentAtMs, durationMs: r.durationMs }),
@@ -529,18 +520,6 @@ export async function executeRaceBurst(
       return exId
     })
     const anomalyDetected = MUTATING_METHODS.has(method) && successes.length >= 2
-    if (anomalyDetected) {
-      ctx.bus.publish({
-        kind: 'race_anomaly',
-        assetId: asset.assetId,
-        origin,
-        method,
-        pathTemplate,
-        successCount: successes.length,
-        totalSockets: responses.length,
-        duplicateKeyUsed: Array.isArray(action.duplicateKeyEntries),
-      })
-    }
     return outcomeSummary({
       raceBurst: true,
       count: responses.length,

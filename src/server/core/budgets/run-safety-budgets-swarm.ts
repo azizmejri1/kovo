@@ -214,17 +214,14 @@ export function resolvePreSwarmWallclockCeiling(windowMs: number): PreSwarmWallc
 }
 
 /**
- * C29 W0A 4-lane fair-share hunter scheduler (`engine/swarm-lane-scheduler.ts`): weighted deficit round-robin shares of
- * the `hyp/*` (every structural priority tier, ordered SPT desc), `bp/*`, `autorize/*` and sweep (everything else)
- * lanes. An empty lane's share is redistributed to the non-empty lanes (work stealing). Shares sum to 1. C30: `sweep`
- * holds the largest share (`policy-lead` > `proto` > `rest` inside it) and Pass-1 units always run before any Pass-2
- * retry, so speculative `hyp/*` retries can never starve untouched Pass-1 CRUD surface.
+ * C32 2-lane fair-share hunter scheduler (`engine/swarm-lane-scheduler.ts`): weighted deficit round-robin shares of the
+ * `leads` lane (Code Auditor `bp/*` blueprints + Plane-1 differential leads) and the `surface` lane (unprobed mutations
+ * first, then high-impact `0`-hop sinks and the rest). An empty lane's share is redistributed to the other (work
+ * stealing). Shares sum to 1. Pass-1 units always run before any Pass-2 lead retry.
  */
 export const SWARM_LANE_SHARES = Object.freeze({
-  hyp: 0.25,
-  bp: 0.25,
-  autorize: 0.2,
-  sweep: 0.3,
+  leads: 0.6,
+  surface: 0.4,
 } as const)
 
 /**

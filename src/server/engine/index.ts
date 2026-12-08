@@ -131,8 +131,6 @@ export type {
   V9DurableTranscriptWriter,
   V9DurableTranscriptWriterOptions,
 } from './live-transcript-writer.ts'
-export { EvidenceBus } from './evidence-bus.ts'
-export type { EvidenceBusEvent, EvidenceBusStats } from './evidence-bus.ts'
 export { hashContextPrefix } from './context-fork.ts'
 export type { ContextMessage, ContextMessageRole, ForkBranch, ForkBranchResult } from './context-fork.ts'
 export {
