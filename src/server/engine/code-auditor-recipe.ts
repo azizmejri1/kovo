@@ -56,45 +56,76 @@ export const CAM_RECIPE_VERIFY_MODES = Object.freeze([
   'mode_d_prove',
   'host_claim',
 ] as const)
-export const CAM_RECIPE_ATTACKER_ROLES = Object.freeze([
-  'anonymous',
-  'cross_tenant_member',
-  'same_tenant_lower_role',
-  'self',
-] as const)
 export const CAM_RECIPE_ACTORS = Object.freeze(['victim', 'attacker', 'anonymous'] as const)
-export const CAM_GUARD_GAP_KINDS = Object.freeze([
-  'missing_authentication',
-  'missing_tenant_scope',
-  'missing_role_guard',
-  'weak_role_guard',
-  'missing_ownership_check',
-  'trusted_client_input',
-  'missing_field_scope',
-  'missing_step_up',
-  'unsanitized_sink',
-] as const)
-export const CAM_DOMINATING_PREDICATE_KINDS = Object.freeze([
-  'auth_middleware',
-  'tenant_scope_filter',
-  'role_guard',
-  'ownership_check',
-  'field_scope_policy',
-  'step_up_check',
-  'parameterized_query',
-  'input_allowlist',
-  'output_encoding',
-  'signed_token_binding',
-] as const)
+
+/**
+ * Closed wire-contract enums (exact-match validated by `oneOf`, never matched against app identifiers): each is the
+ * insertion-ordered key set of an exhaustive `Record<Kind, true>` table, so the type union and the runtime list
+ * can never drift apart.
+ */
+const enumKeys = <K extends string>(table: Readonly<Record<K, true>>): readonly K[] =>
+  Object.freeze(Object.keys(table) as K[])
+export type CamRecipeAttackerRole =
+  | 'anonymous'
+  | 'cross_tenant_member'
+  | 'same_tenant_lower_role'
+  | 'self'
+export const CAM_RECIPE_ATTACKER_ROLES = enumKeys<CamRecipeAttackerRole>({
+  anonymous: true,
+  cross_tenant_member: true,
+  same_tenant_lower_role: true,
+  self: true,
+})
+export type CamGuardGapKind =
+  | 'missing_authentication'
+  | 'missing_tenant_scope'
+  | 'missing_role_guard'
+  | 'weak_role_guard'
+  | 'missing_ownership_check'
+  | 'trusted_client_input'
+  | 'missing_field_scope'
+  | 'missing_step_up'
+  | 'unsanitized_sink'
+export const CAM_GUARD_GAP_KINDS = enumKeys<CamGuardGapKind>({
+  missing_authentication: true,
+  missing_tenant_scope: true,
+  missing_role_guard: true,
+  weak_role_guard: true,
+  missing_ownership_check: true,
+  trusted_client_input: true,
+  missing_field_scope: true,
+  missing_step_up: true,
+  unsanitized_sink: true,
+})
+export type CamDominatingPredicateKind =
+  | 'auth_middleware'
+  | 'tenant_scope_filter'
+  | 'role_guard'
+  | 'ownership_check'
+  | 'field_scope_policy'
+  | 'step_up_check'
+  | 'parameterized_query'
+  | 'input_allowlist'
+  | 'output_encoding'
+  | 'signed_token_binding'
+export const CAM_DOMINATING_PREDICATE_KINDS = enumKeys<CamDominatingPredicateKind>({
+  auth_middleware: true,
+  tenant_scope_filter: true,
+  role_guard: true,
+  ownership_check: true,
+  field_scope_policy: true,
+  step_up_check: true,
+  parameterized_query: true,
+  input_allowlist: true,
+  output_encoding: true,
+  signed_token_binding: true,
+})
 
 type Of<T extends readonly string[]> = T[number]
 export type CamRecipeTransport = Of<typeof CAM_RECIPE_TRANSPORTS>
 export type CamRecipeMethod = Of<typeof CAM_RECIPE_METHODS>
 export type CamRecipeVerifyMode = Of<typeof CAM_RECIPE_VERIFY_MODES>
-export type CamRecipeAttackerRole = Of<typeof CAM_RECIPE_ATTACKER_ROLES>
 export type CamRecipeActor = Of<typeof CAM_RECIPE_ACTORS>
-export type CamGuardGapKind = Of<typeof CAM_GUARD_GAP_KINDS>
-export type CamDominatingPredicateKind = Of<typeof CAM_DOMINATING_PREDICATE_KINDS>
 
 export interface CamRecipeStep {
   readonly actor: CamRecipeActor
@@ -325,6 +356,26 @@ const GQL_VERBS: Readonly<Record<string, 'query' | 'mutation'>> = {
 const DEFAULT_GRAPHQL_MOUNT = '/graphql'
 const DEFAULT_TRPC_MOUNT = '/api/trpc'
 
+/** A typed GraphQL request (absent: `undefined`; present but malformed: `null`, fail closed). */
+function graphqlRequestOf(v: unknown): CamRecipeRequestTemplate['graphql'] | null {
+  if (v === undefined) return undefined
+  if (!isRec(v)) return null
+  const document = nonEmpty(v.document)
+  const operationName = nonEmpty(v.operationName)
+  if (!document || !operationName || !('variables' in v)) return null
+  return { document, operationName, variables: v.variables }
+}
+
+/** A typed tRPC request (absent: `undefined`; present but malformed: `null`, fail closed). */
+function trpcRequestOf(v: unknown): CamRecipeRequestTemplate['trpc'] | null {
+  if (v === undefined) return undefined
+  if (!isRec(v)) return null
+  const procedure = nonEmpty(v.procedure)
+  const kind = oneOf(['query', 'mutation'] as const, v.kind)
+  if (!procedure || !kind || !('input' in v)) return null
+  return { procedure, kind, input: v.input }
+}
+
 const slashPath = (p: string): string => p.trim().replaceAll('\\', '/')
 
 function repoPrefixes(repoDir: string): string[] {
@@ -420,14 +471,16 @@ export function canonicalizeRecipeDraft(
   )
   if (!contentType) return fail('INVALID_ENUM', 'requestTemplate.contentType')
   const headers = stripRecipeCredentialHeaders(rt.headers)
+  const graphql = graphqlRequestOf(rt.graphql)
+  if (graphql === null) return fail('INVALID_SHAPE', 'requestTemplate.graphql')
+  const trpcRequest = trpcRequestOf(rt.trpc)
+  if (trpcRequest === null) return fail('INVALID_SHAPE', 'requestTemplate.trpc')
   const requestTemplate: CamRecipeRequestTemplate = {
     contentType,
     ...(Object.keys(headers).length ? { headers } : {}),
     ...(rt.body !== undefined ? { body: rt.body } : {}),
-    ...(isRec(rt.graphql)
-      ? { graphql: rt.graphql as unknown as CamRecipeRequestTemplate['graphql'] }
-      : {}),
-    ...(isRec(rt.trpc) ? { trpc: rt.trpc as unknown as CamRecipeRequestTemplate['trpc'] } : {}),
+    ...(graphql ? { graphql } : {}),
+    ...(trpcRequest ? { trpc: trpcRequest } : {}),
     ...(Array.isArray(rt.nextActionArgs) ? { nextActionArgs: rt.nextActionArgs } : {}),
   }
 

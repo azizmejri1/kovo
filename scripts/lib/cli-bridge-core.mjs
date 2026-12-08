@@ -7,8 +7,10 @@
  * token; the bridge spawns the CLI on the host with a hardcoded read-only tool allowlist + native sandbox.
  *
  * Host-enforced invariants (never overridable by a request):
- *   - opaque `repoSnapshotId` jail: realpath must stay strictly inside realpath(snapshotsRoot);
- *     no snapshot => fresh empty temp dir (removed in `finally`);
+ *   - opaque `repoSnapshotId` jail: realpath must stay strictly inside realpath(snapshotsRoot), OR the id names an
+ *     owner-registered link `<snapshotsRoot>/.kovo-links/<id>` (Kovo auto-links an external / dotted checkout there;
+ *     the links dir and link must be owned by the bridge user, and the target can never be `/`, the snapshots root
+ *     or one of its ancestors); no snapshot => fresh empty temp dir (removed in `finally`);
  *   - read-only provider argv built here only (`buildProviderSpawnSpec`), `shell: false`;
  *   - Kovo-internal secrets stripped from the child env (native CLI auth env/home preserved);
  *   - timeouts kill the whole child process group (SIGTERM, then SIGKILL after a grace period).
@@ -72,8 +74,43 @@ function resolveExecutable(name, pathEnv) {
   return null
 }
 
+/** Owner-registered snapshot links (`<snapshotsRoot>/.kovo-links/<id>`); ids can never contain a dot, so never collide. */
+const SNAPSHOT_LINKS_DIR = '.kovo-links'
+
+/** @param {import('node:fs').Stats} st */
+const ownedByBridgeUser = st => typeof process.getuid !== 'function' || st.uid === process.getuid()
+
 /**
- * Resolve an opaque snapshot id strictly inside `snapshotsRoot`.
+ * Resolve a registered link `<root>/.kovo-links/<id>` (the links dir is a real owner-only directory, the link is
+ * owned by the bridge user); its target must be a directory that is not `/`, `root` or an ancestor of `root`.
+ * @param {string} root realpath of the snapshots root @param {string} id
+ * @returns {{ ok: true, dir: string } | { ok: false, status: number, error: string }}
+ */
+function resolveRegisteredSnapshot(root, id) {
+  const links = join(root, SNAPSHOT_LINKS_DIR)
+  const link = join(links, id)
+  let dir
+  try {
+    const dirStat = lstatSync(links)
+    const linkStat = lstatSync(link)
+    if (!dirStat.isDirectory() || !ownedByBridgeUser(dirStat) || (dirStat.mode & 0o022) !== 0)
+      return { ok: false, status: 400, error: 'repo_snapshot_links_untrusted' }
+    if (!linkStat.isSymbolicLink() || !ownedByBridgeUser(linkStat))
+      return { ok: false, status: 400, error: 'repo_snapshot_links_untrusted' }
+    dir = realpathSync(link)
+  } catch (err) {
+    if (isMissingFsError(err)) return { ok: false, status: 404, error: 'repo_snapshot_not_found' }
+    throw err
+  }
+  if (dir === sep || dir === root || root.startsWith(dir + sep))
+    return { ok: false, status: 400, error: 'repo_snapshot_escapes_root' }
+  if (!statSync(dir).isDirectory())
+    return { ok: false, status: 404, error: 'repo_snapshot_not_found' }
+  return { ok: true, dir }
+}
+
+/**
+ * Resolve an opaque snapshot id strictly inside `snapshotsRoot` (else an owner-registered `.kovo-links` entry).
  * @param {string | undefined} snapshotsRoot @param {string} id
  * @returns {{ ok: true, dir: string } | { ok: false, status: number, error: string }}
  */
@@ -84,9 +121,14 @@ function resolveSnapshotDir(snapshotsRoot, id) {
   let dir
   try {
     root = realpathSync(snapshotsRoot)
-    dir = realpathSync(join(root, id))
   } catch (err) {
     if (isMissingFsError(err)) return { ok: false, status: 404, error: 'repo_snapshot_not_found' }
+    throw err
+  }
+  try {
+    dir = realpathSync(join(root, id))
+  } catch (err) {
+    if (isMissingFsError(err)) return resolveRegisteredSnapshot(root, id)
     throw err
   }
   if (!dir.startsWith(root + sep))
