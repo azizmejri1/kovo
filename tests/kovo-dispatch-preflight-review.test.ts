@@ -232,6 +232,7 @@ describe('kovo-dispatch wiring', () => {
       kernelLane: false,
       preflightReview: true,
       enqueueMerge: true,
+      reviewBase: 'main',
     })
     assert.equal(pr.premergeJobCtx({ mode: 'review' }, plan).preflightReview, false)
     assert.equal(pr.premergePlan({}), null)
