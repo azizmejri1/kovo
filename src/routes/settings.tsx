@@ -18,6 +18,7 @@ import { formatHumanTime, useAction } from '../components/common.tsx'
 import { useGithubDeviceFlow } from '../components/github/useGithubDeviceFlow.ts'
 import { GithubInstallBanner } from '../components/project/GithubInstallBanner.tsx'
 import { Icon } from '../components/run/icons.tsx'
+import { CodeAuditorBackendCard, loadCodeAuditorBackend } from '../components/settings/CodeAuditorBackendCard.tsx'
 import { ModelProfileSheet } from '../components/settings/ModelProfileSheet.tsx'
 import { TelemetrySettingsBand } from '../components/settings/TelemetrySettingsCard.tsx'
 import { useServerDraft } from '../components/settings/useServerDraft.ts'
@@ -66,14 +67,15 @@ function ModelProfilesEmptyIllustration() {
 export const Route = createFileRoute('/settings')({
   validateSearch: (search): { runId?: string } => ({ runId: id.safeParse(search.runId).data }),
   loader: async () => {
-    const [profiles, githubStatus, workspaceSummary, telemetry] = await Promise.all([
+    const [profiles, githubStatus, workspaceSummary, telemetry, codeAuditor] = await Promise.all([
       listModels(),
       getGithubStatus(),
       workspaceData(),
       // Telemetry must never break Settings: an unreadable state renders as "Unavailable".
       getTelemetryStateAction().catch(() => null),
+      loadCodeAuditorBackend(),
     ])
-    return { profiles, githubStatus, workspace: workspaceSummary.workspace, telemetry }
+    return { profiles, githubStatus, workspace: workspaceSummary.workspace, telemetry, codeAuditor }
   },
   component: SettingsWorkbenchPage,
 })
@@ -1200,7 +1202,7 @@ function ModelPoolRow({ profile, rank, role, last, now, busy, testing, onTest, o
 }
 
 function SettingsWorkbenchPage() {
-  const { profiles: loaderProfiles, githubStatus, workspace, telemetry } = Route.useLoaderData()
+  const { profiles: loaderProfiles, githubStatus, workspace, telemetry, codeAuditor } = Route.useLoaderData()
   const live = useLiveProfiles(loaderProfiles)
   const profiles = live.profiles
   const { runId } = Route.useSearch()
@@ -1400,6 +1402,7 @@ function SettingsWorkbenchPage() {
           )}
         </section>
 
+        <CodeAuditorBackendCard load={codeAuditor} profiles={profiles} />
         <GithubConnectionBand initialStatus={githubStatus} />
         <WorkspaceSettingsBand workspace={workspace} />
         <TelemetrySettingsBand initialState={telemetry} />
