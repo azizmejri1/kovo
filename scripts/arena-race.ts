@@ -3,7 +3,9 @@
  * arena-race: head-to-head engine arena over the warm-farm cluster (EXPERIMENT-HARNESS-ARCH b).
  *
  *   node scripts/arena-race.ts --engines <e1,e2,...> --apps <a1,a2,...> [--twins <t1,t2,...>]
- *        [--budget 4] [--target-urls <app=url,...>] [--repo-dir <dir>] [--dry-run] [--local] [--out <json>]
+ *        [--budget 4] [--target-urls <app=url,...>] [--repo <dir> | --repo-dir <dir>]
+ *        [--personas-json <path>] [--templates-json <path>] [--data-dir <dir>]
+ *        [--profile-filter OpenRouter] [--no-llm] [--dry-run] [--local] [--out <json>]
  *
  * Engines: `default` (the production engine via `kovo-bench`) plus quarantined experiments, each resolved by a
  * single slug through `src/server/experiments/registry.ts` (experiments never compose). Every experiment dir is
@@ -11,8 +13,9 @@
  * Placement: every app / twin runs on its topology home node (`scripts/lib/warm-farm-topology.mjs`); `--local`
  * runs on this host instead. `--budget` is the USD cap per (engine, target) cell.
  * Live experiment cells run in-process: `createKovoScanRuntime` (`src/server/app/kovo-scan-runtime-adapter.ts`) binds the
- * six `KovoScanRuntime` ports against the target's `--target-urls` base URL (a target that is itself an http(s) URL
- * needs no mapping), then `engine.run(rt, cfg)` executes; `--repo-dir` turns on the path-jailed white-box repo port.
+ * host runtime ports (broker, kernel, vault, browser, repo, personas, OpenRouter LLM) against the target's
+ * `--target-urls` base URL, then `engine.run(rt, cfg)` executes. Per-target errors are caught and reported without
+ * aborting the remaining cells in the race.
  *
  * Scorecard: `ENGINE | CONFIRMED | NON_AUTHZ | TWIN_FP | 2XX% | OPS | TURNS | $/FINDING | WALL_S` with a strict
  * clean-twin veto — any engine with >= 1 confirmed finding on a clean twin is disqualified, whatever its recall.
@@ -20,14 +23,17 @@
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type {
   ExperimentManifest,
   KovoEngine,
   KovoEngineResult,
+  RuntimeWireTemplate,
 } from '../src/server/core/ports/kovo-scan-runtime.ts'
 import { createKovoScanRuntime } from '../src/server/app/kovo-scan-runtime-adapter.ts'
+import type { RuntimePersonaWire } from '../src/server/app/kovo-scan-runtime-adapter.ts'
 import '../src/server/experiments/lead-coordinator/index.ts'
 import {
   listExperimentEngines,
@@ -54,6 +60,11 @@ export interface ArenaOptions {
   /** Base URL per arena target for in-process experiment cells (`app=url`). */
   targetUrls: Record<string, string>
   repoDir: string | null
+  personasJson: string | null
+  templatesJson: string | null
+  dataDir: string | null
+  profileFilter: string
+  noLlm: boolean
   dryRun: boolean
   local: boolean
   out: string | null
@@ -80,6 +91,12 @@ export interface ArenaStep {
   benchCmd: string[] | null
 }
 
+export interface ArenaCellError {
+  readonly engineId: string
+  readonly target: string
+  readonly error: string
+}
+
 class ArenaUsageError extends Error {}
 
 const csv = (v: string | undefined): string[] =>
@@ -96,6 +113,11 @@ export function parseArenaArgs(argv: readonly string[]): ArenaOptions {
     budgetUsd: DEFAULT_BUDGET_USD,
     targetUrls: {},
     repoDir: null,
+    personasJson: null,
+    templatesJson: null,
+    dataDir: null,
+    profileFilter: 'OpenRouter',
+    noLlm: false,
     dryRun: false,
     local: false,
     out: null,
@@ -112,7 +134,12 @@ export function parseArenaArgs(argv: readonly string[]): ArenaOptions {
     else if (a === '--twins') opts.twins = csv(val())
     else if (a === '--budget') opts.budgetUsd = Number(val())
     else if (a === '--out') opts.out = val()
-    else if (a === '--repo-dir') opts.repoDir = val()
+    else if (a === '--repo-dir' || a === '--repo') opts.repoDir = val()
+    else if (a === '--personas-json') opts.personasJson = val()
+    else if (a === '--templates-json') opts.templatesJson = val()
+    else if (a === '--data-dir') opts.dataDir = val()
+    else if (a === '--profile-filter') opts.profileFilter = val()
+    else if (a === '--no-llm') opts.noLlm = true
     else if (a === '--target-urls') {
       for (const pair of csv(val())) {
         const eq = pair.indexOf('=')
@@ -130,6 +157,143 @@ export function parseArenaArgs(argv: readonly string[]): ArenaOptions {
   if (new Set(opts.engines).size !== opts.engines.length)
     throw new ArenaUsageError('duplicate --engines entry')
   return opts
+}
+
+function isPersonaWireObject(v: unknown): v is Record<string, unknown> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false
+  const rec = v as Record<string, unknown>
+  return (
+    'headers' in rec ||
+    'cookies' in rec ||
+    'tenant' in rec ||
+    'role' in rec ||
+    'cookie' in rec ||
+    'authorization' in rec
+  )
+}
+
+function toStringRecord(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string') out[k] = v
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function parsePersonaMap(raw: unknown): Record<string, RuntimePersonaWire> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, RuntimePersonaWire> = {}
+  for (const [id, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const rec = entry as Record<string, unknown>
+    const headers: Record<string, string> = { ...(toStringRecord(rec.headers) ?? {}) }
+    if (typeof rec.authorization === 'string' && !headers.authorization) {
+      headers.authorization = rec.authorization
+    }
+    const cookies: Record<string, string> = { ...(toStringRecord(rec.cookies) ?? {}) }
+    if (typeof rec.cookie === 'string' && rec.cookie.trim()) {
+      for (const part of rec.cookie.split(';')) {
+        const eq = part.indexOf('=')
+        if (eq > 0) cookies[part.slice(0, eq).trim()] = part.slice(eq + 1).trim()
+      }
+    }
+    out[id] = {
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(Object.keys(cookies).length > 0 ? { cookies } : {}),
+      ...(typeof rec.tenant === 'string' ? { tenant: rec.tenant } : {}),
+      ...(typeof rec.role === 'string' ? { role: rec.role } : {}),
+    }
+  }
+  return out
+}
+
+/** Load persona wire map for `target` from `--personas-json` (supports flat map, `{ personas }`, or per-target map). */
+export function loadPersonasForTarget(
+  opts: ArenaOptions,
+  target: string,
+): Record<string, RuntimePersonaWire> {
+  const candidates: string[] = []
+  if (opts.personasJson) candidates.push(resolve(opts.personasJson))
+  const metaDir = process.env.KOVO_WARM_FARM_META_DIR
+  if (metaDir) candidates.push(resolve(metaDir, `${target}.json`))
+
+  for (const filePath of candidates) {
+    if (!existsSync(filePath)) {
+      if (opts.personasJson && filePath === resolve(opts.personasJson)) {
+        throw new ArenaUsageError(`--personas-json not found: ${opts.personasJson}`)
+      }
+      continue
+    }
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+    if (parsed.personas && typeof parsed.personas === 'object') {
+      return parsePersonaMap(parsed.personas)
+    }
+    const targetSlice = parsed[target]
+    if (
+      targetSlice &&
+      typeof targetSlice === 'object' &&
+      !Array.isArray(targetSlice) &&
+      !isPersonaWireObject(targetSlice)
+    ) {
+      const inner = targetSlice as Record<string, unknown>
+      return parsePersonaMap(inner.personas ?? inner)
+    }
+    return parsePersonaMap(parsed)
+  }
+  return {}
+}
+
+function normalizeTemplates(raw: unknown): RuntimeWireTemplate[] {
+  if (!Array.isArray(raw)) return []
+  const out: RuntimeWireTemplate[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const method = typeof rec.method === 'string' ? rec.method.toUpperCase() : 'GET'
+    const pathTemplate =
+      typeof rec.pathTemplate === 'string'
+        ? rec.pathTemplate
+        : typeof rec.path === 'string'
+          ? rec.path
+          : null
+    if (!pathTemplate) continue
+    out.push({
+      method,
+      pathTemplate,
+      ...(typeof rec.opId === 'string' ? { opId: rec.opId } : {}),
+    })
+  }
+  return out
+}
+
+/** Load optional wire template seeds for `target` from `--templates-json`. */
+export function loadTemplatesForTarget(opts: ArenaOptions, target: string): RuntimeWireTemplate[] {
+  if (!opts.templatesJson) return []
+  const filePath = resolve(opts.templatesJson)
+  if (!existsSync(filePath)) {
+    throw new ArenaUsageError(`--templates-json not found: ${opts.templatesJson}`)
+  }
+  const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf8'))
+  if (Array.isArray(parsed)) return normalizeTemplates(parsed)
+  if (parsed && typeof parsed === 'object') {
+    const rec = parsed as Record<string, unknown>
+    if (Array.isArray(rec[target])) return normalizeTemplates(rec[target])
+    if (Array.isArray(rec.templates)) return normalizeTemplates(rec.templates)
+  }
+  return []
+}
+
+function resolveDataDirForRun(opts: ArenaOptions): string | null {
+  if (opts.noLlm) return null
+  if (opts.dataDir) return resolve(opts.dataDir)
+  // Keep `node --test` hermetic unless `--data-dir` is explicitly passed.
+  if (process.env.NODE_TEST_CONTEXT) return null
+  const envDir = process.env.KOVO_DATA_DIR?.trim()
+  if (envDir) return resolve(envDir)
+  const defaultDir = join(homedir(), 'guardian-data')
+  return existsSync(join(defaultDir, 'kovo.sqlite')) ? defaultDir : null
 }
 
 /** Validate the quarantine, print its inventory, and register every experiment that ships an `engine.ts`. */
@@ -193,7 +357,7 @@ export function buildArenaPlan(
             '--mode',
             'agentic',
             '--profile-filter',
-            'OpenRouter',
+            opts.profileFilter,
           ],
     })),
   )
@@ -320,10 +484,23 @@ export async function runExperimentStep(
 ): Promise<KovoEngineResult> {
   const url = experimentTargetUrl(opts, step.target)
   const { engine } = resolveExperimentEngine(step.engineId)
-  const rt = createKovoScanRuntime({ target: url, repoDir: opts.repoDir })
+  const personas = loadPersonasForTarget(opts, step.target)
+  const seedTemplates = loadTemplatesForTarget(opts, step.target)
+  const dataDir = resolveDataDirForRun(opts)
+  const rt = createKovoScanRuntime({
+    target: url,
+    repoDir: opts.repoDir,
+    personas,
+    seedTemplates,
+    budgetUsd: step.budgetUsd,
+    dataDir,
+    profileFilter: opts.profileFilter,
+  })
   try {
     const result = await engine.run(rt, { target: url, budgetUsd: step.budgetUsd })
-    console.error(`${step.engineId}@${step.target}: runtime ${JSON.stringify(rt.counters())}`)
+    console.error(
+      `${step.engineId}@${step.target}: llm=${rt.llm?.model ?? 'none'} personas=${rt.personas.length} runtime=${JSON.stringify(rt.counters())}`,
+    )
     return { ...result, engineId: step.engineId, target: step.target }
   } finally {
     rt.dispose()
@@ -343,6 +520,21 @@ function runStep(step: ArenaStep): KovoEngineResult {
   if (read.status !== 0)
     throw new Error(`${step.engineId}@${step.target}: cannot read bench result`)
   return resultFromBenchJson(step, JSON.parse(read.stdout))
+}
+
+function failedCellResult(step: ArenaStep, elapsedSec: number): KovoEngineResult {
+  return {
+    engineId: step.engineId,
+    target: step.target,
+    confirmedCount: 0,
+    nonAuthzConfirmedCount: 0,
+    confirmedByOracle: {},
+    distinct2xxOps: 0,
+    twoXxRate: 0,
+    turnsUsed: 0,
+    spendUsd: 0,
+    elapsedSec,
+  }
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
@@ -373,14 +565,25 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     for (const s of plan) if (s.benchCmd === null) experimentTargetUrl(opts, s.target)
     const results: KovoEngineResult[] = []
-    for (const s of plan)
-      results.push(s.benchCmd === null ? await runExperimentStep(s, opts) : runStep(s))
+    const errors: ArenaCellError[] = []
+    for (const s of plan) {
+      const started = Date.now()
+      try {
+        results.push(s.benchCmd === null ? await runExperimentStep(s, opts) : runStep(s))
+      } catch (err) {
+        if (err instanceof ArenaUsageError) throw err
+        const msg = err instanceof Error ? err.message : String(err)
+        console.error(`${s.engineId}@${s.target}: cell failed cleanly (${msg}); continuing race`)
+        errors.push({ engineId: s.engineId, target: s.target, error: msg })
+        results.push(failedCellResult(s, (Date.now() - started) / 1000))
+      }
+    }
     const rows = buildScoreRows(results, opts.twins)
     console.log(formatArenaScorecard(rows))
     if (opts.out)
       writeFileSync(
         opts.out,
-        `${JSON.stringify({ schema: 'kovo-arena-result/v1', results, rows }, null, 2)}\n`,
+        `${JSON.stringify({ schema: 'kovo-arena-result/v1', results, rows, errors }, null, 2)}\n`,
       )
     return rows.some(r => r.twinFp > 0) ? 1 : 0
   } catch (err) {

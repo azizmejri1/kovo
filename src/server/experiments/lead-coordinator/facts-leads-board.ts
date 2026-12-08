@@ -1,6 +1,6 @@
 /**
  * Facts/leads board for the `lead-coordinator` experiment: a run-scoped, append-only, typed bulletin board shared by
- * investigator slices and the Lead Coordinator.
+ * full-stack worker slices and the event-driven Lead Coordinator.
  *
  * KV-cache friendly by construction: entries are immutable and sequence-numbered, and `digest()` renders them in
  * sequence order, so a later digest is always a strict textual extension of an earlier one. Running slices keep the
@@ -14,6 +14,30 @@ export type BoardEntryKind =
   | 'chained_lead'
   | 'global_middleware'
   | 'dead_end'
+  | 'cross_principal_access'
+  | 'role_denial_pair'
+  | 'unguarded_handler'
+  | 'template_sink'
+  | 'query_sink'
+  | 'repo_fact'
+  | 'investigation_lead'
+
+/** High-signal fact kinds that immediately wake the Lead Coordinator for cross-cutting follow-up steering. */
+export const HIGH_SIGNAL_FACT_KINDS: ReadonlySet<BoardEntryKind> = new Set([
+  'confirmed_pattern',
+  'auth_quirk',
+  'cross_principal_access',
+  'role_denial_pair',
+  'unguarded_handler',
+  'template_sink',
+  'query_sink',
+])
+
+/** Entry kinds counted as actionable leads posted to the board. */
+export const LEAD_ENTRY_KINDS: ReadonlySet<BoardEntryKind> = new Set([
+  'chained_lead',
+  'investigation_lead',
+])
 
 /** A chained lead either produces values under its link keys or consumes them (e.g. a path parameter). */
 export type LeadRole = 'produces' | 'consumes'
@@ -21,7 +45,7 @@ export type LeadRole = 'produces' | 'consumes'
 export interface BoardEntryInput {
   readonly kind: BoardEntryKind
   readonly sliceId: string
-  /** Route family the entry is about (first path segment of the operation). */
+  /** Route family the entry is about (first path segments of the operation). */
   readonly area: string
   readonly opId?: string
   readonly role?: LeadRole
@@ -29,6 +53,9 @@ export interface BoardEntryInput {
   readonly links?: readonly string[]
   /** Concrete observed values per link key (kept host-side; never rendered into the digest). */
   readonly bindings?: Readonly<Record<string, string>>
+  readonly persona?: string
+  readonly oracleHint?: string
+  readonly priority?: 'high' | 'normal' | 'low'
   readonly note?: string
 }
 
@@ -72,7 +99,24 @@ export function areaOf(pathTemplate: string): string {
   return segs.length <= 1 ? `/${segs[0] ?? ''}` : `/${segs.slice(0, -1).join('/')}`
 }
 
-/** Scalar fields (by link key) of a JSON object body, or of the first object in a top-level JSON array. */
+function collectObjectScalars(obj: unknown, out: Record<string, string>, depth: number): void {
+  if (!obj || typeof obj !== 'object' || depth > 2) return
+  if (Array.isArray(obj)) {
+    const first = obj.find(v => v && typeof v === 'object')
+    if (first) collectObjectScalars(first, out, depth + 1)
+    return
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    const lk = linkKey(k)
+    if ((typeof v === 'string' || typeof v === 'number') && lk && !(lk in out)) {
+      out[lk] = String(v)
+    } else if (v && typeof v === 'object' && depth < 2) {
+      collectObjectScalars(v, out, depth + 1)
+    }
+  }
+}
+
+/** Scalar fields (by link key) of a JSON object body, wrapper envelope, or first element of a JSON array. */
 export function scalarFields(body: string): Record<string, string> {
   let parsed: unknown
   try {
@@ -80,12 +124,8 @@ export function scalarFields(body: string): Record<string, string> {
   } catch {
     return {} // non-JSON body: it carries no structural link keys (not an error)
   }
-  const obj: unknown = Array.isArray(parsed) ? parsed.find(v => v && typeof v === 'object') : parsed
   const out: Record<string, string> = {}
-  if (!obj || typeof obj !== 'object') return out
-  for (const [k, v] of Object.entries(obj)) {
-    if (typeof v === 'string' || typeof v === 'number') out[linkKey(k)] = String(v)
-  }
+  collectObjectScalars(parsed, out, 0)
   return out
 }
 
@@ -96,8 +136,25 @@ export function chainJoin(a: BoardEntry, b: BoardEntry): string | undefined {
   return a.links.find(k => b.links.includes(k))
 }
 
+const DISTINCT_NOTE_KINDS: ReadonlySet<BoardEntryKind> = new Set([
+  'repo_fact',
+  'investigation_lead',
+  'cross_principal_access',
+  'role_denial_pair',
+  'unguarded_handler',
+  'template_sink',
+  'query_sink',
+])
+
 const entryKey = (e: BoardEntryInput): string =>
-  [e.kind, e.area, e.opId ?? '', e.role ?? '', [...(e.links ?? [])].sort().join(',')].join('|')
+  [
+    e.kind,
+    e.area,
+    e.opId ?? '',
+    e.role ?? '',
+    [...(e.links ?? [])].sort().join(','),
+    DISTINCT_NOTE_KINDS.has(e.kind) ? (e.note ?? '') : '',
+  ].join('|')
 
 const renderLine = (e: BoardEntry): string =>
   [
@@ -106,6 +163,8 @@ const renderLine = (e: BoardEntry): string =>
     `area=${e.area}`,
     e.opId ? `op=${e.opId}` : '',
     e.role ? `role=${e.role}` : '',
+    e.persona ? `persona=${e.persona}` : '',
+    e.oracleHint ? `oracle=${e.oracleHint}` : '',
     e.links.length > 0 ? `links=${e.links.join(',')}` : '',
     e.note ? `note=${e.note}` : '',
   ]
@@ -118,6 +177,8 @@ export class FactsLeadsBoard {
   private readonly listeners = new Set<BoardListener>()
   private readonly lines: string[] = []
   private readonly now: () => number
+  private factsCount = 0
+  private leadsCount = 0
   private closed = false
 
   constructor(opts: { readonly nowMs?: () => number } = {}) {
@@ -126,6 +187,14 @@ export class FactsLeadsBoard {
 
   get headSeq(): number {
     return this.entries.length
+  }
+
+  get factsPosted(): number {
+    return this.factsCount
+  }
+
+  get leadsPosted(): number {
+    return this.leadsCount
   }
 
   /**
@@ -147,6 +216,8 @@ export class FactsLeadsBoard {
     this.entries.push(entry)
     this.keys.set(key, entry)
     this.lines.push(renderLine(entry))
+    if (LEAD_ENTRY_KINDS.has(entry.kind)) this.leadsCount += 1
+    else this.factsCount += 1
     for (const l of this.listeners) l(entry)
     return entry
   }
@@ -162,11 +233,11 @@ export class FactsLeadsBoard {
     return { throughSeq: this.entries.length, text: this.lines.join('\n') }
   }
 
-  /** Known value per link key from every `produces` chained lead (first observation wins), pulled on demand. */
+  /** Known value per link key from every producing entry (first observation wins), pulled on demand. */
   producedBindings(): Map<string, string> {
     const out = new Map<string, string>()
     for (const e of this.entries) {
-      if (e.kind !== 'chained_lead' || e.role !== 'produces') continue
+      if (e.kind === 'chained_lead' && e.role !== 'produces') continue
       for (const [k, v] of Object.entries(e.bindings ?? {})) if (!out.has(k)) out.set(k, v)
     }
     return out

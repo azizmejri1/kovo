@@ -1,21 +1,37 @@
 /**
  * Event-driven Lead Coordinator (experiment `lead-coordinator`).
  *
- * The coordinator never polls: it wakes only on (a) the post-bootstrap mark, (b) a high-signal bulletin — every
- * `confirmed_pattern` / `auth_quirk`, and a `chained_lead` only when it structurally joins an opposite-role lead
- * (same link key, different operation), and (c) a spend checkpoint crossing of the operator's USD budget. Each wake
- * hands the brain the fresh bulletins plus the prefix-stable board digest and returns structured steering
- * directives, deduplicated across wakes. Investigator slices only issue read requests through `rt.broker`; every
- * confirmation comes from `rt.kernel.prove` — slices never self-assert a verdict.
+ * The coordinator never polls: it wakes only on (a) the post-bootstrap mark, (b) a high-signal bulletin —
+ * `confirmed_pattern`, `auth_quirk`, `cross_principal_access`, `role_denial_pair`, `unguarded_handler`,
+ * `template_sink`, `query_sink`, `investigation_lead`, or a `chained_lead` structurally joining an opposite-role
+ * lead (same link key, different operation), and (c) a spend checkpoint crossing of the operator's USD budget.
+ * Each wake hands the brain (LLM when `rt.llm` is wired, plus deterministic structural joins) the fresh bulletins
+ * plus the prefix-stable board digest and returns deduplicated steering directives. Full-stack worker slices drive
+ * `rt.broker` across configured authenticated personas, read `rt.repo`, collaborate via `FactsLeadsBoard`, and confirm
+ * strictly through `rt.kernel.prove` — slices never self-assert a verdict.
  */
 import type { KovoScanRuntime } from '../../core/ports/kovo-scan-runtime.ts'
-import { chainJoin, fillPath, pathParams, scalarFields } from './facts-leads-board.ts'
+import {
+  areaOf,
+  chainJoin,
+  fillPath,
+  HIGH_SIGNAL_FACT_KINDS,
+  pathParams,
+  scalarFields,
+} from './facts-leads-board.ts'
 import type {
   BoardDigest,
   BoardEntry,
   BoardEntryInput,
   FactsLeadsBoard,
 } from './facts-leads-board.ts'
+import { runCoordinatorLlmTurn, runWorkerAgentSlice } from './worker-agent.ts'
+import type {
+  LeadCoordinatorRuntime,
+  LeadPersonaSummary,
+  WorkerRuntimeState,
+  WorkerSliceSpec,
+} from './worker-agent.ts'
 
 export interface SliceOp {
   readonly method: string
@@ -32,6 +48,16 @@ export type SteeringDirective =
       readonly consumerOp: string
     }
   | { readonly kind: 'spawn_variant_sweep'; readonly area: string; readonly seedOp: string }
+  | {
+      readonly kind: 'dispatch_lead'
+      readonly area: string
+      readonly title: string
+      readonly goal: string
+      readonly targetOp?: string
+      readonly oracleHint?: string
+      readonly personas?: readonly string[]
+      readonly priority?: 'high' | 'normal' | 'low'
+    }
   | { readonly kind: 'reprioritize'; readonly area: string }
   | { readonly kind: 'retire_cold_area'; readonly area: string }
   | { readonly kind: 'stop_early'; readonly reason: string }
@@ -49,10 +75,28 @@ export interface CoordinatorWake {
 
 /** Fractions of the operator USD budget at which the coordinator wakes for a spend checkpoint. */
 const SPEND_CHECKPOINT_FRACTIONS = [0.5, 0.8, 1] as const
-/** The one kernel oracle this engine routes cross-module chain hypotheses to. */
+/** The default kernel oracle for deterministic chain-pivot hypotheses. */
 export const CHAIN_ORACLE = 'cross_surface_pivot'
 
-/** Default deterministic brain: structural joins only (link keys, operations, areas) — no wordlists. */
+const AUTHZ_ORACLES = new Set([
+  'bola',
+  'idor',
+  'bfla',
+  'authorization',
+  'dual_tenant_abac',
+  'missing_authentication',
+])
+
+const FOLLOW_UP_FACT_KINDS = new Set([
+  'cross_principal_access',
+  'role_denial_pair',
+  'unguarded_handler',
+  'template_sink',
+  'query_sink',
+  'investigation_lead',
+])
+
+/** Default deterministic brain: structural joins & high-signal follow-up dispatch (no wordlists). */
 export function defaultLeadDecide(wake: CoordinatorWake): SteeringDirective[] {
   const out: SteeringDirective[] = []
   for (const e of wake.fresh) {
@@ -68,6 +112,18 @@ export function defaultLeadDecide(wake: CoordinatorWake): SteeringDirective[] {
       out.push({ kind: 'spawn_variant_sweep', area: e.area, seedOp: e.opId })
       out.push({ kind: 'reprioritize', area: e.area })
     } else if (e.kind === 'auth_quirk') {
+      out.push({ kind: 'reprioritize', area: e.area })
+    } else if (FOLLOW_UP_FACT_KINDS.has(e.kind)) {
+      out.push({
+        kind: 'dispatch_lead',
+        area: e.area,
+        title: `verify ${e.kind} in ${e.area}`,
+        goal:
+          e.note ?? `Follow up on ${e.kind} in ${e.area} across personas and confirm via kernel.`,
+        ...(e.opId ? { targetOp: e.opId } : {}),
+        ...(e.oracleHint ? { oracleHint: e.oracleHint } : {}),
+        priority: e.priority ?? 'high',
+      })
       out.push({ kind: 'reprioritize', area: e.area })
     } else if (
       e.kind === 'dead_end' &&
@@ -96,7 +152,7 @@ export class LeadCoordinator {
     this.board = board
     this.budgetUsd = opts.budgetUsd
     this.unsubscribe = board.subscribe(e => {
-      const high = e.kind === 'confirmed_pattern' || e.kind === 'auth_quirk'
+      const high = HIGH_SIGNAL_FACT_KINDS.has(e.kind) || e.kind === 'investigation_lead'
       if (high || board.readSince(0).some(p => chainJoin(e, p) !== undefined)) {
         this.pending ??= 'bulletin'
       }
@@ -111,21 +167,20 @@ export class LeadCoordinator {
     this.pending = 'post_bootstrap'
   }
 
-  /** Wake only when a real event is pending; returns the new (never re-issued) directives, else `[]`. */
-  pump(spendUsd: number): SteeringDirective[] {
+  private consumeWake(spendUsd: number): CoordinatorWake | null {
     let reason = this.pending
     const marks = SPEND_CHECKPOINT_FRACTIONS.map(f => f * this.budgetUsd)
     while (this.checkpoint < marks.length && spendUsd >= marks[this.checkpoint]!) {
       this.checkpoint += 1
       reason = spendUsd >= this.budgetUsd ? 'spend_checkpoint' : (reason ?? 'spend_checkpoint')
     }
-    if (reason === null) return []
+    if (reason === null) return null
     this.pending = null
     this.wakeCount += 1
     const fresh = this.board.readSince(this.cursor)
     this.cursor = this.board.headSeq
     const all = this.board.readSince(0)
-    const wake = {
+    return {
       reason,
       fresh,
       all,
@@ -133,10 +188,63 @@ export class LeadCoordinator {
       spendUsd,
       budgetUsd: this.budgetUsd,
     }
-    return defaultLeadDecide(wake).filter(d => {
+  }
+
+  private dedupe(directives: readonly SteeringDirective[]): SteeringDirective[] {
+    return directives.filter(d => {
       const key = JSON.stringify(d)
       return !this.issued.has(key) && Boolean(this.issued.add(key))
     })
+  }
+
+  /** Wake only when a real event is pending; returns the new (never re-issued) directives, else `[]`. */
+  pump(spendUsd: number): SteeringDirective[] {
+    const wake = this.consumeWake(spendUsd)
+    if (wake === null) return []
+    return this.dedupe(defaultLeadDecide(wake))
+  }
+
+  /** Event-driven wake combining LLM Coordinator reasoning (when `rt.llm` is wired) with structural joins. */
+  async pumpAsync(
+    spendUsd: number,
+    ctx: SliceContext,
+    knownOps: readonly string[],
+  ): Promise<SteeringDirective[]> {
+    const wake = this.consumeWake(spendUsd)
+    if (wake === null) return []
+    const deterministic = defaultLeadDecide(wake)
+    const llmDirectives: SteeringDirective[] = []
+    if (ctx.rt.llm && !ctx.budgetExhausted) {
+      const raw = await runCoordinatorLlmTurn(ctx, {
+        reason: wake.reason,
+        fresh: wake.fresh,
+        digest: wake.digest,
+        spendUsd: wake.spendUsd,
+        budgetUsd: wake.budgetUsd,
+        knownOps,
+      })
+      for (const d of raw) {
+        if (d.kind === 'dispatch_lead' && d.area && d.title && d.goal) {
+          llmDirectives.push({
+            kind: 'dispatch_lead',
+            area: d.area,
+            title: d.title,
+            goal: d.goal,
+            ...(d.targetOp ? { targetOp: d.targetOp } : {}),
+            ...(d.oracleHint ? { oracleHint: d.oracleHint } : {}),
+            ...(d.personas ? { personas: d.personas } : {}),
+            ...(d.priority ? { priority: d.priority } : {}),
+          })
+        } else if (d.kind === 'reprioritize' && d.area) {
+          llmDirectives.push({ kind: 'reprioritize', area: d.area })
+        } else if (d.kind === 'retire_cold_area' && d.area) {
+          llmDirectives.push({ kind: 'retire_cold_area', area: d.area })
+        } else if (d.kind === 'stop_early') {
+          llmDirectives.push({ kind: 'stop_early', reason: d.reason ?? 'coordinator_stop' })
+        }
+      }
+    }
+    return this.dedupe([...llmDirectives, ...deterministic])
   }
 
   dispose(): void {
@@ -147,58 +255,62 @@ export class LeadCoordinator {
 
 // ── Investigator slices
 
-export type SliceKind = 'investigate' | 'chain' | 'variant_sweep'
+export type SliceKind = 'investigate' | 'chain' | 'variant_sweep' | 'lead_investigation'
 
-export interface Slice {
-  readonly id: string
+export interface Slice extends WorkerSliceSpec {
   readonly kind: SliceKind
-  readonly area: string
-  readonly ops: readonly SliceOp[]
-  /** Board digest frozen at launch (the slice's Turn-0 prompt prefix; never mutated while it runs). */
-  readonly turn0Digest: BoardDigest
-  readonly via?: string
 }
 
-export interface SliceContext {
-  readonly rt: KovoScanRuntime
-  readonly board: FactsLeadsBoard
+export interface SliceContext extends WorkerRuntimeState {
   readonly persona: string
-  readonly target: string
-  readonly ok2xxOps: Set<string>
-  /** Operations already kernel-confirmed (a variant sweep never double-counts a proven operation). */
-  readonly confirmedOps: Set<string>
-  readonly confirmedByOracle: Record<string, number>
-  sends: number
-  sends2xx: number
+}
+
+function resolvePersonas(rt: LeadCoordinatorRuntime): readonly LeadPersonaSummary[] {
+  const configured = rt.personas
+  if (configured && configured.length > 0) return configured
+  return [{ id: 'anonymous', tenant: null, role: null, authenticated: false }]
 }
 
 export function createSliceContext(
   rt: KovoScanRuntime,
   board: FactsLeadsBoard,
   target: string,
+  budgetUsd = 4,
 ): SliceContext {
-  const ok2xxOps = new Set<string>()
+  const ext = rt as LeadCoordinatorRuntime
+  const personas = resolvePersonas(ext)
+  const primary = personas.find(p => p.authenticated)?.id ?? personas[0]?.id ?? 'anonymous'
   return {
-    rt,
+    rt: ext,
     board,
-    persona: 'anonymous',
+    personas,
+    primaryPersona: primary,
+    persona: primary,
     target,
-    ok2xxOps,
+    budgetUsd,
+    ok2xxOps: new Set(),
     confirmedOps: new Set(),
     confirmedByOracle: {},
     sends: 0,
     sends2xx: 0,
+    llmCalls: 0,
+    budgetExhausted: false,
   }
 }
 
-/** Kernel-verdict totals of a finished run (the only oracle routed here, chain pivots, is not an authz oracle). */
+/** Kernel-verdict totals of a finished run (authz vs non-authz separated accurately). */
 export function sliceTotals(ctx: SliceContext) {
-  const confirmedCount = Object.values(ctx.confirmedByOracle).reduce((a, b) => a + b, 0)
+  let confirmedCount = 0
+  let nonAuthzConfirmedCount = 0
+  for (const [oracle, count] of Object.entries(ctx.confirmedByOracle)) {
+    confirmedCount += count
+    if (!AUTHZ_ORACLES.has(oracle)) nonAuthzConfirmedCount += count
+  }
   const twoXxRate = ctx.sends > 0 ? ctx.sends2xx / ctx.sends : 0
   const confirmedByOracle = { ...ctx.confirmedByOracle }
   return {
     confirmedCount,
-    nonAuthzConfirmedCount: confirmedCount,
+    nonAuthzConfirmedCount,
     confirmedByOracle,
     distinct2xxOps: ctx.ok2xxOps.size,
     twoXxRate,
@@ -207,32 +319,88 @@ export function sliceTotals(ctx: SliceContext) {
 
 const EXCHANGE_ID_HEADER = 'x-kovo-exchange-id'
 const LINK_RE = /["'](\/[\w\-./{}:%]*)["']/g
+const REPO_ROUTE_RE =
+  /(?:app|router|routes)\s*\.\s*(get|post|put|patch|delete)\s*\(\s*["'`](\/[^"'`\s]+)["'`]/gi
+const REPO_SEED_BYTES = 8_192
 const is2xx = (s: number): boolean => s >= 200 && s < 300
 
 type Bulletin = Omit<BoardEntryInput, 'sliceId' | 'area'>
 const post = (ctx: SliceContext, slice: Slice, b: Bulletin): BoardEntry =>
   ctx.board.post({ sliceId: slice.id, area: slice.area, ...b })
 
-/** Bootstrap the route map: entry navigation (global gate), entry-body links, and live vault templates. */
+/** Seed route operations and architectural facts from `rt.repo` when white-box source is attached. */
+async function seedFromRepo(
+  ctx: SliceContext,
+  add: (method: string, pathTemplate: string, opId?: string) => void,
+): Promise<void> {
+  const repo = ctx.rt.repo
+  if (!repo || !repo.listFiles) return
+  const files = await repo.listFiles()
+  if (files.length === 0) return
+  let bytesRead = 0
+  for (const file of files) {
+    if (bytesRead >= REPO_SEED_BYTES) break
+    let slice: string
+    try {
+      slice = await repo.readSlice(file, 1, 120)
+    } catch {
+      continue
+    }
+    bytesRead += Buffer.byteLength(slice, 'utf8')
+    let matchedAny = false
+    for (const m of slice.matchAll(REPO_ROUTE_RE)) {
+      const method = m[1]!.toUpperCase()
+      const path = m[2]!.split('?')[0]!
+      add(method, path)
+      matchedAny = true
+    }
+    if (matchedAny) {
+      ctx.board.post({
+        kind: 'repo_fact',
+        sliceId: 'bootstrap',
+        area: '/',
+        note: `routes_in=${file}`,
+      })
+    }
+  }
+}
+
+/** Bootstrap the route map: vault/templates seeds, repo slices, entry navigation, and root links. */
 export async function bootstrapOps(ctx: SliceContext): Promise<Map<string, SliceOp>> {
   const ops = new Map<string, SliceOp>()
   const add = (method: string, pathTemplate: string, opId = `${method} ${pathTemplate}`): void => {
-    if (!ops.has(opId)) ops.set(opId, { method, pathTemplate, opId })
+    const normMethod = method.toUpperCase()
+    const key = opId || `${normMethod} ${pathTemplate}`
+    if (!ops.has(key)) ops.set(key, { method: normMethod, pathTemplate, opId: key })
   }
-  const nav = await ctx.rt.browser.navigate(ctx.persona, ctx.target)
-  if (nav.status >= 300) {
-    const note = `entry_status=${nav.status}`
-    ctx.board.post({ kind: 'global_middleware', sliceId: 'bootstrap', area: '/', note })
+  for (const t of ctx.rt.vault.listTemplates()) add(t.method, t.pathTemplate, t.opId)
+  await seedFromRepo(ctx, add)
+  try {
+    const nav = await ctx.rt.browser.navigate(ctx.primaryPersona, ctx.target)
+    if (nav.status >= 300) {
+      ctx.board.post({
+        kind: 'global_middleware',
+        sliceId: 'bootstrap',
+        area: '/',
+        note: `entry_status=${nav.status}`,
+      })
+    }
+  } catch {
+    ctx.rt.telemetry.recordCounter('lead_coordinator.bootstrap.nav_error')
   }
-  const root = await ctx.rt.broker.send(ctx.persona, { method: 'GET', url: ctx.target })
-  for (const m of root.body.matchAll(LINK_RE)) add('GET', m[1]!.split('?')[0]!)
+  try {
+    const root = await ctx.rt.broker.send(ctx.primaryPersona, { method: 'GET', url: ctx.target })
+    for (const m of root.body.matchAll(LINK_RE)) add('GET', m[1]!.split('?')[0]!)
+  } catch {
+    ctx.rt.telemetry.recordCounter('lead_coordinator.bootstrap.root_error')
+  }
   for (const t of ctx.rt.vault.listTemplates()) add(t.method, t.pathTemplate, t.opId)
   return ops
 }
 
-async function get(ctx: SliceContext, path: string, opId: string) {
+async function get(ctx: SliceContext, path: string, opId: string, persona = ctx.primaryPersona) {
   const url = new URL(path, ctx.target).href
-  const res = await ctx.rt.broker.send(ctx.persona, { method: 'GET', url })
+  const res = await ctx.rt.broker.send(persona, { method: 'GET', url })
   ctx.sends += 1
   if (is2xx(res.status)) {
     ctx.sends2xx += 1
@@ -247,11 +415,12 @@ async function prove(
   opId: string,
   hypothesis: string,
   refs: (string | null)[],
+  oracle = CHAIN_ORACLE,
 ) {
   if (ctx.confirmedOps.has(opId)) return
   const evidenceRefs = refs.filter((r): r is string => r !== null)
   const verdict = await ctx.rt.kernel.prove({
-    oracle: CHAIN_ORACLE,
+    oracle,
     hypothesis,
     opId,
     evidenceRefs,
@@ -264,7 +433,7 @@ async function prove(
   post(ctx, slice, { kind: 'confirmed_pattern', opId, note: verdict.oracle })
 }
 
-async function investigate(ctx: SliceContext, slice: Slice): Promise<void> {
+async function investigateDeterministic(ctx: SliceContext, slice: Slice): Promise<void> {
   let ok = 0
   let denied = 0
   let probed = 0
@@ -290,9 +459,12 @@ async function investigate(ctx: SliceContext, slice: Slice): Promise<void> {
   if (probed > 0 && ok === 0) post(ctx, slice, { kind: 'dead_end' })
 }
 
-/** Execute one slice (one worker turn): read-only probes, structural bulletins, kernel-only confirmation. */
+/** Execute one slice: full-stack LLM worker when `rt.llm` is attached, else deterministic fallback. */
 export async function executeSlice(ctx: SliceContext, slice: Slice): Promise<void> {
-  if (slice.kind === 'investigate') return investigate(ctx, slice)
+  if (ctx.rt.llm) {
+    return runWorkerAgentSlice(ctx, slice)
+  }
+  if (slice.kind === 'investigate') return investigateDeterministic(ctx, slice)
   const bindings = ctx.board.producedBindings()
   if (slice.kind === 'chain') {
     const [producer, consumer] = slice.ops
