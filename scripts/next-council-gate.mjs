@@ -175,12 +175,15 @@ export function headlessHeadroomPct(pool) {
 
 /**
  * Consumed % of the weekly Claude quota from `pool-scheduler.mjs status --json`: an explicit
- * `claudeQuotaWeeklyPct` (consumed) wins, else `100 - usageQuota.weeklyPct` (pool reports remaining).
+ * `claudeQuotaWeeklyPct` (consumed) wins, else `100 - usageQuota.weeklyPct` (pool reports remaining);
+ * non-CLI `agy-usage-non-cli` snapshots never count.
  */
 export function claudeQuotaWeeklyUsedPct(pool) {
   if (!isObj(pool)) return null
   const used = finiteOrNull(pool.claudeQuotaWeeklyPct)
   if (used !== null) return used
+  // Antigravity IDE snapshots track the IDE's own quota, not `claude` CLI sessions (pool-disk-quota.mjs).
+  if (pool.usageQuota?.source === 'agy-usage-non-cli') return null
   const remaining = finiteOrNull(pool.usageQuota?.weeklyPct)
   return remaining === null ? null : round1(100 - remaining)
 }

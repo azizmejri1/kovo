@@ -173,6 +173,24 @@ describe('next-council-gate YIELD branch', () => {
     assert.equal(gate.claudeQuotaWeeklyUsedPct(null), null)
   })
 
+  it('non-CLI agy-usage snapshots never trip claude_quota_guard; file-sourced quota still does', () => {
+    const agy = { usageQuota: { tier: 'full', weeklyPct: 9.36, source: 'agy-usage-non-cli' } }
+    const agyUsed = gate.claudeQuotaWeeklyUsedPct(agy)
+    assert.equal(agyUsed, null)
+    assert.equal(
+      evaluate({ ...cliff, claudeQuotaWeeklyPct: agyUsed }).action,
+      'PROPOSE_NEXT_COUNCIL',
+    )
+    const fileUsed = gate.claudeQuotaWeeklyUsedPct({
+      usageQuota: { weeklyPct: 30, source: 'file' },
+    })
+    assert.equal(fileUsed, 70)
+    assert.equal(
+      evaluate({ ...cliff, claudeQuotaWeeklyPct: fileUsed }).reason,
+      'claude_quota_guard',
+    )
+  })
+
   it('counts launched ledger councils as coding and fresh deliberating entries separately', () => {
     const pri = gate.parsePrioritiesCouncilState('## Plan C7: Live\n- [ ] Wave 0\n')
     const at = (h: number) => new Date(Date.parse(NOW) - h * 3_600_000).toISOString()
