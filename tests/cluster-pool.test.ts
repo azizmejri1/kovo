@@ -1,7 +1,7 @@
 /**
  * Hermetic unit + end-to-end tests for the unified 2-box compute pool:
  *   1. scripts/pool-daemon.mjs — cross-room HTTP lease acquisition, contention, TTL expiry,
- *      heartbeat, release, /status headroom accounting, and graceful fallback to pool-scheduler.mjs.
+ *      heartbeat, release, /status headroom accounting, and direct pool-leases placement when unreachable.
  *   2. scripts/pool-exec.mjs — transparent local + mocked-SSH remote execution (git bundle +
  *      dirty diff patch shipping, live streaming, remote cleanup, exact exit code, lease release).
  *   3. scripts/run-fast-tests.sh --pool — proportional headroom shard splitting, CI/SSH/node_modules
@@ -374,7 +374,7 @@ describe('pool-daemon: cross-room leasing, contention, TTL expiry, heartbeat, an
     assert.equal(acquired.node, 'local')
   })
 
-  it('gracefully falls back to direct pool-scheduler.mjs when daemon is unavailable', async () => {
+  it('places through the pool-leases ledger directly (never lease-less) when the daemon is unavailable', async () => {
     const res = await daemonMod.acquireLease({
       caller: 'fallback-caller',
       jobKind: 'tsc',
@@ -390,8 +390,11 @@ describe('pool-daemon: cross-room leasing, contention, TTL expiry, heartbeat, an
     })
     assert.equal(res.ok, true)
     assert.equal(res.fallback, true)
-    assert.equal(res.leaseId, null)
+    assert.equal(res.via, 'ledger')
+    assert.match(res.leaseId, /^pl-/)
     assert.equal(res.node, 'kovo-worker-1')
+    const released = await daemonMod.releaseLease(res.leaseId, { via: res.via })
+    assert.equal(released.released, true)
   })
 })
 

@@ -19,10 +19,12 @@
  *  - `--job-timeout-sec <n>` kills a wedged job's process group (SIGTERM, then SIGKILL) -> exit 124.
  *
  * Load-aware pacing (`--pool auto|local|remote`, default `auto` unless `--max-parallel`, CI, or KOVO_POOL_OFF=1):
- * instead of a blind static cap, each launch asks `scripts/pool-scheduler.mjs` (`selectNode`) for the
- * node with the most live + predicted headroom; when every eligible node is saturated the batch
- * waits (admission backpressure) and re-probes every `--pool-poll-sec`. A batch with nothing running
- * always starts its next job (progress floor). Jobs run with KOVO_POOL_NODE / KOVO_POOL_HOST /
+ * instead of a blind static cap, each launch is one `pool-leases.json` v2 transaction
+ * (scripts/lib/run-batch-leases.mjs): `selectNode` over live + predicted headroom with every process's
+ * live leases folded in, recording the job's lease atomically (renewed while it runs, released on exit).
+ * When every eligible node is saturated the batch waits (admission backpressure) and re-probes every
+ * `--pool-poll-sec`; the progress floor (POOL_FLOOR) starts one job only when NO live lease of any
+ * process holds an eligible node. Jobs run with KOVO_POOL_NODE / KOVO_POOL_HOST /
  * KOVO_POOL_REMOTE / KOVO_POOL_JOB_KIND in their env. Remote placement uses either a job's explicit
  * `remoteCmd`, or secret-free git-bundle SSH dispatch via `scripts/pool-scheduler.mjs remote-exec`
  * (pulling back resulting branch commits via git bundle on exit 0) when a remote bundle target is
@@ -45,13 +47,14 @@ import {
   JOB_PROFILES,
   PoolConfigError,
   REMOTE_UNREACHABLE_EXIT_CODE,
-  inflightLoad,
   loadPoolConfig,
   probePool,
-  selectNode,
   validateBranchName,
   validateRemoteRepoDir,
 } from './pool-scheduler.mjs'
+import { createInflightLedger } from './lib/run-batch-leases.mjs'
+
+export { createInflightLedger }
 
 const POOL_SCHEDULER_SCRIPT = fileURLToPath(new URL('./pool-scheduler.mjs', import.meta.url))
 
@@ -500,41 +503,11 @@ export function createPoolPlanner(opts, mode, deps = {}) {
 }
 
 /**
- * Cross-batch inflight ledger. Concurrent `runBatch` calls (e.g. the eager ready nodes of a
- * `kovo-dispatch --dag`) share ONE ledger so placement counts every sibling batch's running jobs, the
- * POOL_FLOOR progress token is granted only when the WHOLE ledger is idle (one token, not one per batch),
- * and POOL_WAIT backpressure holds across batches. A release wakes every waiting batch immediately.
- */
-export function createInflightLedger() {
-  const live = new Set()
-  const waiters = new Set()
-  return {
-    add(job) {
-      live.add(job)
-    },
-    remove(job) {
-      if (!live.delete(job)) return
-      for (const w of [...waiters]) w()
-    },
-    entries() {
-      return [...live]
-    },
-    get size() {
-      return live.size
-    },
-    onRelease(fn) {
-      waiters.add(fn)
-      return () => waiters.delete(fn)
-    },
-  }
-}
-
-/**
  * Run the batch. deps: { env, stdout, stderr, now, signalTarget, killGraceMs, hookDrainMs } (signalTarget:
  * EventEmitter receiving 'SIGTERM'/'SIGINT'; defaults to `process`). Resolves `{ exitCode, jobs, table }`.
  * Pool mode (opts.pool auto|local|remote) also takes deps { poolNodes, probePool(nodes), poolPollMs,
  * sshTimeoutMs } (defaults: loadPoolConfig(), pool-scheduler probePool, --pool-poll-sec) and an optional
- * shared `inflightLedger` (createInflightLedger) for concurrent batches.
+ * shared `inflightLedger` (createInflightLedger: the pool-leases handle; default: one per batch).
  */
 export function runBatch(opts, deps = {}) {
   const env = deps.env ?? process.env
@@ -550,7 +523,7 @@ export function runBatch(opts, deps = {}) {
   const jobs = opts.jobs.map((j) => ({ ...j, state: 'pending', exit: null, last: '', logPath: join(logDir, `batch-${stamp}-${process.pid}-${j.name}.log`) }))
   const poolMode = opts.pool && opts.pool !== 'off' ? opts.pool : undefined
   const pool = poolMode ? createPoolPlanner(opts, poolMode, { ...deps, env }) : undefined
-  const ledger = pool ? deps.inflightLedger : undefined
+  const ledger = pool ? deps.inflightLedger ?? createInflightLedger({ env, stderr }) : undefined
 
   return new Promise((resolveBatch) => {
     let finished = false
@@ -581,7 +554,7 @@ export function runBatch(opts, deps = {}) {
         }
       } else {
         for (const j of running) {
-          ledger?.remove(j)
+          ledger?.detach(j) // the detached job keeps its pgid-bound lease until it exits
           j.child?.unref?.()
         }
       }
@@ -609,8 +582,6 @@ export function runBatch(opts, deps = {}) {
     let again = false
     let waiting = false
     const running = () => jobs.filter((j) => j.state === 'running')
-    /** Running jobs of OTHER batches sharing the ledger (counted for load + the single floor token). */
-    const siblings = () => (ledger ? ledger.entries().filter((j) => !jobs.includes(j)) : [])
     const offLedger = ledger?.onRelease(() => {
       if (!waiting || finished) return
       if (waitTimer) clearTimeout(waitTimer)
@@ -643,23 +614,21 @@ export function runBatch(opts, deps = {}) {
         if (live.length >= opts.maxParallel) return
         job.kind ??= opts.jobKind ?? DEFAULT_JOB_KIND
         const view = pool.view(state, job)
-        const others = siblings()
-        const load = [...live, ...others].map((j) => ({ node: j.node, kind: j.kind, startedAt: j.startedAt }))
-        const decision = selectNode(view, job.kind, inflightLoad(load))
-        let node = decision.action === 'place' ? decision.node : undefined
+        // One pool-leases transaction: select (all processes' leases folded in) + record this job's lease.
+        const { decision, activeLeases } = ledger.place(job, { nodes: view })
+        const node = decision.action === 'place' ? decision.node : undefined
         if (!node && live.length === 0 && decision.reason !== 'pool_saturated') {
           failUnplaceable(job, decision)
           continue
         }
-        if (!node && live.length === 0 && others.length === 0) {
-          node = decision.bestNode // progress floor: an idle pool (every ledger batch) runs exactly one job
-          stderr.write(`[run-batch] POOL_FLOOR job=${job.name} node=${node} headroom=${Math.round(decision.bestHeadroom * 100)}% (pool saturated; batch idle)\n`)
+        if (decision.floor) {
+          stderr.write(`[run-batch] POOL_FLOOR job=${job.name} node=${node} headroom=${Math.round(decision.bestHeadroom * 100)}% (pool saturated; no live lease on eligible nodes)\n`)
         }
         if (!node) {
           if (!waiting) {
             const best = decision.bestNode ? ` best=${decision.bestNode}:${Math.round(decision.bestHeadroom * 100)}%` : ''
             const pendingN = jobs.filter((j) => j.state === 'pending').length
-            const counts = `running=${live.length + others.length} pending=${pendingN} retry=${pool.pollMs / 1000}s`
+            const counts = `running=${activeLeases} pending=${pendingN} retry=${pool.pollMs / 1000}s`
             stderr.write(`[run-batch] POOL_WAIT reason=${decision.reason}${best} ${counts}\n`)
           }
           waiting = true
@@ -722,8 +691,7 @@ export function runBatch(opts, deps = {}) {
       let jobEnv = env
       job.remoteBundleDispatch = false
       if (node) {
-        job.node = node.name
-        ledger?.add(job) // synchronous with placement: a sibling batch's next decision already sees it
+        job.node = node.name // its pool-leases lease was recorded by ledger.place() in the same tick
         jobEnv = { ...env, ...poolJobEnv(node, job.kind) }
         if (!node.local) {
           if (job.remoteCmd) {
@@ -769,6 +737,7 @@ export function runBatch(opts, deps = {}) {
         return
       }
       closeSync(fd) // the child holds its own copy
+      if (node) ledger?.bind(job, job.child.pid) // detached: pgid === pid keeps the lease alive past run-batch
       if (opts.jobTimeoutSec) {
         job.timeoutTimer = setTimeout(() => {
           if (job.state !== 'running' || finished) return
@@ -792,6 +761,8 @@ export function runBatch(opts, deps = {}) {
         if (!job.timedOut && job.remoteBundleDispatch && poolMode === 'auto' && code === REMOTE_UNREACHABLE_EXIT_CODE && !job.fellBackLocal && pool) {
           job.fellBackLocal = true
           stderr.write(`[run-batch] REMOTE_FALLBACK_LOCAL job=${job.name} host=${node?.host ?? node?.name ?? 'remote'} (ssh unreachable)\n`)
+          ledger.remove(job)
+          ledger.place(job, { force: pool.localNode }) // re-lease on local before relaunching there
           start(job, { node: pool.localNode })
           return
         }
