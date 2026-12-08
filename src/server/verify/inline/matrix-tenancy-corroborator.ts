@@ -332,7 +332,7 @@ export function persistMatrixTenancyFinding(opts: {
   readonly assignment: Assignment
   readonly outcome: MatrixTenancyCorroborationOutcome
   readonly secrets: readonly NamedSecret[]
-  readonly coverage?: Parameters<typeof createFindingSink>[0]['coverage']
+  readonly coverage?: NonNullable<Parameters<typeof createFindingSink>[0]['coverage']>
   /** Run-bound sink (live seam / `--no-llm` sweep); a one-shot sink otherwise. */
   readonly sink?: FindingSink
 }): ConfirmedFindingRef {

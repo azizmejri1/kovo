@@ -28,7 +28,10 @@ function alignFindingForEvidence(
   const payload = replay.evidencePayload
   const evidenceClass =
     payload && typeof payload.evidenceClass === 'string' ? payload.evidenceClass : null
-  const label = alignClaimClass({ cwe: finding.cwe, category: finding.category }, evidenceClass)
+  const label = alignClaimClass(
+    { cwe: finding.cwe ?? null, category: finding.category ?? null },
+    evidenceClass,
+  )
   if (!label) return finding
   return { ...finding, cwe: label.cwe, category: label.category }
 }
@@ -52,7 +55,7 @@ export function buildTier3VerifyGateReq(
       spec.probeStep.request.textBody ??
       (spec.probeStep.request.jsonBody !== undefined
         ? JSON.stringify(spec.probeStep.request.jsonBody)
-        : undefined),
+        : null),
     hasMultipart: false,
     isRceProof: true,
   }
@@ -333,13 +336,15 @@ export function bindConfirmedFindingIdentity(
   const cvss = confirmedCvssOf({
     vulnClass: confirmedReceipt?.vulnClass ?? evidenceClass ?? boundCategory ?? '',
     ...(method ? { method } : {}),
-    ...(confirmedReceipt && replay.receipt ? { receipt: replay.receipt } : {}),
+    ...(confirmedReceipt && replay.receipt
+      ? { receipt: serializeProofReceiptRow(replay.receipt) }
+      : {}),
     hostCustody: false,
   })
   const computedFp = endpoint
     ? computeFindingFingerprint({
         origin: boundOrigin,
-        cwe: boundCwe,
+        ...(boundCwe !== undefined ? { cwe: boundCwe } : {}),
         category: boundCategory,
         endpoint,
         method,
@@ -348,7 +353,7 @@ export function bindConfirmedFindingIdentity(
   return {
     ...aligned,
     origin: boundOrigin,
-    cwe: boundCwe,
+    ...(boundCwe !== undefined ? { cwe: boundCwe } : {}),
     category: boundCategory,
     severity: cvss?.severity ?? aligned.severity,
     ...(cvss
@@ -461,7 +466,14 @@ export function serializeProofReceiptRow(pair: {
   return {
     receipt: {
       vulnClass: receipt.vulnClass,
-      target: receipt.target,
+      target: {
+        origin: receipt.target.origin,
+        ...(receipt.target.method !== undefined ? { method: receipt.target.method } : {}),
+        ...(receipt.target.pathAndQuery !== undefined
+          ? { pathAndQuery: receipt.target.pathAndQuery }
+          : {}),
+        ...(receipt.target.param !== undefined ? { param: receipt.target.param } : {}),
+      },
       exchangeIds: receipt.exchangeIds,
       oobEventIds: receipt.oobEventIds,
       browserTraceIds: receipt.browserTraceIds,

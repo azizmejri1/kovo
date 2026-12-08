@@ -20,7 +20,7 @@ import type { BrokerExchangeResult, BrokerHttpRequest } from '../../boundary/tra
 
 function interpolateString(template: string, vars: Record<string, string>): string {
   return template.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (full, name: string) =>
-    Object.prototype.hasOwnProperty.call(vars, name) ? vars[name] : full,
+    Object.prototype.hasOwnProperty.call(vars, name) ? (vars[name] ?? full) : full,
   )
 }
 
@@ -159,10 +159,10 @@ function requestShapeToBrokerRequest(
   req: ReplayStep['request'],
   vars: Record<string, string>,
   opts?: {
-    sessionId?: string
-    sessionGroupRole?: 'setup' | 'control' | 'probe' | 'cleanup'
-    runId?: string
-    assignmentId?: string
+    sessionId?: string | undefined
+    sessionGroupRole?: 'setup' | 'control' | 'probe' | 'cleanup' | undefined
+    runId?: string | undefined
+    assignmentId?: string | undefined
   },
 ): BrokerHttpRequest {
   const pathAndQuery = interpolateString(req.pathAndQuery, vars)
@@ -193,14 +193,15 @@ function requestShapeToBrokerRequest(
       ...(authMutation.value !== undefined && interpUrl !== undefined ? { value: interpUrl } : {}),
     }
   }
+  const session = opts?.sessionId ?? req.session
   return {
     origin: req.origin,
     method: req.method,
     pathAndQuery,
     headers,
-    body,
-    persona: req.persona,
-    ...((opts?.sessionId ?? req.session) ? { session: opts?.sessionId ?? req.session } : {}),
+    ...(body !== undefined ? { body } : {}),
+    ...(req.persona !== undefined ? { persona: req.persona } : {}),
+    ...(session ? { session } : {}),
     ...(opts?.sessionGroupRole ? { sessionGroupRole: opts.sessionGroupRole } : {}),
     ...(req.csrfBind !== undefined ? { csrfBind: req.csrfBind } : {}),
     ...(authMutation ? { authMutation } : {}),
@@ -214,7 +215,11 @@ function requestShapeToBrokerRequest(
 export function stepToBrokerRequest(
   step: ReplayStep,
   vars: Record<string, string>,
-  opts?: { replayJarPrefix?: string; runId?: string; assignmentId?: string },
+  opts?: {
+    replayJarPrefix?: string | undefined
+    runId?: string | undefined
+    assignmentId?: string | undefined
+  },
 ): BrokerHttpRequest {
   let sessionId: string | undefined
   if (step.request.session) {

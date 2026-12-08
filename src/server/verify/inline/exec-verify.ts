@@ -246,7 +246,7 @@ export function buildReplayFindingPatch(
     : null
   const patch: Partial<Finding> = {
     status: finalStatus,
-    verificationTier,
+    ...(verificationTier !== undefined ? { verificationTier } : {}),
     reason: cleanReason,
     confidence: isConfirming
       ? 'high'
@@ -487,10 +487,10 @@ export class ExecVerifier extends ExecVerifierReplay {
       && isLiveRuntimeVerificationRun(run, this.backendSupportsVerifyScript())
     ) {
       const current = this.host.check(job)
+      const { verificationTier: _staleTier, ...priorFinding } = findingRow.finding
       const updatedFinding: Finding = {
-        ...findingRow.finding,
+        ...priorFinding,
         status: 'dismissed',
-        verificationTier: undefined,
         confidence: 'low',
         reason: STATIC_AST_LIVE_TARGET_REJECT_MESSAGE,
         verification: 'Dismissed: static_ast_proof is disallowed as a standalone finding on live-target runtime verification runs.',
@@ -572,8 +572,10 @@ export class ExecVerifier extends ExecVerifierReplay {
       const { patch, cleanObserved } = buildReplayFindingPatch(
         specRow.spec, result, findingRow.finding, finalStatus, verificationTier, 'replay', secretsList,
       )
+      // The patch re-binds the replay's tier (absent when the verdict carries none); a prior tier never carries over.
+      const { verificationTier: _priorTier, ...priorFinding } = findingRow.finding
       const updatedFinding: Finding = {
-        ...findingRow.finding,
+        ...priorFinding,
         ...patch,
         evidenceIds: [...new Set([...findingRow.finding.evidenceIds, receipt.id])],
         exchangeIds: [...new Set([...(findingRow.finding.exchangeIds ?? []), ...result.exchangeIds])],

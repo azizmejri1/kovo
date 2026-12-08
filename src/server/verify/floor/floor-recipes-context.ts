@@ -80,7 +80,10 @@ export abstract class RecipeContextBase implements FloorRecipeContext {
   private readonly entries: ReceiptTranscriptEntry[] = []
   private readonly oobEvents: ReceiptOobEvent[] = []
   private readonly traces: ReceiptBrowserTrace[] = []
-  private readonly restores: Array<{ fn: FloorRestoreCallback; meta?: FloorRestoreHandle }> = []
+  private readonly restores: Array<{
+    fn: FloorRestoreCallback
+    meta?: FloorRestoreHandle | undefined
+  }> = []
   private exchangeCount = 0
   private cleanupCount = 0
 

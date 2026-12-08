@@ -163,7 +163,7 @@ export type BaselineOwnScopeOf = (persona: string | null | undefined) => Readonl
  */
 export function isCleanEmptyQueryGet(ex: {
   readonly method: string; readonly path: string; readonly query?: Readonly<Record<string, string>>
-  readonly requestHeaders?: Readonly<Record<string, string>>; readonly requestBody?: unknown
+  readonly requestHeaders?: Readonly<Record<string, string>> | undefined; readonly requestBody?: unknown
 }, ownScope?: ReadonlySet<string>): boolean {
   if (Object.keys(ex.requestHeaders ?? {}).some(k => k.toLowerCase() === 'range')) return false
   const reqIn = {

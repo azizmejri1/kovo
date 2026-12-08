@@ -548,9 +548,9 @@ export function selectInitialCausalExchanges(
   | {
       ok: true
       causal: RecordedRequestExchange[]
-      explicitControl?: RecordedRequestExchange
-      explicitReadback?: RecordedRequestExchange
-      explicitTerminal?: RecordedRequestExchange
+      explicitControl?: RecordedRequestExchange | undefined
+      explicitReadback?: RecordedRequestExchange | undefined
+      explicitTerminal?: RecordedRequestExchange | undefined
     }
   | { ok: false; reason: string; count: number } {
   if (!Array.isArray(exchanges) || !exchanges.length)

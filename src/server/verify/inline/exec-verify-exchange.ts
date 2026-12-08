@@ -61,9 +61,9 @@ export type ExecActiveJob = {
 
 export type ExecCapture = { observation: PublicObservation | null; note: string }
 export type ExecReviewInput = {
-  artifactId?: string
+  artifactId?: string | undefined
   reviews: EvidenceReview[]
-  policy?: AccessPolicySnapshot
+  policy?: AccessPolicySnapshot | undefined
 }
 
 export interface ExecTier3ApprovalInput {

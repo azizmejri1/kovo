@@ -494,7 +494,8 @@ export async function choreographMissingControls(input: ChoreographMissingContro
     const tOpts = { excludeExchangeId: termFact.exchangeId, foreignHostTenants: allHostTenants }
     const attCtx = resolvePersonaAppTenantIds(probeRec, input.factLog, input.appTenantByPersona?.get(probePersona), tOpts)
     const vicCtx = resolvePersonaAppTenantIds(victim, input.factLog, input.appTenantByPersona?.get(victim.handle), tOpts)
-    const cleanBase: ChoreographRequest = { ...baseReq, ...(baseReq.body !== undefined ? { body: stripAntiForgeryBody(baseReq.body, baseReq.headers) } : {}) }
+    const cleanBody = stripAntiForgeryBody(baseReq.body, baseReq.headers)
+    const cleanBase: ChoreographRequest = { ...baseReq, ...(cleanBody !== undefined ? { body: cleanBody } : {}) }
     const vicRes = await dispatch('victim_baseline_anchor', victim.handle, { ...rewriteTenantContext(cleanBase, attCtx, vicCtx, { stripUnmatchedTenantHeaders: true }), role: 'victim_setup' })
     if (!vicRes || !vicRes.ok) return false
     nextOwnerId = vicRes.exchangeId
@@ -515,7 +516,9 @@ export async function choreographMissingControls(input: ChoreographMissingContro
     for (const arm of input.victimSeedCandidates ?? []) {
       if (norm(arm.origin) !== norm(termFact.origin)) continue
       const clean = rewriteTenantContext(requestFromArm(arm, 'victim_setup', true), attCtx, vicCtx, { stripUnmatchedTenantHeaders: true })
-      createCands.push({ path: clean.path, headers: clean.headers, bodyFor: c => clean.body ? clean.body.replace(/\{\{canary\}\}|kovo_seed_placeholder/gi, c) : JSON.stringify({ title: c, name: c }) })
+      const bodyFor = (c: string): string =>
+        clean.body ? clean.body.replace(/\{\{canary\}\}|kovo_seed_placeholder/gi, c) : JSON.stringify({ title: c, name: c })
+      createCands.push({ path: clean.path, ...(clean.headers !== undefined ? { headers: clean.headers } : {}), bodyFor })
     }
     if (termDecoded.transport === 'rest') {
       const parent = parentPathOf(termFact.pathAndQuery)

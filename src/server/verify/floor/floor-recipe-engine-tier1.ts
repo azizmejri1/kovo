@@ -92,11 +92,13 @@ export function tier1TranscriptRecords(
       timestampMs: i + 1,
       status: e.step.status,
       method: e.step.method,
-      route: e.step.route ?? e.step.pathAndQuery,
-      pathAndQuery: e.step.pathAndQuery,
+      ...((e.step.route ?? e.step.pathAndQuery) !== undefined
+        ? { route: e.step.route ?? e.step.pathAndQuery }
+        : {}),
+      ...(e.step.pathAndQuery !== undefined ? { pathAndQuery: e.step.pathAndQuery } : {}),
       actorId: e.step.actor.handle ?? null,
       tenantId: e.step.actor.tenant ?? null,
-      body: e.step.body,
+      ...(e.step.body !== undefined ? { body: e.step.body } : {}),
       json: e.step.json,
       requestHeaders: e.step.requestHeaders ?? null,
       responseHeaders: e.step.responseHeaders ?? null,
@@ -283,8 +285,8 @@ export function rceWitnessDecision(input: {
   controlId: string
   probeId: string
   hostCanary: string
-  expected?: string
-  oob?: { triggered: boolean; controlTriggered: boolean; token: string }
+  expected?: string | undefined
+  oob?: { triggered: boolean; controlTriggered: boolean; token: string } | undefined
 }): UniversalPrimitiveDecision {
   const signer = tier1HostSigner(),
     control = exchangeRecord(signer, input.controlId, 1, input.controlEx),

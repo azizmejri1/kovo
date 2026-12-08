@@ -44,8 +44,7 @@ export const browserSink = defineRecipe<BrowserSinkArgs>('browser_sink', async (
   const canaryToken =
     args.canaryToken ??
     `kovo-dom-${createHash('sha256').update(`${args.origin}|${args.pathAndQuery}|${args.vulnClass}`).digest('hex').slice(0, 10)}`
-  const interpolate = (value: string | undefined): string | undefined =>
-    value?.replaceAll('{{canary_token}}', canaryToken)
+  const interpolate = (value: string): string => value.replaceAll('{{canary_token}}', canaryToken)
   const receiptVulnClass = /^(?:xss|xss_reflected|xss_stored|dom_xss)$/i.test(args.vulnClass)
     ? 'dom_xss'
     : args.vulnClass
