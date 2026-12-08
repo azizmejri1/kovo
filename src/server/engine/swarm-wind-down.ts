@@ -171,16 +171,16 @@ interface QueuedBlueprint {
 /** Verification outcome of one launched blueprint unit. */
 export type BlueprintVerificationOutcome = 'confirmed' | 'refuted' | 'inconclusive'
 
-/** A blueprint hunter that ended on its own without a kernel confirmation refuted the endpoint; run stops are inconclusive. */
+/**
+ * A kernel confirmation wins; a `bp/*` unit settles `refuted` ONLY on a genuine target-behavior denial its Turn-0 receipt
+ * or hunter recorded (`blueprintRefutation`: HTTP 401 / 403, GraphQL `FORBIDDEN`, refuted-class reject code). A stall,
+ * a turn ceiling, a self-`complete()` without denial evidence, or a run stop is `inconclusive` (never Gate A damping).
+ */
 export function blueprintVerificationOutcome(
-  summary: Pick<SwarmWorkerSummary, 'stopReason' | 'confirmedFindings'>,
+  summary: Pick<SwarmWorkerSummary, 'stopReason' | 'confirmedFindings' | 'blueprintRefutation'>,
 ): BlueprintVerificationOutcome {
   if (summary.confirmedFindings > 0) return 'confirmed'
-  const settled =
-    summary.stopReason === 'complete' ||
-    summary.stopReason === 'stalled' ||
-    summary.stopReason === 'max_turns'
-  return settled ? 'refuted' : 'inconclusive'
+  return summary.blueprintRefutation ? 'refuted' : 'inconclusive'
 }
 
 /** Snapshot of the queue's verification accounting (telemetry, never raw blueprint text). */

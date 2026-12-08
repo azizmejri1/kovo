@@ -65,7 +65,6 @@ import {
   isProtocolUnitModule,
   SWARM_BLUEPRINT_UNIT_PREFIX,
   swarmErrorText,
-  type SwarmWorkUnit,
   type SwarmBlackboard,
   type SwarmConfirmedFinding,
   type SwarmObservation,
@@ -93,6 +92,16 @@ import {
   QUERY_INJECTION_HYPOTHESIS_KICKOFF_RULE,
   renderModuleFocusLeads,
 } from './swarm-module-signals.ts'
+import {
+  blueprintRefutationSeed,
+  hunterRefutationEvidence,
+  launchBlueprintRepair,
+  renderTurn0RepairKickoff,
+  settleBlueprintSummary,
+  type BlueprintRefutationEvidence,
+  type BlueprintTurn0Diagnostic,
+  type BlueprintTurn0Unit,
+} from './swarm-blueprint-settlement.ts'
 
 export { renderModuleFocusLeads, swarmModuleSignals } from './swarm-module-signals.ts'
 export { swarmProtocolClusters } from './swarm-protocol-clusters.ts'
@@ -105,14 +114,17 @@ export interface SwarmWorkerFocus {
   readonly claimKey?: string
   /** `bp/*` blueprint unit: its endpoint's route module (selects the compiled sink dossier). */
   readonly routeModule?: string
+  /** `bp/*` unit: structured Turn-0 recipe failure receipt (launches a repair hunter). */
+  readonly turn0Diagnostic?: BlueprintTurn0Diagnostic
 }
 
-/** Hunter focus of a claimed work unit (forwards a `bp/*` unit's endpoint route module to its sink dossier). */
-export const swarmUnitFocus = (unit: SwarmWorkUnit, claimKey: string): SwarmWorkerFocus => ({
+/** Hunter focus of a claimed work unit (forwards a `bp/*` unit's route module + Turn-0 receipt to its hunter). */
+export const swarmUnitFocus = (unit: BlueprintTurn0Unit, claimKey: string): SwarmWorkerFocus => ({
   origin: unit.origin,
   module: unit.module,
   claimKey,
   ...(unit.routeModule ? { routeModule: unit.routeModule } : {}),
+  ...(unit.turn0Diagnostic ? { turn0Diagnostic: unit.turn0Diagnostic } : {}),
 })
 
 export interface SwarmWorkerSpec {
@@ -234,6 +246,8 @@ export interface SwarmWorkerSummary {
   readonly terminationReason?: TurnTerminationReason
   /** Set when the finite work-class lease ended the worker (exhausted, verify breaker, or wind-down). */
   readonly leaseYield?: TurnLeaseYieldReason
+  /** `bp/*` hunter: the first genuine target-behavior denial (Turn-0 receipt or hunter verify); settles `refuted`. */
+  readonly blueprintRefutation?: BlueprintRefutationEvidence
 }
 
 /**
@@ -341,9 +355,10 @@ export function buildSwarmHunterPrompt(
   const hypothesisUnit = spec.focus !== undefined && isHypothesisUnitModule(spec.focus.module)
   const protocolUnit = spec.focus !== undefined && isProtocolUnitModule(spec.focus.module)
   const blueprintUnit = spec.focus?.module.startsWith(SWARM_BLUEPRINT_UNIT_PREFIX) === true
+  const leadModule = blueprintUnit ? spec.focus?.routeModule : spec.focus?.module
   const leads =
-    spec.focus && !hypothesisUnit && !protocolUnit && !blueprintUnit
-      ? renderModuleFocusLeads(knowledge, spec.focus)
+    spec.focus && leadModule && !hypothesisUnit && !protocolUnit
+      ? renderModuleFocusLeads(knowledge, { origin: spec.focus.origin, module: leadModule })
       : ''
   const dossier = spec.focus ? buildUnitSinkDossier(knowledge, spec.focus) : null
   const rule = hypothesisUnit
@@ -369,6 +384,7 @@ export function buildSwarmHunterPrompt(
         focus,
         leads,
         dossier?.text,
+        renderTurn0RepairKickoff(spec.focus),
         rule,
         spec.brief,
         workerLeaseKickoffLine(spec.lease, spec.brief),
@@ -419,6 +435,8 @@ interface LoopState {
   /** Run continuation ledger: exhausted `(operationKey, oracle)` pairs are answered without executing. */
   readonly continuation: ScanContinuationLedger
   readonly seam: (kind: string, detail: Readonly<Record<string, unknown>>) => void
+  /** `bp/*` unit only (`undefined` elsewhere): first genuine target-behavior denial; `null` until one is recorded. */
+  refutation: BlueprintRefutationEvidence | null | undefined
 }
 
 const VERIFY_FINDING_TOOL = 'verify_finding'
@@ -559,6 +577,7 @@ async function executeAction(
     return fail('TOOL_FAILED', swarmErrorText(err))
   }
   const raw = typeof outcome === 'string' ? outcome : outcome.result
+  if (state.refutation === null) state.refutation = hunterRefutationEvidence(action.tool, raw)
   state.guard.observe(action, raw)
   const result = state.nonProgress.observe(action, raw)
   recordContinuationOutcome(action, result, state)
@@ -637,7 +656,9 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     anchors: compactor.anchors(),
     continuation: scanContinuationLedgerFor(host.blackboard),
     seam,
+    refutation: blueprintRefutationSeed(spec.focus),
   }
+  const maxTurns = launchBlueprintRepair(spec.focus, spec.maxTurns, seam)
   let turnsUsed = 0,
     actionsExecuted = 0,
     idle = 0,
@@ -647,17 +668,23 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     stopReason: SwarmWorkerStopReason,
     terminationReason?: TurnTerminationReason,
     leaseYield?: TurnLeaseYieldReason,
-  ): SwarmWorkerSummary => ({
-    workerId: spec.workerId,
-    role: spec.role,
-    turnsUsed,
-    actionsExecuted,
-    confirmedFindings: state.confirmed,
-    spawned: state.spawned,
-    stopReason,
-    ...(terminationReason !== undefined ? { terminationReason } : {}),
-    ...(leaseYield !== undefined ? { leaseYield } : {}),
-  })
+  ): SwarmWorkerSummary =>
+    settleBlueprintSummary(
+      {
+        workerId: spec.workerId,
+        role: spec.role,
+        turnsUsed,
+        actionsExecuted,
+        confirmedFindings: state.confirmed,
+        spawned: state.spawned,
+        stopReason,
+        ...(terminationReason !== undefined ? { terminationReason } : {}),
+        ...(leaseYield !== undefined ? { leaseYield } : {}),
+        ...(state.refutation ? { blueprintRefutation: state.refutation } : {}),
+      },
+      spec.focus?.module,
+      seam,
+    )
   const emit = (turn: number, entries: Option7TurnEntry[], text?: string, thinking?: string) => {
     const record = {
       assetId: `swarm:${spec.role}`,
@@ -676,7 +703,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
       /* transcript observers must never break the worker loop */
     }
   }
-  for (let turn = 1; turn <= spec.maxTurns; turn += 1) {
+  for (let turn = 1; turn <= maxTurns; turn += 1) {
     if (host.signal?.aborted) return summary('aborted')
     if (host.turnBudgetExhausted()) return summary('turn_budget')
     if (spec.focus && host.isOriginQuarantined(spec.focus.origin)) return summary('quarantined')
