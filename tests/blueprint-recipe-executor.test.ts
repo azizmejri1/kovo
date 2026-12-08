@@ -362,7 +362,9 @@ describe('BlueprintRecipeExecutor classification', () => {
   })
 
   it('GraphQL FORBIDDEN error extension on a 200 is genuine denial -> refuted_clean', async () => {
-    const preview = JSON.stringify({ errors: [{ message: 'no', extensions: { code: 'FORBIDDEN' } }] })
+    const preview = JSON.stringify({
+      errors: [{ message: 'no', extensions: { code: 'FORBIDDEN' } }],
+    })
     const res = await classify(rejected('probe_not_ok_or_empty_data', { status: 200 }, preview))
     assert.equal(res.outcome, 'refuted_clean')
     assert.equal(res.diagnostic?.graphqlErrorCode, 'FORBIDDEN')
@@ -377,13 +379,18 @@ describe('BlueprintRecipeExecutor classification', () => {
         assert.equal(res.outcome, 'repair_fallback', code)
         assert.equal(res.diagnostic?.graphqlErrorCode, code.toUpperCase())
         assert.equal(turn0RefutationEvidence(res.diagnostic), null, code)
-        assert.equal(withTurn0Receipt(unit(), res).turn0Diagnostic, res.diagnostic, 'repair hunter gets the receipt')
+        assert.equal(
+          withTurn0Receipt(unit(), res).turn0Diagnostic,
+          res.diagnostic,
+          'repair hunter gets the receipt',
+        )
       }
     }
   })
 
   it('BH24: refuted_clean <=> direct-denial turn0RefutationEvidence (one authoritative rule, no split brain)', async () => {
-    const gql = (code: string) => JSON.stringify({ errors: [{ message: 'no', extensions: { code } }] })
+    const gql = (code: string) =>
+      JSON.stringify({ errors: [{ message: 'no', extensions: { code } }] })
     const cases: Array<[string, Turn0VerifyResult['probe'], string]> = [
       ['probe_not_ok_or_empty_data', { status: 401 }, ''],
       ['probe_not_ok_or_empty_data', { status: 403 }, ''],
@@ -440,7 +447,11 @@ describe('BlueprintRecipeExecutor classification', () => {
       return { repaired, settled }
     }
     const ZERO_STATS = { queued: 0, launched: 0, confirmed: 0, refuted: 0, inconclusive: 0 }
-    const base = { failedStage: 'verify', reasonCode: 'graphql_error_unclassified', probeStatus: 200 }
+    const base = {
+      failedStage: 'verify',
+      reasonCode: 'graphql_error_unclassified',
+      probeStatus: 200,
+    }
     for (const graphqlErrorCode of ['UNAUTHENTICATED', 'UNAUTHORIZED']) {
       const out = await settle({ ...base, graphqlErrorCode })
       assert.equal(out.settled, undefined, graphqlErrorCode)

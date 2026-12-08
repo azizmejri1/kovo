@@ -221,7 +221,8 @@ export class SwarmBlueprintTurn0Lane {
           return to.repair(res ? withTurn0Receipt(unit, res) : unit)
         const settled = this.noteSettled(res)
         // Unproven refutation: demoted to a repair fallback carrying its receipt (never damped as `live_refuted`).
-        if (settled === null) return to.repair(withTurn0Receipt(unit, { ...res, outcome: 'repair_fallback' }))
+        if (settled === null)
+          return to.repair(withTurn0Receipt(unit, { ...res, outcome: 'repair_fallback' }))
         to.settled(settled)
       } catch (err) {
         this.opts.emit('swarm.blueprint.turn0_settle_failed', {
