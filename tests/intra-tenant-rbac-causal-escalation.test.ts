@@ -3,7 +3,7 @@
  *   - 3A `minted_capability_escalation`: privG < memberBase < uB < pf < uA on one byte-identical gate G.
  *   - 3B `owner_exclusive_canary_read`: owner-seeded host canary, strict member denial on S_read(E), side-door pf.
  * Every confirming chain is paired with its clean twin (one invariant flipped) that MUST fail closed, plus the
- * eight R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`).
+ * nine R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`).
  */
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -981,7 +981,7 @@ interface CausalPin {
   readonly expectedRejectedBy?: string
   readonly input: IntraTenantRbacInput
 }
-test('@kernel C32 causal corpus pins: 8 rejecting R3-05 files, every FP pin rejects and every clean twin confirms', () => {
+test('@kernel C32 causal corpus pins: 9 rejecting R3-05 files, every FP pin rejects and every clean twin confirms', () => {
   const files = readdirSync(CORPUS_DIR).filter(
     f => f.startsWith('r305-c32-causal-') && f.endsWith('.json'),
   )
@@ -994,6 +994,7 @@ test('@kernel C32 causal corpus pins: 8 rejecting R3-05 files, every FP pin reje
     't3b-owner-only-edit-view-fp',
     't3a-workspace-switch-fp',
     'completion-order-fp',
+    't3b-encoded-recipient-fp',
   ]) {
     assert.ok(
       files.includes(`r305-c32-causal-${want}.json`),
@@ -1527,6 +1528,85 @@ test('@kernel Tier 3B causal attribution: an owner seed directed at the member n
         },
       },
     ],
+  ] as const) {
+    const v = verdict(scenarioB(s))
+    assert.equal(v.confirmed, true, `3B ${label}: ${v.rejectedBy} ${v.reason}`)
+  }
+})
+
+test('@kernel Tier 3B causal attribution: a transport-encoded member identity in the owner seed never confirms', () => {
+  const FORM_HDR = { ...OWNER_HDR, 'content-type': 'application/x-www-form-urlencoded' }
+  const FORM_BASE = `title=Q4+board&body=${CANARY}`
+  const SHORT_ALIVE = { id: 'u_m3', email: 'mia@org-a.test' }
+  const seedAt = (o: Partial<Ex>, alive?: unknown): Scenario => ({
+    patch: a => {
+      a.ownerSeed = { ...a.ownerSeed!, ...o }
+      if (alive) a.memberAlive = { ...a.memberAlive!, responseJson: alive }
+    },
+  })
+  const form = (fields: string, alive?: unknown): Scenario =>
+    seedAt({ requestBody: `${FORM_BASE}&${fields}`, requestHeaders: FORM_HDR }, alive)
+  // The seed collection and its canonical item read (S_read(E)) both live under the encoded user path segment.
+  const underUser = (seg: string): Scenario => ({
+    patch: a => {
+      const base = `/api/admin/users/${seg}/notes`
+      a.ownerSeed = { ...a.ownerSeed!, path: base }
+      for (const k of ['ownerRead', 'memberDenied', 'anonRead'])
+        a[k] = { ...a[k]!, path: `${base}/note_c32k2` }
+    },
+  })
+  // Recipient / mention identities hidden behind form, query, path, double and header transport encodings.
+  for (const [label, s] of [
+    ['form-urlencoded body: percent-encoded member email', form('recipientEmail=mia%40org-a.test')],
+    ['form-urlencoded body: lower-case escape and mixed case', form('to=MIA%40ORG-A.TEST')],
+    [
+      'form-urlencoded body: plus-separated mention of a short self id',
+      form('note=cc+u_m3+thanks', SHORT_ALIVE),
+    ],
+    ['form-urlencoded body: percent-encoded key / value pair', form('to%5B0%5D=mia%40org-a.test')],
+    [
+      'form-urlencoded body: double-encoded member email',
+      form('recipientEmail=mia%2540org-a.test'),
+    ],
+    [
+      'form-urlencoded body: triple-encoded member email',
+      form('recipientEmail=mia%252540org-a.test'),
+    ],
+    [
+      'seed query parameter: percent-encoded member email',
+      seedAt({ path: '/api/admin/notes?to=mia%40org-a.test' }),
+    ],
+    [
+      'seed query parameter: double-encoded member email',
+      seedAt({ path: '/api/admin/notes?to=mia%2540org-a.test' }),
+    ],
+    [
+      'seed query parameter: plus-separated short self id',
+      seedAt({ path: '/api/admin/notes?cc=x+u_m3' }, SHORT_ALIVE),
+    ],
+    ['seed path segment: percent-encoded member email', underUser('mia%40org-a.test')],
+    ['seed path segment: double-encoded member email', underUser('mia%2540org-a.test')],
+    [
+      'seed response header: percent-encoded member location',
+      seedAt({ responseHeaders: { location: '/api/users/mia%40org-a.test/inbox/note_c32k2' } }),
+    ],
+  ] as const) {
+    rejects(scenarioB(s), 'intervening_role_mutation', `3B ${label}`)
+  }
+  // Liveness: encoded seeds naming nobody (or another address), and malformed escapes, keep custody and never throw.
+  for (const [label, s] of [
+    ['plain form-urlencoded seed', form('tags=q4')],
+    ['plain form-urlencoded seed with a short self id read', form('tags=q4', SHORT_ALIVE)],
+    ['form seed to another address in the member domain', form('recipientEmail=ceo%40org-a.test')],
+    [
+      'form seed with malformed and truncated escapes',
+      form('pct=100%25&bad=%E2%82&lone=%&tail=%4'),
+    ],
+    [
+      'seed query naming another recipient',
+      seedAt({ path: '/api/admin/notes?to=ceo%2540org-a.test' }),
+    ],
+    ['seed path segment naming another user', underUser('ceo%40org-a.test')],
   ] as const) {
     const v = verdict(scenarioB(s))
     assert.equal(v.confirmed, true, `3B ${label}: ${v.rejectedBy} ${v.reason}`)

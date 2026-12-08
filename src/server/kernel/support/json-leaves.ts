@@ -69,3 +69,70 @@ export function textNamesAny(text: string, vals: ReadonlySet<string>): boolean {
   }
   return false
 }
+
+const HEX = '0123456789abcdef', MAX_DECODE_PASSES = 4
+
+/** Byte of a valid `%XX` escape at `i`, else -1. */
+function escapeByte(s: string, i: number): number {
+  if (s[i] !== '%' || i + 2 >= s.length) return -1
+  const hi = HEX.indexOf(s.charAt(i + 1).toLowerCase()), lo = HEX.indexOf(s.charAt(i + 2).toLowerCase())
+  return hi < 0 || lo < 0 ? -1 : hi * 16 + lo
+}
+
+/** One run of escapes as UTF-8; an invalid sequence still decodes its ASCII bytes and keeps the rest escaped. */
+function decodeRun(run: string): string {
+  try {
+    return decodeURIComponent(run)
+  } catch {
+    let out = ''
+    for (let k = 0; k < run.length; k += 3) out += escapeByte(run, k) < 0x80 ? String.fromCharCode(escapeByte(run, k)) : run.slice(k, k + 3)
+    return out
+  }
+}
+
+/** One lossless percent-decoding pass: every run of valid `%XX` escapes decodes; a malformed `%` stays literal. */
+export function percentDecode(s: string): string {
+  let out = ''
+  for (let i = 0; i < s.length;) {
+    let j = i
+    while (escapeByte(s, j) >= 0) j += 3
+    out += j === i ? s.charAt(i) : decodeRun(s.slice(i, j))
+    i = Math.max(j, i + 1)
+  }
+  return out
+}
+
+/** Percent-decodes to a fixpoint, at most {@link MAX_DECODE_PASSES} passes (double / triple encoding). */
+function percentDecodeDeep(s: string): string {
+  for (let n = 0; n < MAX_DECODE_PASSES; n++) {
+    const d = percentDecode(s)
+    if (d === s) break
+    s = d
+  }
+  return s
+}
+
+const formDecode = (s: string): string => percentDecodeDeep(s.split('+').join(' '))
+
+/**
+ * Transport-decoded views of `raw` (bounded, never throws): the raw text, its deep percent-decoding, its form decoding
+ * (`+` as space, then percent-decoded) and its form key / value pairs (query string and urlencoded body split on `?`,
+ * `&` and the first `=` of each pair, each part form-decoded on its own).
+ */
+export function decodeTransportVariants(raw: string): string[] {
+  const pairs = raw.split('?').flatMap(q => q.split('&')).flatMap(p => {
+    const k = p.indexOf('=')
+    return k < 0 ? [p] : [p.slice(0, k), p.slice(k + 1)]
+  })
+  return [...new Set([raw, percentDecodeDeep(raw), formDecode(raw), pairs.map(formDecode).join(SEP)])]
+}
+
+/**
+ * True iff some transport-decoded view of `f` names a `vals` value: request (target, raw body, JSON, header values),
+ * the codec-decoded request args, and the response (raw body, JSON, header values).
+ */
+export function exchangeNamesAny(f: FactExchange, vals: ReadonlySet<string>): boolean {
+  if (vals.size === 0) return false
+  const text = [reqText(f), JSON.stringify(f.args) ?? '', respText(f), ...Object.values(f.responseHeaders)].join(SEP)
+  return decodeTransportVariants(text).some(t => textNamesAny(t, vals))
+}

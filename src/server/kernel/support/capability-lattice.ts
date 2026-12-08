@@ -15,7 +15,7 @@ import {
   detectShareOrGrantSignals, hasPublicAccessVeto, hasReflectionInRequest, isHttp2xx, isHttpAuthDenied,
 } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange, FactPredicateOutcome } from '../fact-graph/types.ts'
-import { collectLeaves, leafPaths, recordPeers, recordReportsRole, reqText, respText, textNamesAny } from './json-leaves.ts'
+import { collectLeaves, exchangeNamesAny, leafPaths, recordPeers, recordReportsRole, reqText, respText } from './json-leaves.ts'
 import { credentialSecrets, nonCredHeadersMatch } from './request-credentials.ts'
 import { foldOutcome } from './typed-outcome.ts'
 
@@ -409,7 +409,7 @@ function anonGateDenied(i: CausalEscalationBase, gate: FactExchange): string | n
 function causalWindowTainted(i: CausalEscalationBase, isMember: (f: FactExchange) => boolean, key: string | null,
   lo: number, keep: readonly (FactExchange | null)[] = [], self = new Set<string>()): boolean {
   return i.graph.exchanges.some(f => {
-    if (!isMember(f) && mayHaveMutated(f) && textNamesAny(`${reqText(f)} ${respText(f)}`, self)) return true
+    if (!isMember(f) && mayHaveMutated(f) && exchangeNamesAny(f, self)) return true
     if (f === i.pf.fact || keep.includes(f) || (key !== null && f.isReadOperation && exactKey(f) === key)) return false
     return isMember(f) ? f.seq > lo || mayHaveMutated(f) : !isHttpAuthDenied(f.status)
   })
