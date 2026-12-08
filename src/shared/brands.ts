@@ -1,0 +1,34 @@
+/**
+ * Zero-runtime nominal brand leaf (Council #31 Wave 0, `layer: shared`, rank 0).
+ *
+ * Every brand is a structural intersection with an UNEXPORTED `unique symbol` tag, so no other module can
+ * forge one structurally (`{ [tag]: true }` is unwritable without the tag) and there is deliberately NO generic
+ * `Brand<T, K>` escape hatch. A value of a brand type can only come from its single authoritative minting module
+ * registered in `scripts/brand-registry.json`; `scripts/check-brand-casts.ts` fails closed on every cast escape
+ * (`as`, angle-bracket, type predicates, explicit call type args, bare-cast minters, re-declarations, ts-ignore).
+ *
+ * A brand lands here only together with a minter that has a live production caller; this module emits ZERO
+ * runtime code and imports nothing.
+ */
+
+declare const runIdTag: unique symbol
+declare const sessionIdTag: unique symbol
+declare const artifactIdTag: unique symbol
+declare const blobRefTag: unique symbol
+declare const scopedPathTag: unique symbol
+declare const scopedRepoPathTag: unique symbol
+declare const scopedScratchPathTag: unique symbol
+declare const scopedArtifactPathTag: unique symbol
+
+/** Custody identifiers that become filesystem segments: pairwise non-assignable string brands. */
+export type RunId = string & { readonly [runIdTag]: true }
+export type SessionId = string & { readonly [sessionIdTag]: true }
+export type ArtifactId = string & { readonly [artifactIdTag]: true }
+/** Content-addressed artifact blob id (`blob-<64 lowercase hex>`). */
+export type BlobRef = string & { readonly [blobRefTag]: true }
+
+/** Filesystem paths proven to resolve inside a verified jail root (no NUL, `..`, or symlink escape). */
+type ScopedPath = string & { readonly [scopedPathTag]: true }
+export type ScopedRepoPath = ScopedPath & { readonly [scopedRepoPathTag]: true }
+export type ScopedScratchPath = ScopedPath & { readonly [scopedScratchPathTag]: true }
+export type ScopedArtifactPath = ScopedPath & { readonly [scopedArtifactPathTag]: true }

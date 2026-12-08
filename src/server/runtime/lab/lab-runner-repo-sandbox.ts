@@ -21,6 +21,7 @@ import {
 import type { Stats } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { mintScopedScratchPath } from '../../core/fs/scoped-path.ts'
 import { parseUnifiedDiff } from '../../unified-diff.ts'
 
 const EXCLUDED_DIR_NAMES = new Set(['.git', '.aws', '.ssh', '.gnupg', '.kube'])
@@ -165,45 +166,23 @@ function lstatOrNull(fullPath: string, relPath: string): Stats | null {
 
 export function safeResolveUnderRoot(rootDir: string, relPath: string): string {
   const clean = relPath.replace(/^[ab]\//, '').replace(/\\/g, '/')
+  const segments = clean.split('/').filter(seg => seg !== '' && seg !== '.')
   if (
     !clean ||
     clean.includes('\0') ||
     clean.startsWith('/') ||
-    clean.split('/').some(seg => seg === '..')
+    segments.length === 0 ||
+    segments.includes('..')
   ) {
     throw new Error(`Unsafe file path rejected: "${relPath}"`)
   }
-  const rootReal = realpathSync(rootDir)
-  const full = resolve(rootReal, clean)
-  const rel = relative(rootReal, full)
-  if (rel.startsWith('..') || rel === '' || isAbsolute(rel)) {
-    throw new Error(`Path escapes repository root: "${relPath}"`)
+  // The shared filesystem jail (core/fs/scoped-path.ts): realpath root, lstat every existing component, reject
+  // ANY symlink (dangling or not) and re-check containment of the canonical result.
+  const scoped = mintScopedScratchPath(resolve(rootDir), segments.join('/'))
+  if (scoped === null) {
+    throw new Error(`Symlinked path rejected or path escapes repository root: "${relPath}"`)
   }
-
-  // Walk every component with lstat (not existsSync) and reject any symlink unconditionally.
-  let deepestExisting = rootReal
-  let cursor = rootReal
-  for (const segment of rel.split(sep)) {
-    cursor = join(cursor, segment)
-    const st = lstatOrNull(cursor, relPath)
-    if (!st) break
-    if (st.isSymbolicLink()) {
-      throw new Error(`Symlinked path rejected inside repository: "${relPath}"`)
-    }
-    deepestExisting = cursor
-  }
-
-  let existingReal: string
-  try {
-    existingReal = realpathSync(deepestExisting)
-  } catch {
-    throw new Error(`Path escapes repository root: "${relPath}"`)
-  }
-  const existingRel = relative(rootReal, existingReal)
-  if (existingRel.startsWith('..') || isAbsolute(existingRel)) {
-    throw new Error(`Path escapes repository root: "${relPath}"`)
-  }
-  return full
+  return scoped
 }
 
 function ensureSafeParentChain(rootDir: string, fullPath: string, relPath: string): void {
