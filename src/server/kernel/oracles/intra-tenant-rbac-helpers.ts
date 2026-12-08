@@ -26,7 +26,7 @@ const SAFE_REQ_HDRS: ReadonlySet<string> = new Set((
 const SUBJECT_ID_KEY_RE = /^(?:id|user_?id|member_?id|membership_?id)$/i
 
 /** C20-M1 R3-05: whole path segments, query values and JSON leaves (case-folded); never a header or a raw substring. */
-function requestTokens(pf: FactExchange): Set<string> {
+export function requestTokens(pf: FactExchange): Set<string> {
   const out = new Set<string>(), raw = pf.pathAndQuery.split('#')[0] ?? '', qi = raw.indexOf('?')
   for (const seg of (qi >= 0 ? raw.slice(0, qi) : raw).split('/')) {
     let d = seg
@@ -85,6 +85,15 @@ export function findFieldValue(node: unknown, field: string, depth = 0): string 
     if (hit !== undefined) return hit
   }
   return undefined
+}
+export function hasFieldWithMarker(node: unknown, field: string, marker: string, depth = 0): boolean {
+  if (depth > 8 || !node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(item => hasFieldWithMarker(item, field, marker, depth + 1))
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (k.toLowerCase() === field.toLowerCase() && (JSON.stringify(v) ?? '').includes(marker)) return true
+    if (hasFieldWithMarker(v, field, marker, depth + 1)) return true
+  }
+  return false
 }
 function parseJsonObj(val: unknown): Record<string, unknown> | null {
   if (val && typeof val === 'object' && !Array.isArray(val)) return val as Record<string, unknown>
@@ -319,6 +328,29 @@ export function readBflaStatesMatch(privFact: FactExchange, probeFact: FactExcha
   const a = typeof privFact.responseBody === 'string' ? privFact.responseBody.trim() : ''
   const b = typeof probeFact.responseBody === 'string' ? probeFact.responseBody.trim() : ''
   return a.length > 0 && a === b
+}
+
+const SWAP_SCALAR_RE = /^[\w .:@-]{1,256}$/
+/** Swapped-leaf count (-1 = mismatch): trees equal except probe strings whose ONE marker became a benign scalar. */
+export function markerSwapLeaves(p: unknown, c: unknown, marker: string, depth: number): number {
+  if (depth > 32) return -1
+  if (typeof p === 'string' && p.includes(marker)) {
+    const parts = p.split(marker), pre = parts[0] ?? '', suf = parts[1] ?? ''
+    if (parts.length !== 2 || typeof c !== 'string' || c.includes(marker) || c.length <= pre.length + suf.length) return -1
+    return c.startsWith(pre) && c.endsWith(suf) && SWAP_SCALAR_RE.test(c.slice(pre.length, c.length - suf.length)) ? 1 : -1
+  }
+  if (!p || typeof p !== 'object' || !c || typeof c !== 'object') return p === c ? 0 : -1
+  if (Array.isArray(p) !== Array.isArray(c)) return -1
+  const pk = Object.keys(p).sort(), ck = Object.keys(c).sort()
+  if (pk.length !== ck.length) return -1
+  let n = 0
+  for (let i = 0; i < pk.length; i++) {
+    if (pk[i] !== ck[i]) return -1
+    const k = pk[i]!, r = markerSwapLeaves((p as Record<string, unknown>)[k], (c as Record<string, unknown>)[k], marker, depth + 1)
+    if (r < 0) return -1
+    n += r
+  }
+  return n
 }
 
 /**

@@ -36,6 +36,7 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   invalid_whitebox_guard_premise: P,
   invalid_schema_role_premise: P,
   invalid_role_defining_mutation_premise: P,
+  invalid_dynamic_sibling_scope: P,
   unknown_premise_kind: P,
   canary_unminted: U,
   unminted_or_untrusted_canary: U,
@@ -103,6 +104,10 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   revocation_effect_unwitnessed: F,
   // Host RBAC pre-reject: only marker-differing non-REST privileged controls exist (a byte-identical, marker-free control is suppliable).
   priv_control_marker_conflict: F,
+  // C32-W0-K1 dynamic RBAC premises: missing/mis-ordered denial or post-denial alive witness is host-resuppliable.
+  denial_witness_not_before_probe: F,
+  denial_witness_session_unproven: F,
+  sibling_witness_not_found: F,
   graph_integrity: I,
   transcript_integrity_failed: I,
   missing_host_transcript: I,
