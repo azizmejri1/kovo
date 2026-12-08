@@ -1,9 +1,9 @@
 /**
  * Swarm work-unit planning primitives (split from `swarm-blackboard.ts`, which re-exports the tier table and signal
  * type): structural unit tiers, per-origin planned modules, static-op minting, bounded protocol-family chunking, and
- * signal re-ranking. `planSwarmWorkUnits` (blackboard) composes them. Also the `bp/*` Exploit Blueprint unit brief
- * (`blueprintBrief`) and the compute_expr / query_differential Mode D proof recipes the blueprint and
- * `hyp/expression_eval/*` / `hyp/query_injection/*` hunters carry.
+ * signal re-ranking. `planSwarmWorkUnits` (blackboard) composes them. Also the `bp/*` Exploit Blueprint unit (typed
+ * recipe brief `recipeUnitBrief`; `blueprintBrief` only for a recipe-less lead) and the compute_expr /
+ * query_differential Mode D proof recipes `bp/*` / `hyp/*` hunters carry.
  */
 import { SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS } from '../core/budgets/run-safety-budgets-swarm.ts'
 import {
@@ -23,6 +23,7 @@ import {
   INJECTION_SCRIPT_EXAMPLE,
 } from '../verify/inline/differential-arg-shaping.ts'
 import { MISSING_AUTH_PROVE_RECIPE } from '../verify/script/plain-reproducer-shim.ts'
+import { isRecoverableTurn0Failure, recipeUnitBrief } from './blueprint-recipe-executor.ts'
 import type {
   SwarmExploitBlueprint,
   SwarmObservation,
@@ -326,17 +327,19 @@ const clipRequestShape = (value: string): string =>
     ? `${value.slice(0, SWARM_BLUEPRINT_REQUEST_SHAPE_MAX_CHARS)}…[truncated]`
     : value
 
-/** `bp/*` Exploit Blueprint work unit, stamped on the high-impact `blueprint` track (never the `rest` fallback). */
+/** `bp/*` Exploit Blueprint work unit on the high-impact `blueprint` track; a typed recipe rides the unit verbatim. */
 export const blueprintWorkUnit = (b: SwarmExploitBlueprint, module: string): SwarmWorkUnit => ({
   origin: b.origin,
   module,
   claimKey: swarmClaimKey(b.origin, module),
-  brief: blueprintBrief(b),
+  ...(b.recipe
+    ? { recipe: b.recipe, brief: recipeUnitBrief(b.origin, b.recipe) }
+    : { brief: blueprintBrief(b) }),
   routeModule: routeModuleOf(b.endpoint),
   track: 'blueprint',
 })
 
-/** Host-authored hunter brief of a `bp/*` Exploit Blueprint unit (proof path chosen by the blueprint's oracle class). */
+/** Legacy hunter brief of a recipe-less `bp/*` lead (proof path chosen by the blueprint's oracle class). */
 export function blueprintBrief(b: SwarmExploitBlueprint): string {
   const sink = b.sinkLine !== undefined ? `${b.sinkFile}:${b.sinkLine}` : b.sinkFile
   const ceOracle = computeExprOracleOf(b.vulnClass, b.oracleId)
@@ -703,13 +706,17 @@ export class SwarmFrontierLedger {
   }
 
   /**
-   * A claim holder finished; ONLY an unconfirmed Plane-1 differential lead (`autorize` / `policy-lead`) becomes a Pass-2
-   * retry candidate. Speculative high-impact units (`hyp/*` sinks, `bp/*` blueprints) never retry.
+   * A claim holder finished; an unconfirmed Plane-1 differential lead (`autorize` / `policy-lead`) or a `bp/*` unit whose
+   * Turn-0 receipt failed only on a recoverable ceremony error (never `refuted`) becomes a Pass-2 retry candidate.
    */
-  noteFinished(workerId: string, confirmed: boolean): void {
+  noteFinished(workerId: string, confirmed: boolean, refuted = false): void {
     const unit = this.holders.get(workerId)
     this.holders.delete(workerId)
-    const lead = unit?.track === 'autorize' || unit?.track === 'policy-lead'
+    const bp =
+      unit?.module.startsWith('bp/') === true &&
+      !refuted &&
+      isRecoverableTurn0Failure(unit.turn0Diagnostic)
+    const lead = unit?.track === 'autorize' || unit?.track === 'policy-lead' || bp
     if (unit && lead && !confirmed && !this.retried.has(unit.claimKey))
       this.retryable.push({ unit, seedMark: this.seedMarkOf(unit) })
   }
