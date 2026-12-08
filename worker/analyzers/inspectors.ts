@@ -196,42 +196,78 @@ export function openapiParse(content: string): Record<string, unknown> {
   }
 }
 
-export function diffResponse(
-  control: { status?: number; body?: string; mediaType?: string },
-  probe: { status?: number; body?: string; mediaType?: string },
-): Record<string, unknown> {
-  const cBody = control.body ?? ''
-  const pBody = probe.body ?? ''
-  const tokenize = (s: string) =>
-    new Set(
-      s
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, ' ')
-        .trim()
-        .split(/\s+/)
-        .filter(t => t.length > 2)
-        .slice(0, 1500),
-    )
-  const a = tokenize(cBody)
-  const b = tokenize(pBody)
-  let intersect = 0
-  for (const token of a) if (b.has(token)) intersect += 1
-  const union = a.size + b.size - intersect
-  const jaccard = union === 0 ? 1 : Number((intersect / union).toFixed(4))
-  const likelySpaCatchall =
-    control.status === 200 &&
-    probe.status === 200 &&
-    (control.mediaType ?? '').includes('html') &&
-    (probe.mediaType ?? '').includes('html') &&
-    jaccard >= 0.85
+/**
+ * DoS ceiling on body tokens per side of a control-vs-variant diff. Mirror of the host-registered
+ * `RESPONSE_DIFF_MAX_TOKENS` (`src/server/run-safety-budgets.ts`): `worker/**` may not import `src/**`,
+ * so the value is mirrored here; the effective ceiling is pinned equal by `tests/check-strict-scope.test.ts`.
+ * Never silent: a side over the ceiling sets `truncated: true` on the diff summary.
+ */
+const RESPONSE_DIFF_MAX_TOKENS = 1_500
+
+/** One side of a differential comparison (status, body text, response media type). */
+type ResponseDiffSide = { status?: number; body?: string; mediaType?: string }
+
+/**
+ * Structured control-vs-variant comparison summary. Same contract as the host
+ * `src/server/core/text/response-diff.ts` (full output parity, including `truncated`, is pinned by
+ * `tests/check-strict-scope.test.ts`).
+ */
+type ResponseDiffSummary = {
+  statusChanged: boolean
+  controlStatus: number | undefined
+  probeStatus: number | undefined
+  mediaTypeChanged: boolean
+  lengthDelta: number
+  tokenSimilarity: number
+  likelySpaCatchall: boolean
+  /** Either side exceeded `RESPONSE_DIFF_MAX_TOKENS`; `tokenSimilarity` then covers only each side's leading tokens. */
+  truncated: boolean
+}
+
+/** Jaccard similarity at/above which two 200 HTML responses are treated as the same SPA shell. */
+const SPA_CATCHALL_SIMILARITY = 0.85
+
+function bodyTokenSet(body: string): { tokens: Set<string>; truncated: boolean } {
+  const words = body
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(word => word.length > 2)
+  return {
+    tokens: new Set(words.slice(0, RESPONSE_DIFF_MAX_TOKENS)),
+    truncated: words.length > RESPONSE_DIFF_MAX_TOKENS,
+  }
+}
+
+function jaccardSimilarity(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
+  let shared = 0
+  for (const token of left) if (right.has(token)) shared += 1
+  const union = left.size + right.size - shared
+  return union === 0 ? 1 : Number((shared / union).toFixed(4))
+}
+
+function isHtml200(side: ResponseDiffSide): boolean {
+  return side.status === 200 && (side.mediaType ?? '').includes('html')
+}
+
+/** Compare a control response against a variant; flags a likely SPA catch-all shell. */
+export function diffResponse(control: ResponseDiffSide, probe: ResponseDiffSide): ResponseDiffSummary {
+  const controlBody = control.body ?? ''
+  const probeBody = probe.body ?? ''
+  const controlTokens = bodyTokenSet(controlBody)
+  const probeTokens = bodyTokenSet(probeBody)
+  const tokenSimilarity = jaccardSimilarity(controlTokens.tokens, probeTokens.tokens)
   return {
     statusChanged: control.status !== probe.status,
     controlStatus: control.status,
     probeStatus: probe.status,
     mediaTypeChanged: control.mediaType !== probe.mediaType,
-    lengthDelta: pBody.length - cBody.length,
-    tokenSimilarity: jaccard,
-    likelySpaCatchall,
+    lengthDelta: probeBody.length - controlBody.length,
+    tokenSimilarity,
+    likelySpaCatchall:
+      isHtml200(control) && isHtml200(probe) && tokenSimilarity >= SPA_CATCHALL_SIMILARITY,
+    truncated: controlTokens.truncated || probeTokens.truncated,
   }
 }
 

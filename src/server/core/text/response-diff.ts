@@ -1,12 +1,12 @@
 /**
  * Pure control-vs-variant response diff (core layer; Council #31 Wave 0).
  *
- * Host-side twin of the worker's `diff-response` offline analyzer (`worker/analyzers/inspectors.ts`).
- * `worker/**` is isolated from `src/**` in both directions (only the type-only `worker/protocol.ts`
- * may be imported by the host), so the floor's SPA catch-all comparison owns this host copy instead
- * of value-importing the worker analyzer facade — which dragged every `worker/analyzers/**` module
- * into the scoped strict typecheck (`tsconfig.strict.json`). Output parity with the worker analyzer
- * is pinned by `tests/check-strict-scope.test.ts`.
+ * Host half of the single control-vs-variant diff contract; the worker's `diff-response` offline analyzer
+ * (`worker/analyzers/inspectors.ts`) implements the identical contract — same `ResponseDiffSummary` shape
+ * including `truncated`, same `RESPONSE_DIFF_MAX_TOKENS` ceiling. `worker/**` is isolated from `src/**` in
+ * both directions (only the type-only `worker/protocol.ts` may be imported by the host), so no single
+ * physical module can serve both images; full output parity (every field, in- and over-ceiling) and ceiling
+ * equality are pinned by `tests/check-strict-scope.test.ts`. Change both sides together.
  *
  * Synchronous and deterministic: no I/O, no clocks, no module-level mutable state.
  */

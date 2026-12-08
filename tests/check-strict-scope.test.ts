@@ -156,9 +156,9 @@ describe('host response-diff parity with the worker diff-response analyzer', () 
   ]
   for (const [name, control, probe] of cases) {
     test(name, () => {
-      const { truncated, ...shared } = hostDiffResponse(control, probe)
-      assert.deepEqual(shared, workerDiffResponse(control, probe))
-      assert.equal(truncated, false)
+      const host = hostDiffResponse(control, probe)
+      assert.deepEqual(host, workerDiffResponse(control, probe))
+      assert.equal(host.truncated, false)
     })
   }
 
@@ -175,13 +175,17 @@ describe('host response-diff parity with the worker diff-response analyzer', () 
       body: `${atCeiling.body} ${words(50, 'tail')}`,
       mediaType: 'text/html',
     }
-    assert.equal(hostDiffResponse(atCeiling, atCeiling).truncated, false)
-    const over = hostDiffResponse(atCeiling, overCeiling)
-    assert.equal(over.truncated, true)
-    assert.equal(hostDiffResponse(overCeiling, atCeiling).truncated, true)
-    // Prefix-only similarity stays in parity with the worker analyzer beyond the ceiling.
-    const { truncated: _truncated, ...shared } = over
-    assert.deepEqual(shared, workerDiffResponse(atCeiling, overCeiling))
-    assert.equal(over.tokenSimilarity, 1)
+    // Both sides share one contract: identical summaries (incl. `truncated`) at and beyond the ceiling,
+    // which also pins the worker's mirrored ceiling equal to the registered host budget.
+    for (const [control, probe, truncated] of [
+      [atCeiling, atCeiling, false],
+      [atCeiling, overCeiling, true],
+      [overCeiling, atCeiling, true],
+    ] as const) {
+      const host = hostDiffResponse(control, probe)
+      assert.equal(host.truncated, truncated)
+      assert.deepEqual(workerDiffResponse(control, probe), host)
+    }
+    assert.equal(hostDiffResponse(atCeiling, overCeiling).tokenSimilarity, 1)
   })
 })
