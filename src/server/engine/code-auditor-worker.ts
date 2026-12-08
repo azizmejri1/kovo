@@ -18,6 +18,8 @@
  * answered with a nudge back onto the tools.
  */
 import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'
+import type { CodeAuditorBackendRuntime } from './code-auditor-backend.ts'
+import { admitBridgeGuardContracts } from './code-auditor-bridge-mission.ts'
 import {
   queryAppKnowledgeIndex,
   renderKnowledgeMatches,
@@ -433,6 +435,88 @@ interface CamTally {
   runStop?: { readonly err: unknown }
 }
 
+const readSucceeded = (result: string | undefined): boolean => {
+  try {
+    return (JSON.parse(result ?? '') as { ok?: unknown }).ok === true
+  } catch {
+    return false // a non-JSON read result is no successful read
+  }
+}
+
+/**
+ * A `cli_bridge` frontier mission: ONE read-only CLI session whose JSON output replays as one ordered host turn
+ * (`read_source` sink anchors, then `emit_blueprint` through the shared Gate A + Gate B admission). `null` => the
+ * bridge fell back (telemetry emitted) and the caller runs the mission on the primary driver.
+ */
+async function serveBridgeMission(
+  opts: RunCodeAuditorOptions,
+  state: MissionLoopState,
+  backend: CodeAuditorBackendRuntime,
+  kickoff: string,
+  record: (turn: number, entries: Option7TurnEntry[]) => void,
+  tally: CamTally,
+): Promise<MissionEnd | null> {
+  const { host } = opts
+  const { mission, run, scope } = state
+  const out = await backend.runBridgeMission!({
+    mission,
+    kickoff,
+    origins: host.origins,
+    signal: host.signal,
+    ...(run.runtime.deadlineAt !== undefined ? { deadlineAt: run.runtime.deadlineAt } : {}),
+  })
+  if (host.signal.aborted) return { kind: 'done', stopReason: 'aborted' }
+  if (!out.ok) {
+    backend.fallback(mission.id, out.reason)
+    return null
+  }
+  state.turnsUsed += 1
+  const results: string[] = []
+  let unwound: { readonly err: unknown } | null = null
+  try {
+    await runTurnActionsOrdered(out.actions, a => executeMissionAction(opts, a, state), results)
+  } catch (err) {
+    unwound = { err }
+  }
+  record(
+    1,
+    out.actions.map((action, k) => {
+      const { tool, callId: _c, ...args } = action
+      const id = `${scope.workerId}_bridge_${k + 1}`
+      const result = results[k]
+      return result !== undefined
+        ? toTurnEntry(id, tool, args, result)
+        : unwoundCallEntry(id, action, unwound?.err)
+    }),
+  )
+  if (unwound) {
+    tally.runStop ??= unwound
+    return { kind: 'done', stopReason: 'aborted' }
+  }
+  // The CLI audited the mission targets in its read-only sandbox (mission coverage; Gate A anchors stay host reads).
+  for (const t of mission.targets) if (t.file) state.reads.add(posixRepoPath(t.file))
+  // A bridge guard contract is admitted only on a mission file or a file the host just read successfully.
+  const anchored = new Set(mission.files.map(posixRepoPath))
+  out.actions.forEach((a, k) => {
+    if (a.tool === READ_SOURCE_TOOL.name && typeof a.path === 'string' && readSucceeded(results[k]))
+      anchored.add(posixRepoPath(a.path))
+  })
+  const contracts = admitBridgeGuardContracts(run.guardContracts, out.guardContracts, f =>
+    anchored.has(f),
+  )
+  host.onEvent('swarm.code_auditor.bridge_mission_served', {
+    workerId: scope.workerId,
+    mission: mission.id,
+    actions: out.actions.length,
+    blueprintsEmitted: scope.emitted,
+    guardContracts: contracts,
+    guardContractsOffered: out.guardContracts.length,
+    truncatedBlueprints: out.truncated,
+  })
+  state.completed = true
+  return { kind: 'done', stopReason: 'complete' }
+}
+
 /** Run one CAM mission worker until it completes, stalls, exhausts its turn budget, or the run stops it. */
 async function runCodeAuditorMission(
   opts: RunCodeAuditorOptions,
@@ -443,7 +527,13 @@ async function runCodeAuditorMission(
 ): Promise<MissionCoverageOutcome> {
   const { host, contextBudget: budget } = opts
   const workerId = `${opts.workerId}:m${++tally.missions}`
-  const driver = run.runtime.driver ?? opts.driver
+  const backend = run.runtime.backend
+  const lane = backend?.laneFor(mission.tier) ?? 'primary'
+  // A frontier `profile` mission falls back to the primary driver (once) on a frontier driver error.
+  let fallbackDriver: CodeAuditorTurnDriver | undefined = run.runtime.driver ?? opts.driver
+  let driver = fallbackDriver
+  if (lane === 'frontier' && backend?.frontierDriver) driver = backend.frontierDriver
+  else fallbackDriver = undefined
   const compactor = createContextCompactor({
     triggerTokens: budget.compactTriggerTokens,
     targetTokens: budget.compactTargetTokens,
@@ -460,6 +550,7 @@ async function runCodeAuditorMission(
     workerId,
     mission: mission.id,
     tier: mission.tier,
+    lane,
     attempt,
     targets: mission.targets.length,
     kickoffBytes: kick.bytes,
@@ -500,6 +591,10 @@ async function runCodeAuditorMission(
     }
   }
   const end = await (async (): Promise<MissionEnd> => {
+    if (lane === 'frontier' && backend?.runBridgeMission) {
+      const served = await serveBridgeMission(opts, state, backend, kick.kickoff, record, tally)
+      if (served) return served
+    }
     for (let turn = 1; ; turn += 1) {
       if (host.signal.aborted) return { kind: 'done', stopReason: 'aborted' }
       if (host.turnBudgetExhausted()) return { kind: 'done', stopReason: 'turn_budget' }
@@ -546,6 +641,11 @@ async function runCodeAuditorMission(
           state.turnsUsed += 1
           record(turn, [failedTurnEntry(`${workerId}_${++callSeq}`, err)])
           if (host.signal.aborted) return { kind: 'done', stopReason: 'aborted' }
+          if (fallbackDriver && !host.isRunStop(err)) {
+            backend?.fallback(mission.id, 'frontier_driver_error')
+            ;[driver, fallbackDriver] = [fallbackDriver, undefined]
+            continue
+          }
           opts.onDriverOutcome({ ok: false, err })
           tally.driverErrors += 1
           return { kind: 'done', stopReason: 'driver_error' }

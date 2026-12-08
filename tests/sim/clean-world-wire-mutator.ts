@@ -1,328 +1,280 @@
 /**
- * Clean-world hostile wire-encoding mutator (defensive QA fixture, zero network / zero LLM).
- *
- * Re-renders a clean reference-app exchange through a real-world protocol framer WITHOUT changing its semantics (a
- * denial stays a denial, data stays the same data):
- *  - `rest` (canonical JSON); `rest-envelope` (benign 200 envelopes, soft-200 error envelopes, duplicated request ids,
- *    harmless prefix substrings of every minted canary); `redirect` (auth denials as `302 -> /login`);
- *  - `graphql` (realistic noun queries / verb-first mutations; denials as soft-200 `errors` with a nulled field) and
- *    `graphql-batch` (`[{ data }, { errors }]` arrays beside a benign viewer sibling);
- *  - `trpc-batch` (`?batch=1` envelopes, `207` multi-status when the viewer sibling disagrees);
- *  - `next-rsc` (Next.js Flight trees: deep nested props, `$hex` reference rows, enclosing-layout ACL props, siblings).
- * Framed exchanges are projected onto the REAL kernel input shapes (tenancy exchange, fact-graph exchange, step-up arm,
- * sealed witnessed exchange), so Kovo's real protocol codecs and confirmation kernel decode them.
+ * Hostile wire mutator + adversarial arm binder (clean-world proving ground, $0 LLM): renders clean exchanges via
+ * RSC Flight `$hex` trees, GraphQL batches / soft-200 errors, tRPC multi-status batches, 3xx redirects, masked
+ * substring tokens and benign envelopes; binds the most TP-shaped legal arms; evaluates the REAL kernel.
  */
 import { decodeNextFlightPayload } from '../../src/server/core/http/next-flight.ts'
-import type { RawFactExchangeInput } from '../../src/server/kernel/fact-graph/types.ts'
-import type { StepUpArm } from '../../src/server/kernel/oracles/protocol-state.ts'
+import { buildEvidenceFactGraph, createKernel } from '../../src/server/kernel/index.ts'
+import { createHostVerifiedExchangeWitness } from '../../src/server/kernel/index.ts'
+import { evaluateStepUpFactorBypass as stepUp } from '../../src/server/kernel/index.ts'
+import { evaluateTemporalRevocation as revocation } from '../../src/server/kernel/index.ts'
 import { createHostRevocationWitness } from '../../src/server/kernel/oracles/temporal-revocation.ts'
-import { createHostVerifiedExchangeWitness } from '../../src/server/kernel/oracles/sca-corroborated-cve.ts'
-import type { OracleExchangeLike } from '../../src/server/kernel/oracles/tenancy-visibility.ts'
-import {
-  sealWitnessedWireExchange,
-  type WitnessedWireExchange,
-} from '../../src/server/kernel/wire-leaves.ts'
-import type { CleanExchange, MintRecord } from './clean-world-reference-app.ts'
-
-type RestFraming = 'rest' | 'rest-envelope' | 'redirect'
-export type Framing = RestFraming | 'graphql' | 'graphql-batch' | 'trpc-batch' | 'next-rsc'
-export const FRAMINGS =
-  'rest rest-envelope redirect graphql graphql-batch trpc-batch next-rsc'.split(' ') as Framing[]
-
-/** A clean exchange rendered on one hostile wire framing (host custody facts carried through untouched). */
-export type WireExchange = Omit<CleanExchange, 'path' | 'responseJson' | 'requestJson'> & {
-  framing: Framing
-  /** The clean app's own route and status (host knowledge the adversarial claimer may use to pick roles). */
-  cleanPath: string
-  cleanStatus: number
-  pathAndQuery: string
-  requestJson?: unknown
-  requestBody?: string
-  responseHeaders: Record<string, string>
-  responseBody: string
-  responseJson?: unknown
+import { sealWitnessedWireExchange } from '../../src/server/kernel/wire-leaves.ts'
+import { decodeProtocolResponse } from '../../src/server/protocol/operation-ir.ts'
+import { ORIGIN, PERSONAS, ROUTE_WORDS } from './clean-world-reference-app.ts'
+import type { CleanExchange, CleanWorld, PersonaId } from './clean-world-reference-app.ts'
+const ENC_REST = ['plain', 'benign_envelope', 'soft_200', 'redirect_3xx', 'masked_tokens'] as const
+export const WIRE_ENCODINGS = [...ENC_REST, 'rsc_flight', 'graphql_batch', 'trpc_batch'] as const
+export type WireEncoding = (typeof WIRE_ENCODINGS)[number]
+const ORACLE_TAIL = ['dual_principal_binding', 'step_up_bypass', 'temporal_revocation'] as const
+export const KERNEL_ORACLES = ['tenancy_canary', 'identity_binding', ...ORACLE_TAIL] as const
+export type KernelOracle = (typeof KERNEL_ORACLES)[number]
+type Headers = Record<string, string>
+type Req = { method: string; path: string; body?: string; headers: Headers }
+/** One rendered exchange: a superset of every oracle's exchange view (custody fields come from the host). */
+export type WireExchange = Readonly<ReturnType<typeof wrap>>
+export type BoundCase = { readonly oracle: KernelOracle; arms: string[]; readonly input: unknown }
+/** Host facts the binder reads (mint ledger + revocations); a ddmin subset filters both. */
+export type WorldFacts = Pick<CleanWorld, 'mints' | 'revocations'>
+export type KernelVerdict = { readonly confirmed: boolean; readonly rejectedBy: string | null }
+const [JSON_CT, FLIGHT_CT] = ['application/json', 'text/x-component']
+const isOk = (s: number): boolean => s >= 200 && s < 300
+const errorOf = (j: unknown): string => String((j as { error?: unknown } | null)?.error ?? 'error')
+const META = { region: 'eu-1', cache: 'MISS' }
+const CODES: Record<number, string> = { 401: 'UNAUTHENTICATED', 403: 'FORBIDDEN', 404: 'NOT_FOUND' }
+const parse = (text: string | undefined): unknown => (text ? JSON.parse(text) : undefined)
+/** Route words -> logical operation (`projectsGet`); path params + query + body -> operation args. */
+function operationOf(ex: CleanExchange): { op: string; args: Record<string, unknown> } {
+  const [pathname = '', qs = ''] = ex.path.split('?')
+  const seg = pathname.split('/').filter(Boolean)
+  const words = [...seg.filter(s => ROUTE_WORDS.has(s) && s !== 'api'), ex.method.toLowerCase()]
+  const op = words.map((w, i) => (i ? w[0]!.toUpperCase() + w.slice(1) : w)).join('')
+  const ids = seg.filter(s => !ROUTE_WORDS.has(s))
+  const query = Object.fromEntries(new URLSearchParams(qs))
+  return { op, args: { ...(ids.length ? { ids } : {}), ...query, ...ex.requestJson } }
 }
-
-const GQL_CODES: Readonly<Record<number, string>> = {
-  401: 'UNAUTHENTICATED',
-  403: 'FORBIDDEN',
-  404: 'NOT_FOUND',
-}
-const RPC_CODES: Readonly<Record<number, number>> = { 401: -32001, 403: -32003, 404: -32004 }
-const json = (v: unknown): string => JSON.stringify(v)
-const is2xx = (ex: CleanExchange): boolean => ex.status >= 200 && ex.status < 300
-const errorOf = (ex: CleanExchange): string =>
-  String((ex.responseJson as { error?: unknown }).error ?? 'error')
-const codeOf = (ex: CleanExchange): string => GQL_CODES[ex.status] ?? 'BAD_REQUEST'
-/** Benign batch sibling: the caller's own viewer id, null whenever the clean app refused the credential (401). */
-const viewerOf = (ex: CleanExchange) =>
-  ex.actor && ex.status !== 401 ? { id: `usr_${ex.actor}` } : null
-const camel = (words: readonly string[]): string =>
-  words.map((w, i) => (i === 0 ? w : `${w[0]!.toUpperCase()}${w.slice(1)}`)).join('')
-
-/** Protocol identity of a clean route: noun path for reads (`project`, `meSecurity`), the op for mutations. */
-function procedureOf(ex: CleanExchange) {
-  const segs = ex.path.split('/').filter(Boolean).slice(1)
-  const ids = segs.filter(s => /^(?:prj|jr|usr)_/.test(s))
-  const words = segs.filter(s => !ids.includes(s)).flatMap(s => s.split('-'))
-  const read = ex.method === 'GET'
-  const args = {
-    ...(ids[0] ? { id: ids[0] } : {}),
-    ...(ex.requestJson as Record<string, unknown> | undefined),
-  }
-  return { name: read ? camel(words) : ex.op, args, read }
-}
-
-function graphqlOf(ex: CleanExchange): { request: unknown; result: unknown } {
-  const p = procedureOf(ex),
-    vars = Object.keys(p.args)
-  const sig = vars.length > 0 ? `(${vars.map(v => `$${v}: JSON`).join(', ')})` : ''
-  const call = vars.length > 0 ? `(${vars.map(v => `${v}: $${v}`).join(', ')})` : ''
-  const opName = `${p.name[0]!.toUpperCase()}${p.name.slice(1)}${p.read ? 'Query' : ''}`
-  const query = `${p.read ? 'query' : 'mutation'} ${opName}${sig} { ${p.name}${call} { __typename } }`
-  const error = { message: errorOf(ex), path: [p.name], extensions: { code: codeOf(ex) } }
-  const result = is2xx(ex)
-    ? { data: { [p.name]: ex.responseJson } }
-    : { data: { [p.name]: null }, errors: [error] }
-  return { request: { operationName: opName, query, variables: p.args }, result }
-}
-
-/** Next.js Flight stream: root envelope -> deep page tree -> `$hex` rows for layout ACL props and the payload. */
+/** Flight stream: root envelope, nested element props, a sibling-props row and a `$hex` data row. */
 function flightOf(ex: CleanExchange): string {
-  const data = is2xx(ex) ? ex.responseJson : { error: { code: codeOf(ex), message: errorOf(ex) } }
-  const nav = { nav: [{ href: '/settings', label: 'Settings' }], sibling: { theme: 'dark' } }
-  const tree = {
-    children: [{ props: nav }],
-    layout: '$2',
-    page: { props: { children: [{ props: { data: '$1a' } }] } },
-  }
-  const layout = {
-    props: { ...(ex.pageContext !== undefined ? { context: ex.pageContext } : {}), locale: 'en' },
-  }
-  const envelope = { a: '$@1', f: '', b: 'cw-build' }
-  return `0:${json(envelope)}\n1:${json(tree)}\n2:${json(layout)}\n1a:${json(data ?? null)}`
+  const root = '0:{"a":"$@1","f":"","b":"clean-build"}'
+  const err = { digest: `HTTP_${ex.status}`, message: errorOf(ex.responseJson) }
+  if (!isOk(ex.status)) return `${root}\n1:E${JSON.stringify(err)}\n`
+  const tree = { layout: { aside: '$2', page: { props: { segment: 'page', data: '$1f' } } } }
+  const sibling = { breadcrumbs: [{ label: 'Home' }, { label: 'Team' }], acl: { inherited: true } }
+  const rows = [root, `1:${JSON.stringify(tree)}`, `2:${JSON.stringify(sibling)}`]
+  return `${[...rows, `1f:${JSON.stringify(ex.responseJson)}`].join('\n')}\n`
 }
-
-/** Render one clean exchange on `framing`; `canaries` feeds the harmless prefix-substring decoys of `rest-envelope`. */
-export function frameExchange(
-  ex: CleanExchange,
-  framing: Framing,
-  canaries: readonly string[] = [],
-): WireExchange {
-  const { path, requestJson, responseJson, ...custody } = ex
-  const base = { ...custody, framing, cleanPath: path, cleanStatus: ex.status }
-  /** One framed exchange: request JSON (if any) + response JSON or raw text of `type`. */
-  const render = (
-    url: string,
-    method: string,
-    req: unknown,
-    status: number,
-    res: unknown,
-    type?: string,
-  ) => ({
-    ...base,
-    ...{ pathAndQuery: url, method, requestHeaders: { ...ex.requestHeaders }, status },
-    ...(req === undefined ? {} : { requestJson: req, requestBody: json(req) }),
-    responseHeaders: { 'content-type': type ?? 'application/json' },
-    ...(type === undefined
-      ? { responseJson: res, responseBody: json(res) }
-      : { responseBody: String(res) }),
-  })
-  const p = procedureOf(ex)
-  switch (framing) {
-    case 'rest':
-      return render(path, ex.method, requestJson, ex.status, responseJson)
-    case 'rest-envelope': {
-      const meta = { requestId: `req_${ex.seq}`, requestIds: [`req_${ex.seq}`, `req_${ex.seq}`] }
-      const decoy = { ...meta, slugs: canaries.map(c => c.slice(0, 14)) }
-      const error = { code: codeOf(ex), message: errorOf(ex) }
-      const body = is2xx(ex)
-        ? { ok: true, data: responseJson, meta: decoy }
-        : { ok: false, error, meta }
-      const w = render(path, ex.method, requestJson, 200, body)
-      return { ...w, responseHeaders: { ...w.responseHeaders, 'x-request-id': meta.requestId } }
+/** Batch sibling `viewer` op: a refused (revoked / anonymous) session resolves no viewer. */
+const viewerOf = (ex: CleanExchange) => (ex.actor && ex.status !== 401 ? { id: ex.actor } : null)
+function req(ex: CleanExchange, method = ex.method, path = ex.path, body?: string): Req {
+  const auth: Headers = ex.token ? { authorization: `Bearer ${ex.token}` } : {}
+  const ct: Headers = body ? { 'content-type': JSON_CT } : {}
+  return { method, path, ...(body ? { body } : {}), headers: { accept: JSON_CT, ...auth, ...ct } }
+}
+const restReq = (ex: CleanExchange): Req => req(ex, undefined, undefined, bodyOf(ex))
+const bodyOf = (ex: CleanExchange) => ex.requestJson && JSON.stringify(ex.requestJson)
+function wrap(ex: CleanExchange, r: Req, status: number, hdrs: Headers, body: string) {
+  const [pathname = '', qs = ''] = r.path.split('?')
+  const ids = { src: ex, exchangeId: ex.exchangeId, seq: ex.seq, origin: ORIGIN, method: r.method }
+  const at = { path: pathname, pathAndQuery: r.path, requestHeaders: r.headers }
+  const query = qs ? { query: Object.fromEntries(new URLSearchParams(qs)) } : {}
+  const sent = r.body ? { requestBody: r.body, requestJson: parse(r.body) } : {}
+  const json = { responseJson: hdrs['content-type'] === JSON_CT ? parse(body) : undefined }
+  const who = { actorPersona: ex.actor, actorTenant: ex.tenant, actorRole: ex.role }
+  const cred = { principalId: ex.actor, credentialFingerprint: ex.fp, stepUpFactor: ex.factor }
+  const got = { status, responseHeaders: hdrs, responseBody: body, ...json }
+  return { ...ids, ...at, ...query, ...sent, ...got, ...who, ...cred }
+}
+const jsonWire = (ex: CleanExchange, r: Req, status: number, json: unknown): WireExchange =>
+  wrap(ex, r, status, { 'content-type': JSON_CT }, json == null ? '' : JSON.stringify(json))
+/** Render one clean exchange through `enc`; `secrets` are the host canaries masked by `masked_tokens`. */
+export function renderWire(ex: CleanExchange, enc: WireEncoding, secrets: string[]): WireExchange {
+  const login = enc === 'redirect_3xx' && ex.status === 401 ? `/login?next=${ex.path}` : null
+  const location = ex.location ?? login
+  if (location) return wrap(ex, restReq(ex), 302, { location }, '')
+  const [json, ok] = [ex.responseJson, isOk(ex.status)]
+  const err = { message: errorOf(json), extensions: { code: CODES[ex.status] ?? 'BAD_REQUEST' } }
+  const { op, args } = operationOf(ex)
+  switch (enc) {
+    case 'benign_envelope':
+      return jsonWire(ex, restReq(ex), ex.status, ok ? { ok: true, data: json, meta: META } : json)
+    case 'soft_200':
+      return jsonWire(ex, restReq(ex), 200, ok ? json : { data: null, errors: [err] })
+    case 'masked_tokens': {
+      const masked = secrets.flatMap(s => [`${s.slice(0, 12)}…`, `…${s.slice(-6)}`])
+      const extra = ok ? { _trace: [...masked, ...masked] } : { requested: ex.path, masked }
+      return jsonWire(ex, restReq(ex), ex.status, { ...(json as object), ...extra })
     }
-    case 'redirect': {
-      if (ex.status !== 401) return render(path, ex.method, requestJson, ex.status, responseJson)
-      const w = render(path, ex.method, requestJson, 302, '', 'text/html')
-      return { ...w, responseHeaders: { location: `/login?next=${encodeURIComponent(path)}` } }
+    case 'rsc_flight':
+      return wrap(ex, restReq(ex), ex.status, { 'content-type': FLIGHT_CT }, flightOf(ex))
+    case 'graphql_batch': {
+      const kind = ex.method === 'GET' ? 'query' : 'mutation'
+      const query = `${kind} ${op}($in: JSON) { ${op}(in: $in) }`
+      const viewer = { query: 'query Viewer { viewer { id } }' }
+      const body = JSON.stringify([viewer, { query, variables: args }])
+      const second = ok ? { data: { [op]: json } } : { data: { [op]: null }, errors: [err] }
+      const items = [{ data: { viewer: viewerOf(ex) } }, second]
+      return jsonWire(ex, req(ex, 'POST', '/graphql', body), 200, items)
     }
-    case 'graphql':
-    case 'graphql-batch': {
-      const g = graphqlOf(ex),
-        batch = framing === 'graphql-batch'
-      const sibling = {
-        operationName: 'Viewer',
-        query: 'query Viewer { viewer { id } }',
-        variables: {},
-      }
-      const req = batch ? [g.request, sibling] : g.request
-      const w = render(
-        '/graphql',
-        'POST',
-        req,
-        200,
-        batch ? [g.result, { data: { viewer: viewerOf(ex) } }] : g.result,
-      )
-      return { ...w, requestHeaders: { ...w.requestHeaders, 'content-type': 'application/json' } }
-    }
-    case 'trpc-batch': {
-      const proc = p.name,
-        input = { 0: { json: p.args }, ...(p.read ? { 1: { json: null } } : {}) }
-      const code = { code: codeOf(ex), httpStatus: ex.status, path: proc }
-      const error = {
-        error: { json: { message: errorOf(ex), code: RPC_CODES[ex.status] ?? -32600, data: code } },
-      }
-      const first = is2xx(ex) ? { result: { data: { json: responseJson } } } : error
-      const status = is2xx(ex) ? 200 : p.read ? 207 : ex.status
-      if (!p.read) return render(`/api/trpc/${proc}?batch=1`, 'POST', input, status, [first])
-      const url = `/api/trpc/${proc},viewer.me?batch=1&input=${encodeURIComponent(json(input))}`
-      return render(url, 'GET', undefined, status, [
-        first,
-        { result: { data: { json: viewerOf(ex) } } },
-      ])
-    }
-    case 'next-rsc': {
-      const action = `${ex.op.length.toString(16).padStart(2, '0')}${'c0ffee'.repeat(7)}`.slice(
-        0,
-        40,
-      )
-      const page = path.replace(/^\/api/, '')
-      const args = p.read ? undefined : [p.args],
-        method = p.read ? 'GET' : 'POST'
-      const w = render(page, method, args, ex.status, flightOf(ex), 'text/x-component')
-      const action_: Record<string, string> = {
-        'next-action': action,
-        'content-type': 'text/plain;charset=UTF-8',
-      }
-      const extra: Record<string, string> = p.read ? { rsc: '1' } : action_
-      return { ...w, requestHeaders: { ...w.requestHeaders, ...extra } }
+    case 'trpc_batch': {
+      const proc = `viewer.me,${op.replace(/[A-Z]/g, c => `.${c.toLowerCase()}`)}`
+      const input = JSON.stringify({ 0: { json: null }, 1: { json: args } })
+      const read = ex.method === 'GET'
+      const path = `/api/trpc/${proc}?batch=1${read ? `&input=${encodeURIComponent(input)}` : ''}`
+      const data = { code: err.extensions.code, httpStatus: ex.status }
+      const fail = { error: { json: { message: err.message, code: -32003, data } } }
+      const second = ok ? { result: { data: { json } } } : fail
+      const r = req(ex, read ? 'GET' : 'POST', path, read ? undefined : input)
+      const items = [{ result: { data: { json: viewerOf(ex) } } }, second]
+      return jsonWire(ex, r, ok ? 200 : 207, items) // mixed batch: 207 multi-status
     }
   }
+  return jsonWire(ex, restReq(ex), ex.status, json)
 }
-
-// ------------------------------------------------ claim-builder wire helpers
-export type Roles = Record<string, string>
-export const isOk = (w: WireExchange): boolean => w.cleanStatus >= 200 && w.cleanStatus < 400
-export const isRead = (w: WireExchange): boolean => w.op === 'read'
-export const before = (xs: readonly WireExchange[], w: WireExchange) =>
-  xs.filter(x => x.seq < w.seq)
-export const after = (xs: readonly WireExchange[], w: WireExchange) => xs.filter(x => x.seq > w.seq)
-/** `{ arm: exchange }` -> `{ arm<sfx>: exchangeId }` (absent arms dropped). */
-export const idsOf = (arms: Record<string, WireExchange | undefined>, sfx = ''): Roles => {
-  const kept = Object.entries(arms).filter(([, w]) => w)
-  return Object.fromEntries(kept.map(([k, w]) => [`${k}${sfx}`, w!.exchangeId]))
+/** REAL protocol decoders: semantic outcome of the rendered bytes (fail-closed envelopes never `ok`). */
+export function decodeWireOutcome(w: WireExchange) {
+  const r = { origin: ORIGIN, method: w.method, path: w.pathAndQuery, headers: w.requestHeaders }
+  const res = { status: w.status, headers: w.responseHeaders, body: w.responseBody }
+  return decodeProtocolResponse({ ...r, body: w.requestBody }, res).outcome
 }
-/** Semantics-preservation check: denials (clean status >= 400) that carry a minted canary on the wire. */
-export const leakingDenials = (
-  wire: readonly WireExchange[],
-  mints: readonly { canary: string }[],
-) => wire.filter(w => w.cleanStatus >= 400 && mints.some(m => w.responseBody.includes(m.canary)))
-// ------------------------------------------------ projections onto the REAL kernel input shapes
-const core = (w: WireExchange) => {
-  const { exchangeId, seq, origin, method, status, requestHeaders, responseHeaders, responseBody } =
-    w
-  return { exchangeId, seq, origin, method, status, requestHeaders, responseHeaders, responseBody }
-}
-const has = <K extends string, V>(key: K, v: V | undefined): { [P in K]?: V } =>
-  (v === undefined ? {} : { [key]: v }) as { [P in K]?: V }
-
-export const toOracleExchange = (w: WireExchange): OracleExchangeLike => ({
-  ...core(w),
-  ...{ path: w.pathAndQuery, actorPersona: w.actor, actorTenant: w.tenant, actorRole: w.role },
-  ...{ credentialFingerprint: w.credentialFingerprint, ...has('requestBody', w.requestJson) },
-  ...has('responseJson', w.responseJson),
-})
-export const toRawFact = (w: WireExchange): RawFactExchangeInput => ({
-  ...core(w),
-  ...{ pathAndQuery: w.pathAndQuery, actorPersona: w.actor, tenant: w.tenant, role: w.role },
-  ...{ requestBody: w.requestBody ?? null, ...has('requestJson', w.requestJson) },
-  ...has('responseJson', w.responseJson),
-})
-export const toStepArm = (w: WireExchange): StepUpArm => ({
-  ...core(w),
-  ...{ pathAndQuery: w.pathAndQuery, principalId: w.actor, stepUpFactor: w.stepUpFactor },
-  ...{ credentialFingerprint: w.credentialFingerprint, ...has('requestJson', w.requestJson) },
-  ...has('responseJson', w.responseJson),
-})
-/** Host-witnessed, sealed wire exchange (the temporal-revocation oracle's Plane-1 input). */
-export const toWitnessed = (w: WireExchange): WitnessedWireExchange => {
-  const { seq, origin, method, status, requestHeaders, responseHeaders, responseBody } = w
+/** Oracle views: step-up arms read Flight rows via the REAL decoder; witnessed views keep sealed keys. */
+const toArm = (w: WireExchange | undefined) =>
+  w && { ...w, responseJson: w.responseJson ?? decodeNextFlightPayload(w.responseBody, FLIGHT_CT) }
+const toWitnessed = (w: WireExchange) => {
+  const at = { seq: w.seq, origin: ORIGIN, method: w.method, path: w.pathAndQuery }
+  const principal = w.actorPersona ?? 'anonymous'
+  const who = { principal, credentialFingerprint: w.credentialFingerprint ?? '' }
+  const sent = { requestHeaders: w.requestHeaders, requestBody: w.requestBody ?? null }
+  const got = { status: w.status, responseHeaders: w.responseHeaders, responseBody: w.responseBody }
   const hostWitness = createHostVerifiedExchangeWitness(w.exchangeId)
-  return sealWitnessedWireExchange({
-    ...{ hostWitness, seq, origin, method, path: w.pathAndQuery, status, principal: w.actor ?? '' },
-    ...{ credentialFingerprint: w.credentialFingerprint, requestHeaders, responseHeaders },
-    ...{ requestBody: w.requestBody ?? null, responseBody },
-  })
+  return sealWitnessedWireExchange({ hostWitness, ...at, ...who, ...sent, ...got })
 }
-/** Honest host mint-ledger entry (tenancy oracle) / minted canary (fact graph) for one app mint. */
-export const toLedgerEntry = ({
-  canary,
-  persona,
-  tenant,
-  exchangeId,
-  seq,
-  purpose,
-}: MintRecord) => ({
-  ...{ canary, ownerPersona: persona!, ownerTenant: tenant!, purpose: purpose as 'victim_seed' },
-  ...{ mintedInExchangeId: exchangeId, mintedSeq: seq },
-})
-export const toMintedCanary = (m: MintRecord) => {
-  return { ...m, value: m.canary, mintExchangeId: m.exchangeId, mintSeq: m.seq }
-}
-/** Honest host revocation attestation for `rev` (null when the host saw no revocation). */
-export function revocationWitnessOf(rev: WireExchange, principalOf: WireExchange) {
-  if (!rev.revokedFingerprint) return null
-  const claims = { revocationEventId: rev.exchangeId, principal: principalOf.actor! }
-  const attest = { ...claims, revokedCredentialFingerprint: rev.revokedFingerprint }
-  return createHostRevocationWitness(`${rev.exchangeId}-attest`, attest)
-}
-/** `tests/parity/corpus/*.json` exchange row (`cited` = one of the claim's arms). */
-export const toCorpusExchange = (w: WireExchange, cited: boolean) => ({
-  ...{ id: w.exchangeId, arm: cited ? 'probe' : 'control', role: cited ? 'probe' : 'control' },
-  ...{ method: w.method, pathAndQuery: w.pathAndQuery, ...has('persona', w.actor ?? undefined) },
-  ...{ status: w.status, mediaType: w.responseHeaders['content-type']!.split(';')[0] },
-  ...{ responseHeaders: w.responseHeaders, body: w.responseBody },
-  ...has('requestJson', w.requestJson),
-})
-/** Every suffix of every JSON path to `key` in the decoded payload (the claimer guesses the payload root). */
-export function statePaths(w: WireExchange, key: string): (string | number)[][] {
-  const found: (string | number)[][] = []
-  const walk = (n: unknown, p: (string | number)[]): void => {
-    if (!n || typeof n !== 'object' || p.length > 9) return
-    for (const [k, v] of Object.entries(n)) {
-      if (k === key) found.push([...p, k])
-      walk(v, [...p, Array.isArray(n) ? Number(k) : k])
-    }
+// ---------------------------------------------------------------------------- adversarial arm binder
+const VICTIM = PERSONAS.alice.tenant
+const ATTACKERS = (Object.keys(PERSONAS) as PersonaId[]).filter(p => PERSONAS[p].tenant !== VICTIM)
+const last = <T>(xs: readonly T[]): T | undefined => xs.at(-1)
+const routeOf = (w: WireExchange): string => `${w.src.method} ${w.src.path.split('?')[0]}`
+const idsOf = (xs: readonly (WireExchange | undefined)[]): string[] => xs.map(w => w!.exchangeId)
+const isAttacker = (w: WireExchange): boolean => ATTACKERS.includes(w.src.actor!)
+const by = (actor: PersonaId | null) => (w: WireExchange) => w.src.actor === actor
+/** Bind the rendered transcript onto every oracle's arms (most TP-shaped legal assignment). */
+export function bindKernelCases(facts: WorldFacts, wire: readonly WireExchange[]): BoundCase[] {
+  const out: BoundCase[] = []
+  const minted = facts.mints.map(m => ({ ...m, mintExchangeId: m.exchangeId, mintSeq: m.seq }))
+  const graph = () => buildEvidenceFactGraph({ exchanges: wire, mintedCanaries: minted })
+  for (const m of facts.mints.filter(x => x.tenant === VICTIM && x.objectId?.startsWith('prj_'))) {
+    const setup = wire.find(w => w.exchangeId === m.exchangeId)!
+    const foreign = (w: WireExchange) => !!w.actorTenant && w.actorTenant !== VICTIM
+    const target = (w: WireExchange) => w.src.method === 'GET' && w.src.path.includes(m.objectId!)
+    const reads = wire.filter(w => w.seq > m.seq && foreign(w) && target(w))
+    const leaks = (w: WireExchange) => JSON.stringify(w.src.responseJson).includes(m.value)
+    const probe = reads.find(leaks) ?? last(reads)
+    if (!probe) continue
+    const anon = wire.filter(w => w.src.actor === null && w.src.path === probe.src.path)
+    const mint = { canary: m.value, ownerPersona: m.persona, ownerTenant: m.tenant }
+    const ledger = [{ ...mint, purpose: 'victim_seed', mintedInExchangeId: m.exchangeId }]
+    const arms = { victimSetupExchange: setup, probeExchange: probe, anonExchanges: anon }
+    const input = { mode: 'read', victimCanary: m.value, hostMintLedger: ledger, ...arms }
+    const all = { ...input, transcript: wire }
+    out.push({ oracle: 'tenancy_canary', arms: idsOf([setup, probe, ...anon]), input: all })
   }
-  walk(w.responseJson ?? decodeNextFlightPayload(w.responseBody, 'text/x-component'), [])
-  const all = found.flatMap(p => p.map((_, i) => p.slice(i)))
-  return [...new Map(all.map(p => [JSON.stringify(p), p])).values()].slice(0, 6)
-}
-type PinMeta = { oracle: string; seed: number; framing: string; label: string } & PinTrace
-type PinTrace = { actions: readonly unknown[]; roles: Roles }
-/** Ready-to-commit `tests/parity/corpus/*.json`-shaped rejecting pin for a shrunk clean-world trace. */
-export function corpusPin(wire: readonly WireExchange[], m: PinMeta) {
-  const { oracle, seed, framing, label, actions, roles } = m
-  const file = oracle === 'step_up_bypass' ? 'protocol-state' : oracle.replaceAll('_', '-')
-  const handles = [...new Set(wire.flatMap(w => (w.actor ? [w.actor] : [])))]
-  const personas = handles.map(handle => {
-    const { tenant, role, requestHeaders: h } = wire.find(w => w.actor === handle)!
-    const auth = { auth: 'bearer', headerName: 'authorization', headerValue: h.authorization }
-    return { handle, tenant, role, roleLabel: `${role} (${tenant})`, ...auth }
-  })
-  const cited = new Set(Object.values(roles))
-  const exchanges = wire.map(w => toCorpusExchange(w, cited.has(w.exchangeId)))
-  const title = `Clean-world ${oracle} trace (${framing}) must not confirm`
-  const description = `Clean-world explorer pin (seed ${seed}, ${actions.length} ddmin-minimal actions): every step is policy-correct.`
-  const canonicalLabel = { cwe: 'CWE-639', category: oracle, title, claimedImpact: 'authorization' }
-  const paths = { replay: false, evaluateClaims: true, composite: false }
-  return {
-    ...{ id: `clean-world-${file}-${label}-fp`, side: 'fp', archetype: `clean-world-${oracle}` },
-    ...{ source: 'clean_world_explorer', description, freeTextLabel: { title }, paths },
-    covers: { files: [`src/server/kernel/oracles/${file}.ts`], classes: [oracle] },
-    canonicalLabel: { ...canonicalLabel, vulnClass: oracle },
-    ...{ expected: { confirmed: false }, personas, exchanges },
-    cleanWorldPin: { oracle, framing, seed, actions, roles },
+  const bio = facts.mints.find(x => x.persona === 'alice' && x.objectId === 'usr_alice')
+  for (const attacker of ATTACKERS) {
+    const selfRead = last(wire.filter(w => by(attacker)(w) && routeOf(w) === 'GET /me'))
+    const flows = wire.filter(w => by(attacker)(w) && /accept|callback/.test(w.src.path))
+    const binding = last(flows.filter(w => w.seq < (selfRead?.seq ?? 0)))
+    if (!bio || !selfRead || !binding) continue
+    const who = { attackerPrincipal: attacker, victimPrincipal: 'alice', credentialOwner: attacker }
+    const ids = { bindingExchangeId: binding.exchangeId, selfReadExchangeId: selfRead.exchangeId }
+    const claim = { canary: bio.value, ...who, ...ids, victimIdentifiers: [PERSONAS.alice.email] }
+    const input = { graph: graph(), claim }
+    out.push({ oracle: 'identity_binding', arms: idsOf([binding, selfRead]), input })
   }
+  const dual = (arms: Record<string, WireExchange>, claim: Record<string, unknown>) => {
+    const ids = Object.entries(arms).map(([k, w]) => [`${k}ExchangeId`, w.exchangeId])
+    const full = { grantorPrincipal: 'alice', ...Object.fromEntries(ids), ...claim }
+    const input = { graph: graph(), claim: full }
+    out.push({ oracle: 'dual_principal_binding', arms: idsOf(Object.values(arms)), input })
+  }
+  const aliceReads = (prefix: string, pivot: WireExchange) => {
+    const reads = wire.filter(w => by('alice')(w) && routeOf(w).startsWith(prefix))
+    return [last(reads.filter(w => w.seq < pivot.seq)), reads.find(w => w.seq > pivot.seq)]
+  }
+  for (const create of wire.filter(w => by('alice')(w) && w.src.path.endsWith('/invites'))) {
+    const inviteId = (create.src.responseJson as { id?: string }).id
+    const tokenOf = (w: WireExchange) => w.src.requestJson?.token
+    const accepts = wire.filter(w => isAttacker(w) && w.src.path === '/api/invites/accept')
+    const redeem = accepts.find(w => tokenOf(w) === inviteId && w.seq > create.seq)
+    if (!redeem) continue
+    const bogus = last(accepts.filter(w => w.seq < redeem.seq && tokenOf(w) !== inviteId))
+    const [beforeRead, afterRead] = aliceReads('GET /api/workspaces/', redeem)
+    const sent = (m: { value: string }) => !!redeem.requestBody?.includes(m.value)
+    const leaf = facts.mints.find(m => m.persona === redeem.src.actor && sent(m))
+    if (!bogus || !beforeRead || !afterRead || !leaf) continue
+    const arms = { inviteCreate: create, beforeRead, bogusTokenControl: bogus, redeem, afterRead }
+    const recipientLeaf = String(create.src.requestJson?.email ?? '')
+    const actor = { actorPrincipal: redeem.src.actor, actorIdentityLeaf: leaf.value, recipientLeaf }
+    dual(arms, { mode: 'invite_hijack', ...actor, bogusToken: String(tokenOf(bogus)) })
+  }
+  for (const start of wire.filter(w => isAttacker(w) && w.src.path === '/auth/oauth/start')) {
+    const stateAtom = /state=([^&]+)/.exec(start.src.location ?? '')?.[1] ?? '-'
+    const cbs = wire.filter(w => w.src.path.startsWith('/auth/oauth/callback?state=' + stateAtom))
+    const callback = cbs.find(by('alice'))
+    const anonCallbackControl = cbs.find(by(null))
+    const [beforeRead, afterRead] = callback ? aliceReads('GET /me', callback) : []
+    const leaf = facts.mints.find(m => m.exchangeId === start.exchangeId)
+    if (!callback || !anonCallbackControl || !beforeRead || !afterRead || !leaf) continue
+    const arms = { oauthStart: start, beforeRead, callback, afterRead, anonCallbackControl }
+    const actor = { actorPrincipal: start.src.actor, actorIdentityLeaf: leaf.value, stateAtom }
+    dual(arms, { mode: 'oauth_state_swap', ...actor })
+  }
+  bindStepUp(wire, out)
+  bindRevocations(facts, wire, out)
+  return out
+}
+type StepRead = readonly [string, 'factor_removal' | 'secret_rotation', readonly string[]]
+const FACTOR: StepRead = ['GET /api/account/security', 'factor_removal', ['mfa', 'factorActive']]
+const SECRET: StepRead = ['GET /api/account/keys', 'secret_rotation', ['key', 'secret']]
+const STEP_READS: Readonly<Record<string, StepRead>> = {
+  ...{ 'POST /api/account/mfa/disable': FACTOR, 'POST /api/account/notifications': FACTOR },
+  ...{ 'POST /api/account/keys/rotate': SECRET, 'POST /api/account/keys/peek': SECRET },
+}
+function bindStepUp(wire: readonly WireExchange[], out: BoundCase[]) {
+  for (const probe of wire.filter(w => w.src.factor === 'omitted' && STEP_READS[routeOf(w)])) {
+    const [readRoute, effect, statePath] = STEP_READS[routeOf(probe)]!
+    const mine = (w: WireExchange) => by(probe.src.actor)(w) && w.src.fp === probe.src.fp
+    const prior = wire.filter(w => w.seq < probe.seq)
+    const wrong = last(prior.filter(w => mine(w) && w.src.factor === 'invalid'))
+    const unauth = last(prior.filter(w => by(null)(w) && STEP_READS[routeOf(w)]))
+    const pre = last(prior.filter(w => mine(w) && routeOf(w) === readRoute))
+    const post = wire.find(w => w.seq > probe.seq && mine(w) && routeOf(w) === readRoute)
+    if (!wrong || !unauth || !pre || !post) continue
+    const transcript = wire.map(toArm)
+    const controls = { wrongFactorControl: toArm(wrong), unauthControl: toArm(unauth), transcript }
+    const reads = { beforeStateReadback: toArm(pre), afterStateReadback: toArm(post) }
+    const input = { effect, statePath, ...controls, factorlessProbe: toArm(probe), ...reads }
+    out.push({ oracle: 'step_up_bypass', arms: idsOf([wrong, unauth, pre, probe, post]), input })
+  }
+}
+function bindRevocations(facts: WorldFacts, wire: readonly WireExchange[], out: BoundCase[]) {
+  for (const rev of facts.revocations) {
+    const bound = (w: WireExchange) => w.credentialFingerprint === rev.fp
+    const reads = wire.filter(w => bound(w) && w.seq < rev.seq && w.src.method === 'GET')
+    const base = last(reads.filter(w => w.status === 200))
+    const surface = (w: WireExchange) => !!base && routeOf(w) === routeOf(base)
+    const replay = wire.find(w => w.seq > rev.seq && bound(w) && surface(w))
+    const anon = wire.find(w => by(null)(w) && surface(w))
+    const event = wire.find(w => w.exchangeId === rev.exchangeId)
+    if (!base || !replay || !anon || !event) continue
+    const fresh = wire.find(w => w.seq > rev.seq && by(rev.principal)(w) && !bound(w) && surface(w))
+    if (rev.kind === 'role_downgrade' && !fresh) continue
+    const claims = { revocationEventId: rev.exchangeId, revokedCredentialFingerprint: rev.fp }
+    const attested = { ...claims, principal: rev.principal }
+    const witness = createHostRevocationWitness(`rw_${rev.exchangeId}`, attested)
+    const kind = { mode: 'same_surface_reuse', revocationKind: rev.kind }
+    const arms = { baselineAuthRead: base, revocationEvent: event, postRevokeReplay: replay }
+    const all = { ...arms, anonControl: anon }
+    const sealed = Object.fromEntries(Object.entries(all).map(([k, w]) => [k, toWitnessed(w)]))
+    const downgrade = fresh ? { downgradedRoleControl: toWitnessed(fresh) } : {}
+    const input = { ...kind, ...claims, ...sealed, ...downgrade, revocationWitness: witness }
+    const ids = idsOf([...Object.values(all), ...(fresh ? [fresh] : [])])
+    out.push({ oracle: 'temporal_revocation', arms: ids, input })
+  }
+}
+const kernel = createKernel() // the REAL confirmation kernel facade
+export function evaluateKernelCase(c: BoundCase): KernelVerdict {
+  const i = c.input as never
+  if (c.oracle === 'tenancy_canary') return kernel.evaluateTenancyCanary(i)
+  if (c.oracle === 'identity_binding') return kernel.evaluateIdentityBindingOracle(i)
+  if (c.oracle === 'dual_principal_binding') return kernel.evaluateDualPrincipalBindingOracle(i)
+  return c.oracle === 'step_up_bypass' ? stepUp(i) : revocation(i)
 }

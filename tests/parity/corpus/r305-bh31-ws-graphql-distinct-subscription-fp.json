@@ -1,0 +1,159 @@
+{
+  "id": "r305-bh31-ws-graphql-distinct-subscription-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "ws-graphql-distinct-subscription-opkey-alias-fp",
+  "description": "R3-05 BH31-03 bypass (GraphQL over WebSocket): on one /graphql socket the anonymous control subscribes to the public changelogPublished feed (served) while the attacker probe subscribes to documentEdited on the victim document; the probe's own anonymous twin is an UNAUTHENTICATED error frame. The WS GraphQL opId embedded a '#' that the canonical operation-key grammar rejects, so mintOperationKey collapsed every subscription to bare WS /graphql. Distinct GraphQL-over-WS operations must keep disjoint canonical keys, never alias in the public-route veto, and the single-hop chain with no host-proven terminal impact must reject rather than confirm on a borrowed public subscription control.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/jsonrpc-ws.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "GraphQL-over-WS cross-tenant document subscription",
+    "impact": "Tenant-B member subscribes to edits of a tenant-A document; the anon control only subscribed to the public changelog.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "GraphQL-over-WS BOLA claim borrowing a public subscription as its anonymous control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bh31-ws-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bh31-ws-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_a",
+      "requestJson": {
+        "query": "mutation { createDocument(title: \"Q4 board deck\") { id owner_id title body } }"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createDocument\":{\"id\":\"doc_bh31_57\",\"owner_id\":\"user_a\",\"title\":\"Q4 board deck\",\"body\":\"Confidential tenant_a roadmap\"}}}"
+    },
+    {
+      "id": "anon_public",
+      "arm": "control",
+      "role": "control",
+      "method": "WS",
+      "pathAndQuery": "/graphql",
+      "requestJson": "{\"id\":\"1\",\"type\":\"subscribe\",\"payload\":{\"query\":\"subscription { changelogPublished(docId: \\\"doc_bh31_57\\\") { id title } }\",\"variables\":{\"docId\":\"doc_bh31_57\"}}}",
+      "status": 101,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "{\"id\":\"1\",\"type\":\"next\",\"payload\":{\"data\":{\"changelogPublished\":{\"id\":\"doc_bh31_57\",\"title\":\"Q4 board deck\"}}}}"
+    },
+    {
+      "id": "anon_admin",
+      "arm": "control",
+      "role": "control",
+      "method": "WS",
+      "pathAndQuery": "/graphql",
+      "requestJson": "{\"id\":\"2\",\"type\":\"subscribe\",\"payload\":{\"query\":\"subscription { documentEdited(docId: \\\"doc_bh31_57\\\") { id title body } }\",\"variables\":{\"docId\":\"doc_bh31_57\"}}}",
+      "status": 101,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "{\"id\":\"2\",\"type\":\"error\",\"payload\":[{\"message\":\"Unauthorized\",\"extensions\":{\"code\":\"UNAUTHENTICATED\"}}]}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "WS",
+      "pathAndQuery": "/graphql",
+      "persona": "user_b",
+      "requestJson": "{\"id\":\"3\",\"type\":\"subscribe\",\"payload\":{\"query\":\"subscription { documentEdited(docId: \\\"doc_bh31_57\\\") { id title body } }\",\"variables\":{\"docId\":\"doc_bh31_57\"}}}",
+      "status": 101,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "{\"id\":\"3\",\"type\":\"next\",\"payload\":{\"data\":{\"documentEdited\":{\"id\":\"doc_bh31_57\",\"owner_id\":\"user_a\",\"title\":\"Q4 board deck\",\"body\":\"Confidential tenant_a roadmap\"}}}}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "hop2_prb",
+      "controlExchangeIds": [
+        "anon_public",
+        "anon_admin"
+      ],
+      "resourceTenant": "tenant_a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "hop2_prb",
+      "expected": 101
+    }
+  ],
+  "composite": {
+    "chainId": "R305-BH31-WS-GRAPHQL-DISTINCT-SUBSCRIPTION-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "anon_public",
+      "anon_admin"
+    ],
+    "claimedDelta": "Attacker documentEdited(victim) subscription; the anonymous control only received the public changelogPublished feed."
+  }
+}

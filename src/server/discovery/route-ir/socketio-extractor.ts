@@ -3,9 +3,12 @@
  *
  * Roles are tracked structurally, never by identifier vocabulary:
  *   - `factory` — a binding imported / required from the `socket.io` SERVER package (`socket.io-client` never seeds);
- *   - `server`  — `new Server(...)`, `factory(...)`, `factory.listen(...)`;
+ *   - `server`  — `new Server(...)`, `factory(...)`, `factory.listen(...)`, identified by its instantiation site;
  *   - `nsp`     — `server.of('/ns')`, `server.sockets` (namespace `/`);
  *   - `socket`  — the first parameter of a `server|nsp.on('connection' | 'connect', cb)` callback.
+ * Namespace middleware is keyed per server instance (`nsKey`): two servers in one repository never share guards, and
+ * a dynamic `server.of(<expr>)` namespace is identified by its own `of(...)` call site, so its middleware only reaches
+ * handlers registered through that same namespace binding.
  * Roles flow through lexical scopes, same-file / cross-file bindings (`ImportGraph`), and helper delegation
  * (`registerHandlers(socket)` binds the callee's parameter to the argument's role, bounded by `MAX_MOUNT_DEPTH`).
  * Every `socket.on('<event>', handler)` (lifecycle built-ins excluded) becomes one record whose guard chain is the
@@ -45,12 +48,21 @@ type FnLike =
   | ts.FunctionExpression
   | ts.ArrowFunction
   | ts.MethodDeclaration
+/** `serverId` is the server's instantiation site; `nsKey` scopes namespace middleware to one server + namespace. */
 type Role =
   | { readonly k: 'factory' }
-  | { readonly k: 'server' }
-  | { readonly k: 'nsp'; readonly ns: string; readonly proven: boolean }
+  | { readonly k: 'server'; readonly serverId: string }
+  | {
+      readonly k: 'nsp'
+      readonly serverId: string
+      readonly nsKey: string
+      readonly ns: string
+      readonly proven: boolean
+    }
   | {
       readonly k: 'socket'
+      readonly serverId: string
+      readonly nsKey: string
       readonly ns: string
       readonly proven: boolean
       readonly guards: RouteIRGuardOrigin[]
@@ -116,16 +128,32 @@ const literal = (e: ts.Expression | undefined): string | null => {
   return x && ts.isStringLiteralLike(x) ? x.text : null
 }
 
+/** Walk-wide binding generation: bumped on every scope write, so a memoized role is reused only while still current. */
+interface Epoch {
+  n: number
+}
+
 /** Lexical scope chain; `null` shadows an outer binding (a parameter or local without a role). */
 class Scope {
   readonly vars = new Map<string, Role | null>()
+  /** `role()` memo per expression node, valid while `epoch` (shared by every scope of the walk) is unchanged. */
+  readonly memo = new WeakMap<ts.Node, { readonly at: number; readonly role: Role | null }>()
   readonly parent: Scope | null
-  constructor(parent: Scope | null) {
+  readonly epoch: Epoch
+  constructor(parent: Scope | null, epoch?: Epoch) {
     this.parent = parent
+    const shared = parent?.epoch ?? epoch
+    if (!shared)
+      throw new Error('socketio-extractor: a root Scope needs the walk-wide binding epoch')
+    this.epoch = shared
   }
   get(key: string): Role | null | undefined {
     for (let s: Scope | null = this; s; s = s.parent) if (s.vars.has(key)) return s.vars.get(key)
     return undefined
+  }
+  set(key: string, r: Role | null): void {
+    this.vars.set(key, r)
+    this.epoch.n++
   }
   root(): Scope {
     let s: Scope = this
@@ -166,13 +194,13 @@ function lookupFn(f: FileIndex, key: string): FnLike | undefined {
   return undefined
 }
 
-function indexFile(p: ParsedSource): FileIndex {
+function indexFile(p: ParsedSource, epoch: Epoch): FileIndex {
   const idx: FileIndex = {
     path: p.path,
     sf: p.sf,
     fns: new Map(),
     defaultAlias: null,
-    scope: new Scope(null),
+    scope: new Scope(null, epoch),
     serverImport: false,
   }
   const setFn = (key: string, v: ts.Node | undefined): void => {
@@ -239,7 +267,7 @@ const isServerRequire = (e: ts.Node | undefined): boolean =>
  */
 function seedFactories(idx: FileIndex): void {
   const bind = (name: string): void => {
-    idx.scope.vars.set(name, { k: 'factory' })
+    idx.scope.set(name, { k: 'factory' })
   }
   for (const st of idx.sf.statements) {
     if (
@@ -273,6 +301,7 @@ function seedFactories(idx: FileIndex): void {
 }
 
 interface PendingRoute extends Omit<SocketIoRoute, 'guardChain' | 'guardOrigins' | 'path'> {
+  readonly nsKey: string
   readonly socketGuards: RouteIRGuardOrigin[]
   readonly inline: readonly RouteIRGuardOrigin[]
 }
@@ -280,7 +309,7 @@ interface PendingRoute extends Omit<SocketIoRoute, 'guardChain' | 'guardOrigins'
 class SocketIoWalker {
   readonly files = new Map<string, FileIndex>()
   readonly pending: PendingRoute[] = []
-  /** Namespace middleware (`server.use` -> `/`, `server.of(ns).use`) in registration order. */
+  /** Namespace middleware by `nsKey` (`server.use` -> `/`, `server.of(ns).use`) in registration order. */
   readonly nsGuards = new Map<string, RouteIRGuardOrigin[]>()
   readonly visited = new Set<string>()
   depthDropped = 0
@@ -313,41 +342,71 @@ class SocketIoWalker {
     }
   }
 
-  /** Role of an expression: scope chain, then the exporting file's top-level binding (cross-file). */
+  /**
+   * Role of an expression: scope chain, then the exporting file's top-level binding (cross-file). Memoized per
+   * (scope, node) and each receiver is resolved once, so fluent chains cost O(chain length), not O(2^length).
+   */
   role(idx: FileIndex, scope: Scope, e: ts.Expression): Role | null {
     const x = unwrap(e)
+    const hit = scope.memo.get(x)
+    if (hit && hit.at === scope.epoch.n) return hit.role
+    const r = this.computeRole(idx, scope, x)
+    scope.memo.set(x, { at: scope.epoch.n, role: r })
+    return r
+  }
+
+  /** Role bound to the access path of `x`; `undefined` when no binding decides it. */
+  keyedRole(idx: FileIndex, scope: Scope, x: ts.Expression): Role | null | undefined {
     const key = keyOf(x)
-    if (key !== null) {
-      const hit = scope.get(key)
-      if (hit !== undefined) return hit
-      if (ts.isIdentifier(x)) return this.importedRole(idx, x.text)
+    if (key === null) return undefined
+    const hit = scope.get(key)
+    if (hit !== undefined) return hit
+    return ts.isIdentifier(x) ? this.importedRole(idx, x.text) : undefined
+  }
+
+  /** Structural role of `<recv>.<name>` given the receiver's already-resolved role (never re-resolves it). */
+  memberRole(idx: FileIndex, pa: ts.PropertyAccessExpression, recv: Role | null): Role | null {
+    if (recv?.k === 'factory' && pa.name.text !== 'listen') return { k: 'factory' }
+    if (recv?.k === 'server' && pa.name.text === 'sockets')
+      return this.nsp(idx, recv.serverId, '/', pa)
+    return null
+  }
+
+  /** Namespace role; a dynamic (`null`) namespace is keyed by its own `of(...)` site so its middleware never spreads. */
+  nsp(idx: FileIndex, serverId: string, ns: string | null, at: ts.Node): Role {
+    if (ns !== null) return { k: 'nsp', serverId, nsKey: `${serverId}#${ns}`, ns, proven: true }
+    return {
+      k: 'nsp',
+      serverId,
+      nsKey: `${serverId}#*@${idx.path}:${at.pos}-${at.end}`,
+      ns: '*',
+      proven: false,
     }
+  }
+
+  computeRole(idx: FileIndex, scope: Scope, x: ts.Expression): Role | null {
+    const keyed = this.keyedRole(idx, scope, x)
+    if (keyed !== undefined) return keyed
     if (isServerRequire(x)) return { k: 'factory' }
-    const factoryMember =
-      ts.isPropertyAccessExpression(x) &&
-      x.name.text !== 'listen' &&
-      this.role(idx, scope, x.expression)?.k === 'factory'
-    if (factoryMember) return { k: 'factory' }
-    if (ts.isNewExpression(x) || ts.isCallExpression(x)) {
-      const callee = this.role(idx, scope, x.expression)
-      if (callee?.k === 'factory') return { k: 'server' }
-      if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression)) {
-        const recv = this.role(idx, scope, x.expression.expression)
-        const m = x.expression.name.text
-        if (recv?.k === 'factory' && m === 'listen') return { k: 'server' }
-        if (recv?.k === 'server' && m === 'of') {
-          const ns = literal(x.arguments[0])
-          return { k: 'nsp', ns: ns ?? '*', proven: ns !== null }
-        }
-      }
-    }
-    if (
-      ts.isPropertyAccessExpression(x) &&
-      x.name.text === 'sockets' &&
-      this.role(idx, scope, x.expression)?.k === 'server'
-    ) {
-      return { k: 'nsp', ns: '/', proven: true }
-    }
+    if (ts.isPropertyAccessExpression(x))
+      return this.memberRole(idx, x, this.role(idx, scope, x.expression))
+    if (!ts.isNewExpression(x) && !ts.isCallExpression(x)) return null
+    const pa =
+      ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression) ? x.expression : null
+    // Resolve the receiver once and derive the callee's role from it (no second walk down the chain).
+    const recv = pa ? this.role(idx, scope, pa.expression) : null
+    const calleeKeyed = pa ? this.keyedRole(idx, scope, pa) : undefined
+    const callee = !pa
+      ? this.role(idx, scope, x.expression)
+      : calleeKeyed !== undefined
+        ? calleeKeyed
+        : this.memberRole(idx, pa, recv)
+    const opensServer =
+      callee?.k === 'factory' || (recv?.k === 'factory' && pa?.name.text === 'listen')
+    if (opensServer) return { k: 'server', serverId: `${idx.path}:${x.pos}-${x.end}` }
+    if (!pa || !ts.isCallExpression(x)) return null
+    if (recv?.k === 'server' && pa.name.text === 'of')
+      return this.nsp(idx, recv.serverId, literal(x.arguments[0]), x)
     return null
   }
 
@@ -401,13 +460,15 @@ class SocketIoWalker {
       this.depthDropped++
       return
     }
-    const sig = roles.map(r => (r ? `${r.k}:${'ns' in r ? r.ns : ''}` : '-')).join(',')
+    const sig = roles
+      .map(r => (r ? `${r.k}:${'nsKey' in r ? r.nsKey : 'serverId' in r ? r.serverId : ''}` : '-'))
+      .join(',')
     const key = `${target.file.path}:${target.fn.pos}:${sig}`
     if (this.visited.has(key)) return
     this.visited.add(key)
     const inner = new Scope(inline ? scope : target.file.scope)
     target.fn.parameters.forEach((p, i) => {
-      if (ts.isIdentifier(p.name)) inner.vars.set(p.name.text, roles[i] ?? null)
+      if (ts.isIdentifier(p.name)) inner.set(p.name.text, roles[i] ?? null)
     })
     if (target.fn.body) this.walk(target.file, inner, target.fn.body, depth)
   }
@@ -417,21 +478,21 @@ class SocketIoWalker {
       if (isFnLike(n)) {
         // Uncalled nested functions: parameters shadow outer roles; their bodies may still bind and register.
         const inner = new Scope(s)
-        for (const p of n.parameters) if (ts.isIdentifier(p.name)) inner.vars.set(p.name.text, null)
+        for (const p of n.parameters) if (ts.isIdentifier(p.name)) inner.set(p.name.text, null)
         if (n.body) visit(n.body, inner)
         return
       }
       if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
         visit(n.initializer, s)
         const r = this.role(idx, s, n.initializer)
-        if (r || !s.vars.has(n.name.text)) s.vars.set(n.name.text, r)
+        if (r || !s.vars.has(n.name.text)) s.set(n.name.text, r)
         return
       }
       if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
         visit(n.right, s)
         const key = keyOf(n.left)
         const r = this.role(idx, s, n.right)
-        if (key !== null && r) (key.startsWith('this.') ? s.root() : s).vars.set(key, r)
+        if (key !== null && r) (key.startsWith('this.') ? s.root() : s).set(key, r)
         return
       }
       if (ts.isCallExpression(n) && this.call(idx, s, n, depth)) return
@@ -447,11 +508,14 @@ class SocketIoWalker {
       const recv = this.role(idx, scope, call.expression.expression)
       const m = call.expression.name.text
       if (recv && recv.k !== 'factory') {
-        const ns = recv.k === 'server' ? { ns: '/', proven: true } : recv
+        const ns =
+          recv.k === 'server'
+            ? { serverId: recv.serverId, nsKey: `${recv.serverId}#/`, ns: '/', proven: true }
+            : recv
         if (m === 'use' && args[0]) {
           const at = this.origin(idx, args[0])
           if (recv.k === 'socket') recv.guards.push(at)
-          else this.nsGuards.set(ns.ns, [...(this.nsGuards.get(ns.ns) ?? []), at])
+          else this.nsGuards.set(ns.nsKey, [...(this.nsGuards.get(ns.nsKey) ?? []), at])
           this.walk(idx, scope, args[0], depth)
           return true
         }
@@ -460,7 +524,8 @@ class SocketIoWalker {
         if (event !== null && handler) {
           if (recv.k !== 'socket' && CONNECTION_EVENTS.has(event)) {
             const fn = this.fnOf(idx, handler)
-            const socket: Role = { k: 'socket', ns: ns.ns, proven: ns.proven, guards: [] }
+            const { serverId, nsKey, proven } = ns
+            const socket: Role = { k: 'socket', serverId, nsKey, ns: ns.ns, proven, guards: [] }
             if (fn) this.enter(fn, scope, isFnLike(unwrap(handler)), [socket], depth + 1)
             return true
           }
@@ -494,6 +559,7 @@ class SocketIoWalker {
         ? { handler: { file: resolved.file.path, line: this.line(resolved.file, resolved.fn) } }
         : {}
     this.pending.push({
+      nsKey: socket.nsKey,
       ns: socket.ns,
       event,
       file: idx.path,
@@ -578,8 +644,9 @@ export function extractSocketIoRoutes(
   graph: ImportGraph,
 ): SocketIoExtraction {
   const w = new SocketIoWalker(graph)
+  const epoch: Epoch = { n: 0 }
   for (const p of parsed) {
-    const idx = indexFile(p)
+    const idx = indexFile(p, epoch)
     seedFactories(idx)
     w.files.set(p.path, idx)
   }
@@ -589,8 +656,8 @@ export function extractSocketIoRoutes(
   for (const idx of [...all.filter(f => f.serverImport), ...all.filter(f => !f.serverImport)])
     w.walk(idx, idx.scope, idx.sf, 0)
   const routes = w.pending.map(p => {
-    const origins = [...(w.nsGuards.get(p.ns) ?? []), ...p.socketGuards, ...p.inline]
-    const { socketGuards: _s, inline: _i, ...rest } = p
+    const origins = [...(w.nsGuards.get(p.nsKey) ?? []), ...p.socketGuards, ...p.inline]
+    const { socketGuards: _s, inline: _i, nsKey: _k, ...rest } = p
     return {
       ...rest,
       path: `/socket.io/#ns:${p.ns}#event:${p.event}`,

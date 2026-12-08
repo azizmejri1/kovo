@@ -24,6 +24,12 @@ import { normalizePersonaExtraHeaders } from '../src/server/boundary/custody/per
 import { exportReportMarkdown } from '../src/server/report-export.ts'
 import { exportReportSarif, type SarifLog } from '../src/server/sarif-export.ts'
 import { Store } from '../src/server/store.ts'
+import {
+  armRunCodeAuditorBackend, disarmRunCodeAuditorBackend, type CodeAuditorBackendConfig,
+} from '../src/server/engine/code-auditor-backend.ts'
+import {
+  AUDITOR_BACKEND_HELP, isAuditorBackendFlag, resolveAuditorBackendFlags, type AuditorBackendFlags,
+} from './lib/cli-auditor-backend-args.ts'
 
 export type FailOnSeverity = 'critical' | 'high' | 'medium' | 'low'
 
@@ -61,6 +67,8 @@ export interface CliOptions {
   advisoryOut?: string
   /** `--known-advisories <file>`: offline OSV/GHSA records for the advisory duplicate check (needs --advisory-out). */
   knownAdvisoriesPath?: string
+  /** Dual-Role Code Auditor backend (`--auditor-*`; absent => the default single-model auditor). */
+  auditorBackend?: CodeAuditorBackendConfig
   help: boolean
 }
 
@@ -127,6 +135,7 @@ export function formatCliHelp(): string {
     '  --advisory-out <dir>       Gate-6 auto-certify + write local GitHub PVR advisory bundles for confirmed',
     '                             CVSS >= 7.0 findings (human review only; never submitted). See "kovo advisory --help"',
     '  --known-advisories <file>  Offline OSV/GHSA JSON records for the advisory duplicate check',
+    ...AUDITOR_BACKEND_HELP,
     '  -h, --help                 Show this help message',
     '',
     'Exit Codes:',
@@ -194,8 +203,13 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     return val
   }
 
+  const auditorFlags: AuditorBackendFlags = {}
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
+    if (isAuditorBackendFlag(arg)) {
+      auditorFlags[arg] = nextValue(arg, i++)
+      continue
+    }
     switch (arg) {
       case '-h':
       case '--help':
@@ -335,6 +349,8 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     }
   }
 
+  const auditorBackend = resolveAuditorBackendFlags(auditorFlags, opts.noLlm)
+  if (auditorBackend.kind !== 'default') opts.auditorBackend = auditorBackend
   if (opts.knownAdvisoriesPath && !opts.advisoryOut) throw new Error('--known-advisories requires --advisory-out <dir>.')
   if (opts.seedSurfaceOnly && !opts.seedSurfacePath) throw new Error('--seed-surface-only requires --seed-surface <json>.')
   if (opts.seedSurfacePath && opts.noLlm) throw new Error('--seed-surface drives the agentic engine\'s Lead Market; it cannot be combined with --no-llm.')
@@ -846,6 +862,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     turnTimeouts: productionTurnTimeouts(),
   })
   let seededRunId: string | null = null
+  let auditorRunId: string | null = null
   let scanSentinel: ScanFsSentinel | undefined
 
   try {
@@ -966,6 +983,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       workerMaxTurns: 50,
     })
     scanSentinel.attach(runId)
+    if (opts.auditorBackend) armRunCodeAuditorBackend((auditorRunId = runId), opts.auditorBackend)
 
     if (seedLeads) {
       armRunSeedSurface(runId, { leads: seedLeads, only: opts.seedSurfaceOnly })
@@ -1064,6 +1082,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     return 1
   } finally {
     if (seededRunId) disarmRunSeedSurface(seededRunId)
+    if (auditorRunId) disarmRunCodeAuditorBackend(auditorRunId)
     await engine.stop().catch(() => undefined)
     await labRunner.stopAll().catch(() => undefined)
     scanSentinel?.release()

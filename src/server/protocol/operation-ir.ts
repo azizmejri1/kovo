@@ -9,6 +9,7 @@
  *   next-action  `POST /settings#next-action:<actionId>`
  *   jsonrpc      `POST /rpc#jsonrpc:<method>`
  *   ws           `WS /ws#msg:<type>`
+ *   socketio     `socketio:EVENT /socket.io#ns:<namespace>#event:<eventName>`   (Engine.IO v3/v4 polling + WebSocket)
  *
  * Multiplexed endpoints (`/graphql`, `/api/trpc/*`, a page receiving several Server Actions, a JSON-RPC
  * dispatcher) therefore never share negative-cache / dedup / route state across distinct operations, and
@@ -24,6 +25,7 @@ import {
 } from './codecs/graphql.ts'
 import { decodeJsonRpcRequest, decodeJsonRpcResponse, decodeWsRequest, decodeWsResponse, isWebSocketRequest, rpcIdKey } from './codecs/jsonrpc-ws.ts'
 import { decodeNextActionRequest, decodeNextActionResponse } from './codecs/next-action.ts'
+import { decodeSocketIoRequest, decodeSocketIoResponse, isSocketIoDecodeFailure } from './codecs/socketio.ts'
 import {
   decodeFormFields, decodeRestRequest, decodeRestResponse, hasMediaType, headerCI, isOversizedJsonText, isRecord, isSubstantive, parseJsonLoose,
   parseMultipartFields, setArg,
@@ -31,7 +33,7 @@ import {
 import { decodeTrpcRequest, decodeTrpcResponse } from './codecs/trpc.ts'
 export type { GraphqlSlotInfo, GraphqlSlotSelection }
 
-export type ProtocolTransport = 'rest' | 'graphql' | 'trpc' | 'next-action' | 'jsonrpc' | 'ws'
+export type ProtocolTransport = 'rest' | 'graphql' | 'trpc' | 'next-action' | 'jsonrpc' | 'ws' | 'socketio'
 export type SemanticOutcome = 'ok' | 'denied' | 'not_found' | 'invalid' | 'error'
 
 /** Canonical logical operation identity. `origin` is carried for routing but excluded from {@link formatOperationKey}. */
@@ -168,15 +170,21 @@ function toResponseView(res: ProtocolResponseInput): ProtocolResponseView {
   return { status: res.status, headers: lowerHeaders(res.headers), ...(typeof res.body === 'string' ? { bodyText: res.body } : {}), ...(json !== undefined ? { json } : {}) }
 }
 
-/** Canonical string form (origin excluded): REST/tRPC `METHOD /path`, every multiplexed transport `METHOD /path#<opId>`. */
+/**
+ * Canonical string form (origin excluded): REST/tRPC `METHOD /path`, every multiplexed transport `METHOD /path#<opId>`,
+ * Socket.IO `socketio:<PACKET KIND> /path#<opId>` (its method is a Socket.IO packet kind, never an HTTP verb).
+ */
 export function formatOperationKey(key: OperationKey): string {
   if (key.opId === OVERSIZED_OP_ID) return `${key.method} ${key.pathTemplate}#${key.opId}`
+  if (key.transport === 'socketio') return `socketio:${key.method} ${key.pathTemplate}#${key.opId}`
   return key.transport === 'rest' || key.transport === 'trpc' ? `${key.method} ${key.pathTemplate}` : `${key.method} ${key.pathTemplate}#${key.opId}`
 }
 
 function matchTransport(view: ProtocolRequestView): { transport: ProtocolTransport; match: CodecRequestMatch } {
   const nextAction = decodeNextActionRequest(view)
   if (nextAction) return { transport: 'next-action', match: nextAction }
+  const socketio = decodeSocketIoRequest(view)
+  if (socketio) return { transport: 'socketio', match: socketio }
   if (isWebSocketRequest(view)) return { transport: 'ws', match: decodeWsRequest(view) }
   if (view.oversizedBody) return { transport: 'rest', match: { opId: OVERSIZED_OP_ID, isReadOperation: false, args: {}, argSlots: [] } }
   const trpc = decodeTrpcRequest(view)
@@ -217,6 +225,7 @@ export function decodeProtocolResponse(req: ProtocolRequestInput | DecodedReques
     case 'trpc': body = decodeTrpcResponse(view, decoded.isBatch === true); break
     case 'jsonrpc': body = decodeJsonRpcResponse(view, decoded); break
     case 'ws': body = decodeWsResponse(view); break
+    case 'socketio': body = decodeSocketIoResponse(view, decoded); break
     case 'next-action': {
       // The decoded action id is authoritative (header or no-JS `$ACTION_ID_` form field) for the Flight classifier.
       const headers = { ...(isDecodedRequest(req) ? {} : lowerHeaders(req.headers)), 'next-action': decoded.opId.slice('next-action:'.length) }
@@ -252,10 +261,14 @@ function trpcPrefix(pathTemplate: string): string {
 
 function batchSubOpsWithData(dReq: DecodedRequest, resJson: unknown, requireSubstantive: boolean, creditAmbiguous: boolean): Set<string> {
   const ops = dReq.subOperations ?? [dReq.opId]
-  const items = Array.isArray(resJson) ? resJson : [resJson]
+  // tRPC v10 streaming batch `{"0":..}` indexes like decodeTrpcResponse; non-canonical/mixed keys: anon credits all, probe none.
+  const keys = dReq.transport === 'trpc' && dReq.isBatch && isRecord(resJson) ? Object.keys(resJson) : []
+  const streamed = keys.some(k => /^\d+$/.test(k))
+  if (streamed && !keys.every(k => /^(?:0|[1-9]\d*)$/.test(k))) return new Set(creditAmbiguous ? ops : [])
+  const items = streamed ? ops.map((_, i) => (resJson as Record<string, unknown>)[i]) : Array.isArray(resJson) ? resJson : [resJson]
   const out = new Set<string>()
-  // JSON-RPC batch replies may arrive in any order and omit notifications: correlate by `id`, never by array index. An id
-  // repeated in the request or reply is ambiguous: the anon side credits every candidate (fail-closed veto), the probe none.
+  // JSON-RPC replies may reorder / omit notifications: correlate by `id`, never index. A repeated id is ambiguous: anon
+  // credits every candidate (fail-closed veto), the probe none.
   const ids = dReq.transport === 'jsonrpc' && dReq.isBatch ? dReq.rpcIds ?? [] : undefined
   for (let i = 0; i < ops.length; i += 1) {
     const id = ids?.[i]
@@ -275,9 +288,8 @@ function batchSubOpsWithData(dReq: DecodedRequest, resJson: unknown, requireSubs
 }
 
 /**
- * True when an anonymous successful/data-bearing operation overlaps a probe's data-bearing operation/root-fields
- * for public-route vetoing (B4): splits batches into sub-operations, resolves GraphQL fragment spreads, and checks
- * overlap against probe data-bearing root fields while keeping disjoint operations (e.g. `__typename` vs `getRecord`) separate.
+ * Public-route veto (B4): an anon data-bearing operation overlaps a probe data-bearing operation / root field. Batches
+ * split into sub-operations and GraphQL fragments resolve; disjoint operations (`__typename` vs `getRecord`) never alias.
  */
 export function protocolOperationsOverlapForPublicVeto(
   anonReqInput: ProtocolRequestInput, anonResInput: ProtocolResponseInput,
@@ -288,6 +300,7 @@ export function protocolOperationsOverlapForPublicVeto(
   if (anonReq.transport !== probeReq.transport) return false
   if (probeReq.transport === 'rest') return true
   if (probeReq.transport === 'next-action' || probeReq.transport === 'ws') return anonReq.operationKey === probeReq.operationKey
+  if (probeReq.transport === 'socketio') return socketIoOperationsOverlap(anonReq, probeReq)
   const anonResView = toResponseView(anonResInput), probeResView = toResponseView(probeResInput)
   if (probeReq.transport === 'graphql') {
     if (anonReq.key.pathTemplate !== probeReq.key.pathTemplate) return false
@@ -295,7 +308,7 @@ export function protocolOperationsOverlapForPublicVeto(
     if (!aSlots || !pSlots) return anonReq.operationKey === probeReq.operationKey
     const a = graphqlOverlapSets(aSlots, anonResView.json, 'anon'), p = graphqlOverlapSets(pSlots, probeResView.json, 'probe')
     const anonHasSubstantiveField = a.typed.size > 0 || a.anyField.size > 0 || a.persisted.size > 0
-    // Fail-closed on parser/fragment-depth truncation: an unparsed/padded or >MAX_FRAG_DEPTH query cannot evade the anon public-route veto.
+    // Fail closed on parser / fragment-depth truncation: a padded or >MAX_FRAG_DEPTH query cannot evade the veto.
     if (anonHasSubstantiveField && (pSlots.some(s => s.truncated) || aSlots.some(s => s.truncated))) return true
     for (const tok of p.typed) if (a.typed.has(tok)) return true
     for (const h of p.persisted) if (a.persisted.has(h)) return true
@@ -312,6 +325,17 @@ export function protocolOperationsOverlapForPublicVeto(
   const pOps = pDataOps.size > 0 ? pDataOps : new Set(probeReq.subOperations ?? [probeReq.opId])
   for (const op of pOps) if (aOps.has(op)) return true
   return false
+}
+
+/**
+ * Socket.IO public-veto overlap: same mount path and at least one shared `ns:<namespace>#<kind>[:<event>]` sub-operation.
+ * Distinct namespaces / events never alias; an undecodable (malformed / oversized) anon payload overlaps fail-closed.
+ */
+function socketIoOperationsOverlap(anonReq: DecodedRequest, probeReq: DecodedRequest): boolean {
+  if (anonReq.key.pathTemplate !== probeReq.key.pathTemplate) return false
+  if (isSocketIoDecodeFailure(anonReq.opId)) return true
+  const anonOps = new Set(anonReq.subOperations ?? [anonReq.opId])
+  return (probeReq.subOperations ?? [probeReq.opId]).some(op => anonOps.has(op))
 }
 
 /**
@@ -337,11 +361,10 @@ export function isUnauthenticatedDenialReason(reason: string | null | undefined)
 }
 
 /**
- * NON-KERNEL investigator status view (engine hints / negative cache only): a `2xx` that decoded as `denied` reads as
- * `403` (`401` when {@link isUnauthenticatedDenialReason}), `not_found` as `404`, `invalid` as `400`, `error` as
- * `500`; every other combination returns the wire status unchanged. Confirmation-kernel code MUST NOT call this
- * (it trusts a caller-supplied decode): kernel predicates re-fold raw exchanges through `kernel/support/typed-outcome.ts`
- * (`foldOutcome` / `outcomeHttpStatus`); `tests/typed-outcome.test.ts` guards that no kernel file imports it.
+ * NON-KERNEL investigator status view (engine hints / negative cache only): a decoded `2xx` reads `denied` -> `403`
+ * (`401` when {@link isUnauthenticatedDenialReason}), `not_found` -> `404`, `invalid` -> `400`, `error` -> `500`; else
+ * the wire status. Kernel code MUST NOT call this: it re-folds raw exchanges via `kernel/support/typed-outcome.ts`
+ * (`tests/typed-outcome.test.ts` guards it).
  */
 export function semanticHttpStatus(status: number, decoded: Pick<DecodedResponse, 'outcome' | 'denialReason'>): number {
   if (status < 200 || status >= 300) return status
@@ -355,9 +378,8 @@ export function semanticHttpStatus(status: number, decoded: Pick<DecodedResponse
 }
 
 /**
- * Investigator-facing summary fields for a tool outcome: the logical `operation` for multiplexed transports, and the
- * decoded `semanticOutcome` + a pivot `semanticHint` whenever the envelope contradicts a `2xx` wire status (so a
- * `200 + errors[]` denial is never mistaken for a succeeding read or mutation). `{}` for plain successful REST.
+ * Investigator tool-outcome summary: the logical `operation` for multiplexed transports, plus `semanticOutcome` and a
+ * pivot `semanticHint` when the envelope contradicts a `2xx` (`200 + errors[]` is never a success). `{}` for plain REST.
  */
 export function describeSemanticOutcome(
   req: Pick<DecodedRequest, 'transport' | 'operationKey'>, res: Pick<DecodedResponse, 'outcome' | 'denialReason'>, status: number,
@@ -464,6 +486,7 @@ export function decodeRequestArgsMeta(
     return ret(!hasB || (v.bodyJson !== undefined && (!decoded.isBatch || okBatch(v.bodyJson))))
   }
   if (decoded.transport === 'next-action') return ret(!hasB || v.bodyJson !== undefined || parseMultipartFields(v) !== null)
+  if (decoded.transport === 'socketio') return ret(!isSocketIoDecodeFailure(decoded.opId))
   if (decoded.transport === 'jsonrpc') {
     if (Object.keys(v.query).length || (hasB && v.bodyJson === undefined)) return ret(false)
     const calls = Array.isArray(v.bodyJson) ? v.bodyJson : [v.bodyJson]

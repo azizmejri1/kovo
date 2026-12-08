@@ -75,6 +75,7 @@ import {
   type CodeAuditorTurnDriver,
 } from './code-auditor-worker.ts'
 import { attachCodeAuditorRuntime } from './code-auditor-cam.ts'
+import { armedRunCodeAuditorBackend, buildCodeAuditorBackendPorts, type AuditorDriverFor } from './code-auditor-backend.ts'
 import { createPolyglotCodeGraph, type CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
 import { guardPersonasFromPrincipals } from './swarm-unverified-guard.ts'
 import {
@@ -586,7 +587,7 @@ class SwarmEngineSession implements Option7ToolContext {
    * graph for Tier-D variants, USD / wall-clock budgets) attach to the run's knowledge index.
    */
   private codeAuditorLaunch(
-    turnDriverFor: (role: 'reasoning', toolNames: readonly string[]) => CodeAuditorTurnDriver,
+    turnDriverFor: AuditorDriverFor,
     knowledge: AppKnowledgeIndex,
     poolCap: number,
     maxTotalTurns: number,
@@ -595,25 +596,16 @@ class SwarmEngineSession implements Option7ToolContext {
     const toolNames = assertCodeAuditorToolSurface(
       codeAuditorToolNames({ code_graph: this.activeToolNames.includes('code_graph') }),
     )
-    const driver = turnDriverFor('reasoning', toolNames)
     const repoDir = typeof this.deps.repoDir === 'string' ? this.deps.repoDir.trim() : ''
-    const oneShot = turnDriverFor('reasoning', [])
-    let skepticSeq = 0
+    // The run's armed Dual-Role backend picks the mission / skeptic drivers (`default`: the single reasoning-pool path).
+    const ports = buildCodeAuditorBackendPorts({ config: armedRunCodeAuditorBackend(this.deps.runId), repoDir, toolNames,
+      driverFor: turnDriverFor, onEvent: (kind, detail) => this.deps.onEvent?.(kind, `Code auditor ${kind}`, { ...detail }) })
     let graph: CodeGraphPort | undefined
     attachCodeAuditorRuntime(knowledge, {
       repoDir,
-      driver,
+      ...ports,
       poolCap,
       maxTotalTurns,
-      skeptic: {
-        complete: async req => {
-          const user: ContextMessage = { role: 'user', content: req.user }
-          const res = await oneShot({ workerId: `code_auditor-skeptic-${++skepticSeq}`, turn: 1, system: req.system,
-            messages: [user], signal: req.signal })
-          if (res.terminated !== undefined) throw new Error(`skeptic turn terminated (${res.terminated})`)
-          return { text: res.text ?? '' }
-        },
-      },
       fetchText: async (url, limits) => {
         const target = new URL(url)
         const principalId = this.allowedPrincipalIds()[0]
@@ -627,7 +619,7 @@ class SwarmEngineSession implements Option7ToolContext {
       ...(this.deps.spentUsd ? { spentUsd: this.deps.spentUsd } : {}),
       ...(this.deps.deadlineMs !== undefined ? { deadlineAt: this.deps.deadlineMs } : {}),
     })
-    return { driver, toolNames }
+    return { driver: ports.driver, toolNames }
   }
 
   /** Run-level stop (abort / deadline / budget) behind an empty turn; `request_aborted` for a stage-scoped abort. */

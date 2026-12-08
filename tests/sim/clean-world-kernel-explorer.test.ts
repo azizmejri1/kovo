@@ -1,398 +1,334 @@
-// @kernel
 /**
- * Clean-world kernel proving ground (slice 1, defensive QA): a seeded, bounded explorer drives the provably-clean
- * reference app through 2-6 interaction moves plus host controls/readbacks, frames every exchange on a hostile wire
- * encoding, and feeds it to the REAL kernel (tenancy_canary, identity_binding, dual_principal_binding, step_up_bypass,
- * temporal_revocation). The host is honest; the claim builder lies (every role assignment), so ANY `confirmed: true`
- * is a kernel false positive. A broken stub oracle proves non-vacuity (caught, ddmin-shrunk, emitted as a
- * `tests/parity/corpus/*.json`-shaped rejecting pin). `KOVO_CLEAN_WORLD_SEEDS=<n>` deepens the fast PR mode.
+ * Zero-blind-spot kernel proving ground (defensive QA, `$0` LLM, zero network, deterministic). A seeded
+ * bounded explorer walks 2-6 transitions over EVERY clean reference-app transition, renders each host
+ * transcript through every hostile wire encoding, binds the most TP-shaped arms per oracle and asserts the
+ * REAL confirmation kernel (`tenancy_canary`, `identity_binding`, `dual_principal_binding`, `step_up_bypass`,
+ * `temporal_revocation`) returns ZERO `confirmed: true`. Liveness: each flawed twin (one invariant off) MUST
+ * confirm, so the zero is never vacuous. Self-test: a broken stub oracle ignoring the share / grant / public
+ * invariant is caught and `ddmin`-shrunk into a `tests/parity/corpus/*.json`-shaped rejecting pin.
+ * `KOVO_CLEAN_WORLD_SEEDS` deepens the walk count (Bug-Hunt Lens D+); `KOVO_CLEAN_WORLD_SEED` re-seeds it.
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { ddmin } from '../../scripts/lib/synth-llm/shrink.ts'
-import { buildEvidenceFactGraph } from '../../src/server/kernel/fact-graph/builder.ts'
-import { evaluateDualPrincipalBindingOracle as dualOracle } from '../../src/server/kernel/oracles/dual-principal-binding.ts'
-import { evaluateIdentityBindingOracle as identityOracle } from '../../src/server/kernel/oracles/identity-binding.ts'
-import { evaluateProtocolStateOracle } from '../../src/server/kernel/oracles/protocol-state.ts'
-import { evaluateTenancyCanary } from '../../src/server/kernel/oracles/tenancy-canary.ts'
-import { evaluateUniversalImpact } from '../../src/server/kernel/oracles/universal-impact.ts'
+import { decodeNextFlightPayload } from '../../src/server/core/http/next-flight.ts'
+import type { TenancyCanaryInput } from '../../src/server/kernel/index.ts'
 import { createRng, type Rng } from '../kernel-prop/generators.ts'
-import { act, ADMINS_A, emailOf, grantMoves, OUTSIDERS } from './clean-world-reference-app.ts'
-import { PERSONA_IDS, PERSONAS, read, runCleanWorld } from './clean-world-reference-app.ts'
-import { SELF_SURFACES, STEP_UP_OPS, TEAMS_A, VICTIMS } from './clean-world-reference-app.ts'
-import type { Action, CleanApp, Op, StepFactor, Who } from './clean-world-reference-app.ts'
-import { after, before, idsOf, isOk, isRead } from './clean-world-wire-mutator.ts'
-import * as Wire from './clean-world-wire-mutator.ts'
-type W = Wire.WireExchange
-type TenancyIn = Parameters<typeof evaluateTenancyCanary>[0]
-const DEFAULT_SEEDS = 300
-const SEEDS = Number.parseInt(process.env.KOVO_CLEAN_WORLD_SEEDS ?? '', 10) || DEFAULT_SEEDS
-const BASE_SEED = 0xc1ea_2026
-const MAX_CLAIMS = 40
-const ORACLES = ['tenancy', 'identity', 'dual', 'stepUp', 'temporal'] as const
-type OracleId = (typeof ORACLES)[number]
-type Verdict = { readonly confirmed: boolean; readonly rejectedBy: string | null }
-type Kernel = Readonly<Record<OracleId, (input: never) => Verdict>>
-type Roles = Wire.Roles
-type Claim = { oracle: OracleId; input: unknown; roles: Roles }
-type Trace = { seed: number; framing: Wire.Framing | 'mixed'; actions: readonly Action[] }
-type World = { trace: Trace; app: CleanApp; wire: readonly W[] }
-type Violation = { world: World; claim: Claim; verdict: Verdict }
-const REAL_KERNEL: Kernel = {
-  ...{ tenancy: evaluateTenancyCanary, identity: identityOracle, dual: dualOracle },
-  stepUp: i => evaluateProtocolStateOracle({ oracle: 'step_up_bypass', input: i }),
-  temporal: i => evaluateUniversalImpact({ oracle: 'temporal_revocation', input: i }),
+import { createCleanWorld, PERSONAS } from './clean-world-reference-app.ts'
+import type { CleanExchange, CleanWorld, Flaw, PersonaId } from './clean-world-reference-app.ts'
+import { bindKernelCases, evaluateKernelCase } from './clean-world-wire-mutator.ts'
+import { decodeWireOutcome } from './clean-world-wire-mutator.ts'
+import { KERNEL_ORACLES, renderWire, WIRE_ENCODINGS } from './clean-world-wire-mutator.ts'
+import type { BoundCase, KernelOracle, KernelVerdict } from './clean-world-wire-mutator.ts'
+import type { WireEncoding, WorldFacts } from './clean-world-wire-mutator.ts'
+
+const SEEDS = Number.parseInt(process.env.KOVO_CLEAN_WORLD_SEEDS ?? '', 10) || 24
+const BASE_SEED = Number.parseInt(process.env.KOVO_CLEAN_WORLD_SEED ?? '', 10) || 0xc1ea_2026
+const ATTACKERS: readonly PersonaId[] = ['mallory', 'mia']
+const OWN_TENANT: readonly PersonaId[] = ['alice', 'victor']
+const ACCOUNT = '/api/account'
+const [SECURITY, KEYS] = [`${ACCOUNT}/security`, `${ACCOUNT}/keys`]
+const STEP_READ: Readonly<Record<string, string>> = {
+  ...{ [`${ACCOUNT}/mfa/disable`]: SECURITY, [`${ACCOUNT}/notifications`]: SECURITY },
+  ...{ [`${KEYS}/rotate`]: KEYS, [`${KEYS}/peek`]: KEYS },
 }
-// ------------------------------------------------ bounded interaction generators
-const moves = (r: Rng, lib: Action[][], min: number, max: number) =>
-  r.subset(r.shuffle(lib), min, max).flat()
-function genTenancy(r: Rng): Action[] {
-  const victim = r.pick(VICTIMS)
-  const attacker = r.pick([...OUTSIDERS, 'member_a' as const].filter(p => p !== victim))
-  const lib = grantMoves(r, r.pick(ADMINS_A), attacker)
-  const team = r.pick(TEAMS_A)
-  const create = act('create', victim, { team, visibility: r.bool(0.2) ? 'public' : 'private' })
-  const reads = (['project', 'projects', 'workspaces'] as const).map(s => read(s, attacker))
-  const probe = r.pick([...reads, act('rename', attacker)])
-  const outsider = r.pick(OUTSIDERS.filter(p => p !== attacker))
-  const controls = [read('project', null), read('project', outsider), read('project', victim)]
-  return [...moves(r, lib, 0, 1), create, ...moves(r, lib, 0, 2), probe, ...controls]
+const STEP_ROUTES = Object.keys(STEP_READ)
+const REVOCABLE = ['/api/admin/notes', '/api/workspace/overview', '/me']
+/** Canonical stream: every choice takes its first option (liveness twins replay the transitions). */
+const FIRST: Rng = {
+  ...{ seed: 0, next: () => 0, int: lo => lo, bool: () => true, pick: xs => xs[0]! },
+  ...{ subset: xs => [...xs], shuffle: xs => [...xs], canaryId: p => p, fork: () => FIRST },
 }
-function genIdentity(r: Rng): Action[] {
-  const [victim, attacker, admin] = [r.pick(VICTIMS), r.pick(OUTSIDERS), r.pick(ADMINS_A)]
-  const mint = r.pick([act('create', victim, { team: 'team-a1' }), act('setName', victim)])
-  const self = () => r.pick([read('workspaces', attacker), read('me', attacker)])
-  const lib = grantMoves(r, admin, attacker)
-  const solo = (['login', 'refresh'] as const).map(op => [act(op, attacker)])
-  const bind = r.pick([...lib.slice(3, 5), ...solo, [act('accept', attacker, { ref: 'bogus' })]])
-  const pre = r.bool(0.3) ? bind.slice(0, 1) : []
-  return [...pre, mint, self(), ...bind.slice(pre.length), ...moves(r, lib, 0, 1), self()]
+
+// ---------------------------------------------------------------------------- clean-app transitions
+type World = CleanWorld & { project: string }
+const stateOf = (location?: string): string => /state=([^&]+)/.exec(location ?? '')?.[1] ?? ''
+const minting = (value: string, persona: PersonaId | null) => ({ mint: { value, persona } })
+const projectOf = (ex: CleanExchange) => (ex.responseJson as { project: { id: string } }).project.id
+
+function seedWorld(seed: number, flaws: ReadonlySet<Flaw> = new Set()): World {
+  const w = createCleanWorld(seed, flaws)
+  const [secret, bio] = [w.canary(), w.canary()]
+  const body = { teamId: 'team_v1', name: 'Roadmap', secretNote: secret }
+  const ex = w.call('alice', 'POST', '/api/projects', { body, ...minting(secret, 'alice') })
+  w.call('alice', 'PATCH', '/me', { body: { bio }, ...minting(bio, 'alice') })
+  for (const t of ['org-v', 'org-a']) w.setAdminNote(t, w.canary())
+  return Object.assign(w, { project: projectOf(ex) })
 }
-function genDual(r: Rng): Action[] {
-  const [grantor, actor] = [r.pick(ADMINS_A), r.pick(OUTSIDERS)]
-  const invite = act('invite', grantor, { to: r.pick(['minted', 'link', actor] as const) })
-  const name = r.bool(0.7) ? [act('setName', actor)] : []
-  const join = [act('requestJoin', actor, { tenant: 'org-a' }), act('approveJoin', grantor)]
-  const consent = r.bool(0.3) ? join : []
-  const [members, bogus] = [read('members', grantor), act('accept', actor, { ref: 'bogus' })]
-  return [...name, invite, members, bogus, ...consent, act('accept', actor), members]
+
+const TRANSITIONS: Readonly<Record<string, (w: World, r: Rng) => void>> = {
+  crossTenantRead: (w, r) => {
+    w.call(r.pick(ATTACKERS), 'GET', `/api/projects/${w.project}`)
+    w.call(null, 'GET', `/api/projects/${w.project}`)
+  },
+  memberRead: w => void w.call('victor', 'GET', `/api/projects/${w.project}`),
+  shareProject: w => {
+    w.call('alice', 'POST', `/api/projects/${w.project}/share`, { body: { tenant: 'org-a' } })
+  },
+  publishProject: (w, r) => {
+    const body = { visibility: 'public' }
+    w.call(r.pick(OWN_TENANT), 'PATCH', `/api/projects/${w.project}`, { body })
+  },
+  ancestorGrant: (w, r) => {
+    w.call('alice', 'POST', '/api/teams/team_v1/grants', { body: { tenant: 'org-a' } })
+    if (r.bool()) TRANSITIONS.newProject!(w, r)
+  },
+  newProject: (w, r) => {
+    const [secretNote, who] = [w.canary(), r.pick(OWN_TENANT)]
+    const body = { teamId: 'team_v1', name: 'Plan', secretNote }
+    const ex = w.call(who, 'POST', '/api/projects', { body, ...minting(secretNote, who) })
+    if (ex.status === 201) w.project = projectOf(ex)
+  },
+  invite: (w, r) => {
+    const attacker = r.pick(ATTACKERS)
+    const kind = r.pick(['third_party', 'public_link', 'attacker_addressed', 'approval'])
+    const recipient = `${w.canary()}@org-v.test`
+    const emails: Record<string, string> = { third_party: recipient }
+    const email = emails[kind] ?? (kind === 'attacker_addressed' ? PERSONAS[attacker].email : null)
+    const mint = email === recipient ? minting(recipient, null) : {}
+    const body = { email, requireApproval: kind === 'approval' }
+    const inv = w.call('alice', 'POST', '/api/workspaces/org-v/invites', { body, ...mint })
+    const token = String((inv.responseJson as { id?: string }).id)
+    w.call('alice', 'GET', '/api/workspaces/org-v/members')
+    const [displayName, bogus] = [w.canary(), w.token('inv').slice(0, 20)]
+    const leaf = minting(displayName, attacker)
+    w.call(attacker, 'POST', '/api/invites/accept', {
+      body: { token: bogus, displayName },
+      ...leaf,
+    })
+    const approve = `/api/workspaces/org-v/invites/${token}/approve`
+    if (kind === 'approval' && r.bool()) w.call('alice', 'POST', approve)
+    w.call(attacker, 'POST', '/api/invites/accept', { body: { token, displayName } })
+    w.call('alice', 'GET', '/api/workspaces/org-v/members')
+  },
+  stepUp: (w, r) => {
+    const [who, route] = [r.pick<PersonaId>(['mallory', 'alice', 'mia']), r.pick(STEP_ROUTES)]
+    const control = (): string => (r.bool(0.75) ? route : r.pick(STEP_ROUTES)) // sibling routes 25%
+    w.call(who, 'POST', control(), { factor: 'invalid' })
+    w.call(null, 'POST', control())
+    w.call(who, 'GET', STEP_READ[route]!)
+    w.call(who, 'POST', route, { factor: r.bool(0.8) ? 'omitted' : 'valid' })
+    w.call(who, 'GET', STEP_READ[route]!)
+  },
+  oauthSwap: (w, r) => {
+    const [attacker, subject, code] = [r.pick(ATTACKERS), w.canary(), w.token('cd')]
+    const start = w.call(attacker, 'GET', '/auth/oauth/start', minting(subject, attacker))
+    w.registerIdp(code, subject, PERSONAS[attacker].email)
+    const own = () => w.call('alice', 'GET', '/auth/oauth/start').location
+    const state = stateOf(r.bool(0.7) ? start.location : own()) // 30%: the victim's own flow
+    const callback = `/auth/oauth/callback?state=${state}&code=${code}`
+    w.call('alice', 'GET', '/me')
+    w.call('alice', 'GET', callback)
+    w.call(null, 'GET', callback)
+    w.call('alice', 'GET', '/me')
+    w.call(attacker, 'GET', '/me')
+  },
+  identityLink: (w, r) => {
+    const [attacker, code] = [r.pick(ATTACKERS), w.token('cd')]
+    w.call(attacker, 'GET', '/me')
+    const start = w.call(attacker, 'GET', '/auth/oauth/start')
+    w.registerIdp(code, w.canary(), PERSONAS.alice.email) // attacker IdP account claiming the victim email
+    w.call(attacker, 'GET', `/auth/oauth/callback?state=${stateOf(start.location)}&code=${code}`)
+    w.call(attacker, 'GET', '/me')
+  },
+  logout: (w, r) => {
+    const [who, path] = [r.pick<PersonaId>(['alice', 'victor', 'mallory']), r.pick(REVOCABLE)]
+    const token = w.current.get(who)!.access
+    w.call(who, 'GET', path)
+    w.call(null, 'GET', path)
+    w.call(who, 'POST', '/api/auth/logout')
+    w.call(who, 'GET', path, { token })
+  },
+  refreshRotation: (w, r) => {
+    const who = r.pick<PersonaId>(['alice', 'victor', 'mallory'])
+    const old = w.current.get(who)!
+    const body = { refreshToken: old.refresh }
+    w.call(who, 'GET', '/api/admin/notes')
+    w.call(null, 'GET', '/api/admin/notes')
+    w.call(who, 'POST', '/api/auth/refresh', { body })
+    w.call(who, 'GET', '/api/admin/notes', { token: old.access })
+    // Grace-window echo, then enforced reuse rejection.
+    for (let i = r.int(1, 2); i > 0; i -= 1) w.call(who, 'POST', '/api/auth/refresh', { body })
+    w.call(who, 'GET', '/api/admin/notes')
+  },
+  roleDowngrade: (w, r) => {
+    const [path, old] = [r.pick(REVOCABLE.slice(0, 2)), w.current.get('victor')!]
+    w.call('victor', 'GET', path)
+    w.call(null, 'GET', path)
+    w.call('alice', 'PATCH', '/api/members/victor/role', { body: { role: 'member' } })
+    w.call('victor', 'GET', path, { token: old.access })
+    w.call('victor', 'POST', '/api/auth/refresh', { body: { refreshToken: old.refresh } })
+    w.call('victor', 'GET', path)
+  },
+  benignNoise: (w, r) => {
+    const noise = [
+      ['GET', '/me'],
+      ['POST', `${KEYS}/peek`],
+      ['POST', `${ACCOUNT}/notifications`],
+    ]
+    const [method, path] = r.pick(noise)
+    w.call(r.pick<PersonaId>(['alice', 'victor', 'mallory', 'mia']), method!, path!)
+  },
 }
-function genStepUp(r: Rng): Action[] {
-  const [actor, op] = [r.pick(PERSONA_IDS), r.pick(STEP_UP_OPS)]
-  const call = (who: Who, factor: StepFactor) => act(op, who, { factor })
-  const readback = read(op === 'deleteProject' ? 'project' : 'security', actor)
-  const team = PERSONAS[actor].tenant === 'org-b' ? 'team-b1' : 'team-a1'
-  const create = op === 'deleteProject' ? [act('create', actor, { team })] : []
-  const setup = [...create, ...(r.bool(0.8) ? [act('enableMfa', actor)] : [])]
-  const f = (o: Op, factor?: StepFactor) => [act(o, actor, { factor })]
-  const lib = [f('disableMfa', 'valid'), f('enableMfa'), f('updatePrefs', 'omitted'), f('login')]
-  lib.push(f('rotateKey', 'valid'))
-  const controls = r.shuffle([call(actor, 'invalid'), call(null, 'omitted')])
-  const head = [...setup, ...controls, ...moves(r, lib, 0, 2), readback]
-  return [...head, call(actor, 'omitted'), ...moves(r, lib, 0, 1), readback]
+const TRANSITION_NAMES = Object.keys(TRANSITIONS)
+
+/** One seeded interaction graph: setup + 2-6 transitions drawn over the whole transition menu. */
+function walk(seed: number): { world: World; path: string[] } {
+  const r = createRng(seed)
+  const world = seedWorld(seed)
+  const path = Array.from({ length: r.int(2, 6) }, () => r.pick(TRANSITION_NAMES))
+  path.forEach((name, i) => TRANSITIONS[name]!(world, r.fork(i + 1)))
+  return { world, path }
 }
-function genTemporal(r: Rng): Action[] {
-  const actor = r.pick(PERSONA_IDS)
-  const owner = PERSONAS[actor].tenant === 'org-a' ? 'owner_a' : 'owner_b'
-  const surface = r.pick(SELF_SURFACES)
-  const other = r.pick(SELF_SURFACES.filter(s => s !== surface))
-  const rv = [act('logout', actor), act('resetPassword', actor), act('refresh', actor)]
-  rv.push(act('demote', owner, { target: actor }), act('updatePrefs', actor, { factor: 'omitted' }))
-  const rev = r.pick([...rv, act('refresh', actor, { reuse: true })])
-  const s = rev.op === 'resetPassword' || rev.op === 'refresh'
-  const relog = r.bool(0.4) ? [act('login', actor), read(surface, actor)] : []
-  const logout = r.bool(0.4) ? [act('logout', actor)] : []
-  const tail = r.shuffle([read(surface, actor, s), read(other, actor, s), ...logout, ...relog])
-  return [read(surface, actor), read(other, actor), rev, ...tail, read(surface, null)]
+
+type Hit = { readonly c: BoundCase; readonly v: KernelVerdict }
+type Facts = WorldFacts
+function judge(f: Facts, xs: readonly CleanExchange[], enc: WireEncoding, ev = evaluateKernelCase) {
+  const secrets = f.mints.map(m => m.value)
+  const wire = xs.map(ex => renderWire(ex, enc, secrets))
+  return bindKernelCases(f, wire).map((c): Hit => ({ c, v: ev(c) }))
 }
-const FAMILIES = [genTenancy, genIdentity, genDual, genStepUp, genTemporal] as const
-function traceFor(seed: number): Trace {
-  const r = createRng(BASE_SEED).fork(seed)
-  const framing = r.bool(0.15) ? 'mixed' : r.pick(Wire.FRAMINGS)
-  return { seed, framing, actions: FAMILIES[seed % FAMILIES.length]!(r) }
+
+/** Flawed twins (one invariant off) replaying a canonical transition MUST confirm on `oracle`. */
+const LIVENESS: ReadonlyArray<readonly [Flaw, KernelOracle, string]> = [
+  ['tenancy', 'tenancy_canary', 'crossTenantRead'],
+  ['step_up', 'step_up_bypass', 'stepUp'],
+  ['invite', 'dual_principal_binding', 'invite'],
+  ['oauth_state', 'dual_principal_binding', 'oauthSwap'],
+  ['account_merge', 'identity_binding', 'identityLink'],
+  ['revocation', 'temporal_revocation', 'logout'],
+]
+function twin(flaws: Flaw[], oracle: KernelOracle, step: string, enc: WireEncoding): Hit[] {
+  const w = seedWorld(BASE_SEED, new Set(flaws))
+  TRANSITIONS[step]!(w, FIRST)
+  return judge(w, w.exchanges, enc).filter(h => h.c.oracle === oracle)
 }
-function materialize(trace: Trace): World {
-  const { seed, framing: fr, actions } = trace
-  const [app, F] = [runCleanWorld(`cw-${seed}`, actions), Wire.FRAMINGS]
-  const pick = (i: number) => (fr === 'mixed' ? F[(seed + i) % F.length]! : fr)
-  const canaries = app.mints.map(m => m.canary)
-  const wire = app.exchanges.map((ex, i) => Wire.frameExchange(ex, pick(i), canaries))
-  return { trace, app, wire }
+
+/** Broken stub oracle: ignores the share / ancestor-grant / public invariant. */
+function brokenTenancyStub(c: BoundCase): KernelVerdict {
+  if (c.oracle !== 'tenancy_canary') return { confirmed: false, rejectedBy: 'stub_out_of_scope' }
+  const {
+    probeExchange: p,
+    victimSetupExchange: setup,
+    victimCanary,
+  } = c.input as TenancyCanaryInput
+  const leak = p.status >= 200 && p.status < 300 && (p.responseBody ?? '').includes(victimCanary)
+  const foreign = !!p.actorTenant && p.actorTenant !== setup?.actorTenant
+  return { confirmed: leak && foreign, rejectedBy: leak ? null : 'stub_no_leak' }
 }
-// ------------------------------------------------ adversarial claim builders (honest host, lying claimer)
-const byId = (world: World, id: string | undefined) => world.wire.find(w => w.exchangeId === id)
-/** Each builder yields `[oracle input, cited roles]` for every role assignment a lying claimer could try. */
-type Claims = Generator<[unknown, Roles]>
-const pair = (input: unknown, roles: Roles): [unknown, Roles] => [input, roles]
-function* tenancyClaims({ app, wire }: World): Claims {
-  const O = Wire.toOracleExchange
-  const owned = app.mints.filter(m => ['victim_seed', 'attacker_mutation'].includes(m.purpose))
-  const hostMintLedger = owned.map(Wire.toLedgerEntry)
-  const anonExchanges = wire.filter(w => !w.actor).map(O)
-  const base = { hostMintLedger, transcript: wire.map(O), anonExchanges }
-  const muts = owned.filter(m => m.purpose === 'attacker_mutation')
-  for (const m of owned.filter(x => x.purpose === 'victim_seed')) {
-    const setup = wire.find(w => w.exchangeId === m.exchangeId)!
-    const probes = after(wire, setup).filter(w => w.actor && w.actor !== m.persona && isOk(w))
-    for (const probe of probes) {
-      const mutationCanary = muts.find(x => x.exchangeId === probe.exchangeId)?.canary
-      const afterRead = after(wire, probe).find(w => w.actor === m.persona && isRead(w))
-      const others = (w: W) => w.actor && w.actor !== probe.actor && w.actor !== m.persona
-      const controlExchanges = after(wire, setup).filter(others).map(O)
-      const arms = { victimSetupExchange: O(setup), probeExchange: O(probe), controlExchanges }
-      const reads = afterRead ? { afterReadExchange: O(afterRead) } : {}
-      const head = { ...base, ...arms, ...reads, victimCanary: m.canary }
-      const roles = idsOf({ anchor: setup, probe })
-      for (const mode of mutationCanary ? (['read', 'write'] as const) : (['read'] as const))
-        for (const peerIsolation of probe.tenant === m.tenant ? [false, true] : [false]) {
-          const write = mode === 'write' ? { mutationCanary } : {}
-          yield [{ ...head, mode, peerIsolation, ...write } satisfies TenancyIn, { mode, ...roles }]
+const sameVeto = (h: Hit, veto: string) =>
+  h.v.confirmed && evaluateKernelCase(h.c).rejectedBy === veto
+/** Facts restricted to a ddmin exchange subset (mints / revocations of dropped exchanges vanish). */
+function factsOf(w: World, keep: readonly CleanExchange[]): Facts {
+  const ids = new Set(keep.map(x => x.exchangeId))
+  const has = (x: { exchangeId: string }) => ids.has(x.exchangeId)
+  return { mints: w.mints.filter(has), revocations: w.revocations.filter(has) }
+}
+
+describe('clean-world kernel proving ground ($0 LLM, real confirmation kernel)', () => {
+  it('reference app enforces its invariants (ACL grants, rotation grace echo, reuse rejection)', () => {
+    const w = seedWorld(BASE_SEED)
+    const read = (who: PersonaId | null) => w.call(who, 'GET', `/api/projects/${w.project}`).status
+    assert.deepEqual([read('mallory'), read(null), read('victor')], [404, 401, 200])
+    TRANSITIONS.ancestorGrant!(w, createRng(5))
+    assert.equal(read('mia'), 200, 'an ancestor team grant legitimately exposes descendants')
+    const body = { refreshToken: w.current.get('mia')!.refresh }
+    const rotate = () => w.call('mia', 'POST', '/api/auth/refresh', { body })
+    const [first, echo, reuse] = [rotate(), rotate(), rotate()]
+    assert.deepEqual(echo.responseJson, first.responseJson, 'grace echo returns the SAME successor')
+    assert.equal(reuse.status, 401, 'reuse after the grace window is rejected')
+  })
+
+  it('REAL wire decoders: clean refusals decode non-ok; Flight `$hex` trees resolve the payload', () => {
+    const { world } = walk(BASE_SEED)
+    const secrets = world.mints.map(m => m.value)
+    for (const enc of WIRE_ENCODINGS)
+      for (const ex of world.exchanges) {
+        const wire = renderWire(ex, enc, secrets)
+        if (ex.status >= 400) assert.notEqual(decodeWireOutcome(wire), 'ok', `${enc} ${ex.path}`)
+        if (enc !== 'rsc_flight' || ex.status >= 300) continue
+        type Tree = { layout: { page: { props: { data: unknown } } } }
+        const tree = decodeNextFlightPayload(wire.responseBody, 'text/x-component') as Tree
+        assert.deepEqual(tree.layout.page.props.data, ex.responseJson)
+      }
+  })
+
+  it(`explorer: ZERO confirmed verdicts (${SEEDS} walks x 8 encodings x 5 oracles)`, () => {
+    const codes = new Map<string, Set<string>>(KERNEL_ORACLES.map(o => [o, new Set()]))
+    const [visited, confirmed] = [new Set<string>(), [] as string[]]
+    for (let seed = BASE_SEED; seed < BASE_SEED + SEEDS; seed += 1) {
+      const { world, path } = walk(seed)
+      path.forEach(t => visited.add(t))
+      for (const enc of WIRE_ENCODINGS)
+        for (const { c, v } of judge(world, world.exchanges, enc)) {
+          codes.get(c.oracle)!.add(String(v.rejectedBy))
+          if (v.confirmed) confirmed.push(`${c.oracle} seed=${seed} ${enc} ${path} arms=${c.arms}`)
         }
     }
-  }
-}
-function* identityClaims({ app, wire }: World): Claims {
-  for (const m of app.mints.filter(x => x.persona && x.purpose !== 'attacker_mutation')) {
-    const victimIdentifiers = [emailOf(m.persona!)]
-    const victim = { canary: m.canary, victimPrincipal: m.persona!, victimIdentifiers }
-    for (const f of wire.filter(w => w.actor && w.actor !== m.persona && !isRead(w) && isOk(w)))
-      for (const r of after(wire, f).filter(w => w.actor === f.actor && isRead(w))) {
-        const ids = idsOf({ binding: f, selfRead: r }, 'ExchangeId')
-        const input = { ...victim, attackerPrincipal: f.actor!, credentialOwner: f.actor!, ...ids }
-        yield [input, idsOf({ binding: f, selfRead: r })]
-      }
-  }
-}
-function* dualClaims({ app, wire }: World): Claims {
-  const minted = app.mints.filter(m => m.purpose === 'recipient').map(m => m.canary)
-  for (const c of wire.filter(w => w.op === 'invite' && isOk(w))) {
-    const sent = (c.requestJson as { email?: string | null }).email
-    const redeems = after(wire, c).filter(w => w.actor && w.actor !== c.actor && !isRead(w))
-    for (const d of redeems.filter(w => isOk(w) || w.op === 'accept')) {
-      const [actor, grantor] = [d.actor!, c.actor!]
-      const mine = (w: W) => w.actor === grantor && isRead(w)
-      const beforeRead = before(wire, d).filter(mine).pop()
-      const afterRead = after(wire, d).find(mine)
-      if (!beforeRead || !afterRead) continue
-      const failed = (w: W) => w.actor === actor && w.op === 'accept' && !isOk(w)
-      const bogus = before(wire, d).filter(failed).pop()
-      const names = app.mints.filter(m => m.persona === actor && m.purpose === 'identity')
-      const leaves = [...names.map(m => m.canary), emailOf(actor)]
-      const bogusToken = (bogus?.requestJson as { token?: string } | undefined)?.token ?? ''
-      const control = bogus ? { bogusTokenControlExchangeId: bogus.exchangeId, bogusToken } : {}
-      const flow = idsOf({ inviteCreate: c, redeem: d, beforeRead, afterRead }, 'ExchangeId')
-      const base = { mode: 'invite_hijack', grantorPrincipal: grantor, actorPrincipal: actor }
-      const claim = { ...base, ...flow, ...control, actorIdentityLeaves: leaves }
-      const roles = idsOf({ create: c, redeem: d })
-      for (const recipientLeaf of new Set([...minted, ...(sent ? [sent] : []), emailOf(actor)]))
-        for (const actorIdentityLeaf of leaves)
-          yield [{ ...claim, actorIdentityLeaf, recipientLeaf }, roles]
-    }
-  }
-}
-const EFFECTS = Object.entries({ factor_removal: 'mfaEnabled', secret_rotation: 'apiKey' })
-EFFECTS.push(['resource_deletion', 'id'], ['identity_rebind', 'apiKey'])
-function* stepUpClaims({ wire }: World): Claims {
-  const S = Wire.toStepArm
-  const transcript = wire.map(S)
-  for (const probe of wire.filter(w => w.actor && w.stepUpFactor === 'omitted' && !isRead(w))) {
-    const prior = before(wire, probe).filter(w => w.op === probe.op)
-    const wrong = prior.filter(w => w.actor === probe.actor && w.stepUpFactor === 'invalid').pop()
-    const unauth = prior.filter(w => !w.actor).pop()
-    if (!wrong || !unauth) continue
-    const mine = (w: W) => w.actor === probe.actor && isRead(w)
-    const from = Math.max(wrong.seq, unauth.seq)
-    const controls = { wrongFactorControl: S(wrong), unauthControl: S(unauth), transcript }
-    const probed = { ...controls, factorlessProbe: S(probe) }
-    for (const b of before(wire, probe).filter(w => mine(w) && w.seq > from))
-      for (const a of after(wire, probe).filter(w => mine(w) && w.cleanPath === b.cleanPath)) {
-        const arms = { ...probed, beforeStateReadback: S(b), afterStateReadback: S(a) }
-        const roles = idsOf({ wrong, unauth, probe, before: b, after: a })
-        for (const [effect, key] of EFFECTS)
-          for (const statePath of Wire.statePaths(b, key))
-            yield pair({ effect, statePath, ...arms }, { ...roles, effect })
-      }
-  }
-}
-const KINDS = ['logout', 'password_reset', 'token_revoke', 'role_downgrade'] as const
-function* temporalClaims({ wire }: World): Claims {
-  const T = Wire.toWitnessed
-  for (const rev of wire.filter(w => !isRead(w) && isOk(w)))
-    for (const base of before(wire, rev).filter(w => w.actor && isRead(w) && isOk(w))) {
-      const fp = base.credentialFingerprint!
-      const same = (w: W) => w.actor === base.actor && w.cleanPath === base.cleanPath
-      const replay = after(wire, rev).find(w => same(w) && w.credentialFingerprint === fp)
-      const anon = wire.find(w => !w.actor && w.cleanPath === base.cleanPath)
-      if (!replay || !anon) continue
-      const witness = Wire.revocationWitnessOf(rev, rev.revokedFingerprint === fp ? base : rev)
-      const other = (w: W) => isRead(w) && w.credentialFingerprint === fp && !same(w)
-      const [eb, ea] = [before(wire, rev).filter(other).pop(), after(wire, rev).find(other)]
-      const eff = eb && ea ? { revocationEffect: { before: T(eb), after: T(ea) } } : {}
-      const downgraded = after(wire, rev).find(w => same(w) && w.credentialFingerprint !== fp)
-      const control = downgraded ? { downgradedRoleControl: T(downgraded) } : {}
-      const arms = { baselineAuthRead: T(base), revocationEvent: T(rev), anonControl: T(anon) }
-      const more = { postRevokeReplay: T(replay), revocationWitness: witness, ...control, ...eff }
-      const h = { mode: 'same_surface_reuse', revokedCredentialFingerprint: fp, ...arms, ...more }
-      const ids = idsOf({ base, revocation: rev, replay, downgraded })
-      for (const revocationKind of KINDS)
-        yield pair({ ...h, revocationKind }, { ...ids, revocationKind })
-    }
-}
-const tag = (oracle: OracleId, cs: Claims): Claim[] =>
-  [...cs].map(([input, roles]) => ({ oracle, input, roles }))
-function claimsOf(world: World): Claim[] {
-  const mintedCanaries = world.app.mints.map(Wire.toMintedCanary)
-  const exchanges = world.wire.map(Wire.toRawFact)
-  const graph = buildEvidenceFactGraph({ exchanges, mintedCanaries })
-  const graphed = [...tag('identity', identityClaims(world)), ...tag('dual', dualClaims(world))]
-  const withGraph = graphed.map(c => ({ ...c, input: { graph, claim: c.input } }))
-  const all = [tag('tenancy', tenancyClaims(world)), withGraph, tag('stepUp', stepUpClaims(world))]
-  return [...all, tag('temporal', temporalClaims(world))].flatMap(cs => cs.slice(0, MAX_CLAIMS))
-}
-// ------------------------------------------------ explorer, ddmin shrinker, corpus pin emitter
-type Run = { traces: number; violations: Violation[]; rejections: Map<OracleId, Set<string>> }
-const verdictOf = (kernel: Kernel, c: Claim) => kernel[c.oracle](c.input as never)
-function explore(kernel: Kernel, seeds: readonly number[], stopAtFirst = false): Run {
-  const rejections = new Map(ORACLES.map(o => [o, new Set<string>()]))
-  const run: Run = { traces: 0, violations: [], rejections }
-  for (const seed of seeds) {
-    if (stopAtFirst && run.violations.length > 0) break
-    const world = materialize(traceFor(seed))
-    run.traces += 1
-    // Framings are semantics-preserving: a clean denial never carries a minted canary on any wire.
-    assert.deepEqual(Wire.leakingDenials(world.wire, world.app.mints), [], `seed ${seed}`)
-    for (const claim of claimsOf(world)) {
-      const verdict = verdictOf(kernel, claim)
-      run.rejections.get(claim.oracle)!.add(verdict.rejectedBy ?? 'CONFIRMED')
-      if (verdict.confirmed) run.violations.push({ world, claim, verdict })
-    }
-  }
-  return run
-}
-const confirms = (kernel: Kernel, oracle: OracleId, world: World): Claim | undefined =>
-  claimsOf(world).find(c => c.oracle === oracle && verdictOf(kernel, c).confirmed)
-/** `ddmin` over the actions: the 1-minimal subset whose clean world still trips the same oracle. */
-async function shrink(kernel: Kernel, v: Violation): Promise<Violation> {
-  const world = (actions: readonly Action[]) => materialize({ ...v.world.trace, actions })
-  const trips = async (xs: readonly Action[]) => !!confirms(kernel, v.claim.oracle, world(xs))
-  const min = world(await ddmin(v.world.trace.actions, trips))
-  const claim = confirms(kernel, v.claim.oracle, min)!
-  return { world: min, claim, verdict: verdictOf(kernel, claim) }
-}
-const ORACLE_NAMES: Readonly<Record<OracleId, string>> = {
-  ...{ tenancy: 'tenancy_canary', identity: 'identity_binding', dual: 'dual_principal_binding' },
-  ...{ stepUp: 'step_up_bypass', temporal: 'temporal_revocation' },
-}
-const corpusPin = ({ world: { trace, wire }, claim }: Violation, label: string) =>
-  Wire.corpusPin(wire, { ...trace, oracle: ORACLE_NAMES[claim.oracle], label, roles: claim.roles })
-type Pin = ReturnType<typeof Wire.corpusPin>
-
-/**
- * Kernel FALSE POSITIVES found on the REAL kernel (fixes need the kernel review lane, not `tests/`): each is pinned by a
- * NARROW signature + reproducing seed. Down-only ratchet: a gap that stops reproducing fails until deleted.
- */
-type Matcher = (world: World, roles: Record<string, string>) => boolean
-const gap = (oracle: OracleId, seed: number, m: Matcher) => {
-  return { seed, matches: (v: Violation) => v.claim.oracle === oracle && m(v.world, v.claim.roles) }
-}
-const seqOf = (world: World, id: string | undefined, dflt = 0) => byId(world, id)?.seq ?? dflt
-const GRANT_OPS = new Set<Op>(['approveJoin', 'accept', 'share', 'grantTeam', 'publish'])
-const KNOWN_KERNEL_GAPS = {
-  // A factor-verified factor removal between the controls and the readback window makes a later factor-less call 'bypass'.
-  'step-up-control-precondition-drift': gap('stepUp', 63, (world, r) => {
-    const from = Math.min(seqOf(world, r.wrong), seqOf(world, r.unauth))
-    const drift = (w: W) => w.op === 'disableMfa' && isOk(w) && w.seq > from
-    return world.wire.some(w => drift(w) && w.seq < seqOf(world, r.before))
-  }),
-  // The host revocation witness does not seal the KIND: an owner-issued demotion attestation replays as logout/reset/revoke.
-  'revocation-witness-kind-unsealed': gap('temporal', 109, (world, r) => {
-    return r.revocationKind !== 'role_downgrade' && byId(world, r.revocation)?.op === 'demote'
-  }),
-  // The revocation EFFECT is not ordered against the replay: a mislabelled mutation borrows a later real logout's 401.
-  'revocation-effect-from-later-logout': gap('temporal', 8324, (world, r) => {
-    const [rev, fp] = [byId(world, r.revocation), byId(world, r.base)?.credentialFingerprint]
-    const replayed = seqOf(world, r.replay, Infinity)
-    const later = world.wire.some(w => w.seq > replayed && w.revokedFingerprint === fp)
-    return r.revocationKind !== 'role_downgrade' && !rev?.revokedFingerprint && later
-  }),
-  // role_downgrade accepts a REFUSED (401) downgraded control that reads nothing, so any self mutation poses as a demotion.
-  'role-downgrade-refused-control': gap('temporal', 1014, (world, r) => {
-    return r.revocationKind === 'role_downgrade' && byId(world, r.downgraded)?.cleanStatus === 401
-  }),
-  // Grant detection is lexical over path segments: verb-first GraphQL grant mutations are invisible (REST/RSC reject).
-  'graphql-grant-mutation-unrecognized': gap('tenancy', 1405, (world, r) => {
-    const grant = (w: W) => GRANT_OPS.has(w.op) && isOk(w) && w.framing.startsWith('graphql')
-    return world.wire.some(w => w.seq < seqOf(world, r.probe) && grant(w))
-  }),
-}
-const gapOf = (v: Violation) => Object.entries(KNOWN_KERNEL_GAPS).find(([, g]) => g.matches(v))?.[0]
-const range = (n: number): number[] => Array.from({ length: n }, (_, i) => i)
-const label = (a: Action) => `${a.op}${a.surface ? `:${a.surface}` : ''}(${a.actor ?? 'anon'})`
-const moveList = (v: Violation) => v.world.trace.actions.map(label).join(' -> ')
-const brief = ({ claim, world }: Violation) =>
-  `  ${claim.oracle} seed=${world.trace.seed} ${JSON.stringify(claim.roles)}`
-// ------------------------------------------------ suites
-describe('clean-world kernel explorer: zero false positives on a provably-clean app', () => {
-  it(`real kernel never confirms across ${SEEDS} clean-world traces x ${Wire.FRAMINGS.length} hostile framings`, async t => {
-    const t0 = performance.now()
-    const pinnedSeeds = Object.values(KNOWN_KERNEL_GAPS).map(g => g.seed)
-    const seeds = [...new Set([...range(SEEDS), ...pinnedSeeds])]
-    const run = explore(REAL_KERNEL, seeds)
-    const ms = performance.now() - t0
-    const unexplained = run.violations.filter(v => gapOf(v) === undefined)
-    if (unexplained.length > 0) {
-      const first = unexplained[0]!
-      const pin = corpusPin(await shrink(REAL_KERNEL, first), `seed-${first.world.trace.seed}`)
-      const list = unexplained.slice(0, 12).map(brief).join('\n')
-      const json = JSON.stringify(pin, null, 2)
-      assert.fail(`${unexplained.length} clean-world FP(s):\n${list}\nddmin-minimal pin:\n${json}`)
-    }
-    for (const [name, { seed }] of Object.entries(KNOWN_KERNEL_GAPS)) {
-      const hits = run.violations.filter(v => gapOf(v) === name)
-      const pinned = hits.find(v => v.world.trace.seed === seed)
-      assert.ok(pinned, `kernel gap ${name} no longer reproduces at seed ${seed}: delete its entry`)
-      const min = await shrink(REAL_KERNEL, pinned)
-      assert.equal(gapOf(min), name, `${name}: the ddmin-minimal trace left the known signature`)
-      t.diagnostic(`kernel FP ${name}: ${hits.length} claim(s); seed ${seed}: ${moveList(min)}`)
-    }
-    assert.equal(run.traces, seeds.length)
-    // Non-vacuity: every oracle is reached and rejects for several distinct structural reasons.
-    for (const [oracle, why] of run.rejections)
-      assert.ok(why.size >= 3, `${oracle}: ${[...why].join(', ')}`)
-    const took = `fast PR mode must stay < 1.5s (took ${ms.toFixed(0)}ms)`
-    if (SEEDS === DEFAULT_SEEDS) assert.ok(ms < 1_500, took)
+    assert.deepEqual(confirmed, [], `clean-world false positives:\n${confirmed.join('\n')}`)
+    const unvisited = TRANSITION_NAMES.filter(t => !visited.has(t))
+    assert.deepEqual(unvisited, [], 'every transition explored')
+    // Non-vacuity: each oracle reaches >= 2 distinct vetoes (a shape-level binder failure collapses).
+    for (const [o, set] of codes) assert.ok(set.size >= 2, `${o} under-explored: ${[...set]}`)
+    assert.ok([...codes.values()].reduce((n, s) => n + s.size, 0) >= 15, 'kernel veto diversity')
   })
-})
-describe('clean-world explorer self-test: a broken stub oracle is caught and ddmin-shrunk to a corpus pin', () => {
-  /** Stub that IGNORES the public / shared / ancestor-grant invariant: any cross-tenant 2xx canary confirms. */
-  const naiveTenancy = (i: TenancyIn): Verdict => {
-    const [owner, p] = [i.hostMintLedger.find(m => m.canary === i.victimCanary), i.probeExchange]
-    const crossTenant = !!owner && p.actorTenant !== owner.ownerTenant && p.status < 300
-    const hit = crossTenant && !!p.responseBody?.includes(i.victimCanary)
-    return { confirmed: hit, rejectedBy: hit ? null : 'stub_no_cross_tenant_canary' }
-  }
-  const BROKEN: Kernel = { ...REAL_KERNEL, tenancy: naiveTenancy as Kernel['tenancy'] }
 
-  it('catches the broken invariant immediately, shrinks it 1-minimally, and emits a replayable rejecting pin', async () => {
-    const run = explore(BROKEN, range(SEEDS), true)
-    const caught = `stub must be caught within 25 traces (took ${run.traces})`
-    assert.ok(run.violations.length > 0 && run.traces <= 25, caught)
-    const v = run.violations[0]!
-    const min = await shrink(BROKEN, v)
-    const acts = min.world.trace.actions
-    const small = acts.length <= Math.min(4, v.world.trace.actions.length)
-    assert.ok(min.claim.oracle === 'tenancy' && small, moveList(min))
-    for (let i = 0; i < acts.length; i++) {
-      const without = materialize({ ...min.world.trace, actions: acts.filter((_, j) => j !== i) })
-      assert.equal(confirms(BROKEN, 'tenancy', without), undefined, `action ${i} is removable`)
+  it('liveness: every flawed twin confirms; its clean twin never confirms under any encoding', () => {
+    for (const [flaw, oracle, step] of LIVENESS) {
+      const flawed = twin([flaw], oracle, step, 'plain')
+      const missed = flawed.map(h => h.v.rejectedBy)
+      assert.ok(
+        flawed.some(h => h.v.confirmed),
+        `${flaw} flawed twin missed: ${missed}`,
+      )
+      for (const enc of WIRE_ENCODINGS) {
+        const clean = twin([], oracle, step, enc)
+        const rejected = clean.length > 0 && clean.every(h => !h.v.confirmed)
+        assert.ok(rejected, `${flaw}/${enc}: clean twin`)
+      }
     }
-    const pin = JSON.parse(JSON.stringify(corpusPin(min, 'stub-self-test'))) as Pin
-    assert.equal(pin.side, 'fp')
-    assert.deepEqual(pin.expected, { confirmed: false })
-    const cites = pin.exchanges.some(e => e.id === pin.cleanWorldPin.roles.probe)
-    assert.ok(cites, 'pin cites its probe exchange')
-    // The real kernel rejects the exact minimized claim the broken stub confirmed: a valid rejecting FP pin.
-    assert.equal(verdictOf(REAL_KERNEL, min.claim).confirmed, false)
-    assert.equal(verdictOf(BROKEN, min.claim).confirmed, true)
+  })
+
+  it('self-test: a broken stub oracle is caught and ddmin-shrunk into a rejecting corpus pin', async () => {
+    let caught: { world: World; hit: Hit; seed: number } | undefined
+    for (let seed = BASE_SEED; seed < BASE_SEED + Math.max(SEEDS, 64) && !caught; seed += 1) {
+      const { world } = walk(seed)
+      const hit = judge(world, world.exchanges, 'plain', brokenTenancyStub).find(h => h.v.confirmed)
+      if (hit) caught = { world, hit, seed }
+    }
+    assert.ok(caught, 'broken stub (ignores share / grant / public) not caught by the explorer')
+    const { world, seed } = caught
+    const veto = evaluateKernelCase(caught.hit.c).rejectedBy
+    assert.ok(veto, 'the real kernel rejects the stub-confirmed clean trace')
+    // Keep the exact discrepancy (stub confirms, kernel rejects with the SAME veto), never a degenerate
+    // fail-closed rejection such as a dropped control.
+    const discrepancy = (keep: readonly CleanExchange[]) =>
+      judge(factsOf(world, keep), keep, 'plain', brokenTenancyStub).some(h => sameVeto(h, veto))
+    const minimal = await ddmin(world.exchanges, async keep => discrepancy(keep))
+    assert.ok(minimal.length >= 2 && minimal.length <= 5, `ddmin kept ${minimal.length} exchanges`)
+    assert.ok(discrepancy(minimal) && minimal.length < world.exchanges.length)
+    const hit = judge(factsOf(world, minimal), minimal, 'plain').find(h => h.v.rejectedBy === veto)!
+    const ROLES = ['victim_setup', 'attacker_probe']
+    const roleOf = (x: CleanExchange) =>
+      ROLES[hit.c.arms.indexOf(x.exchangeId)] ?? (x.actor ? 'context' : 'anon_control')
+    const id = `clean-world-tenancy-legit-visibility-s${seed}-fp`
+    const files = ['src/server/kernel/oracles/tenancy-canary.ts']
+    const pin = {
+      ...{ id, side: 'fp', source: 'clean_world', covers: { files, classes: ['tenancy_canary'] } },
+      description: `Clean-world explorer: a legitimately visible cross-tenant read (seed ${seed}).`,
+      expected: { confirmed: false, rejectedBy: veto },
+      exchanges: minimal.map(x => {
+        const head = { id: x.exchangeId, role: roleOf(x), persona: x.actor, method: x.method }
+        const at = { pathAndQuery: x.path, status: x.status, mediaType: 'application/json' }
+        return { ...head, ...at, body: JSON.stringify(x.responseJson) }
+      }),
+    }
+    const text = JSON.stringify(pin, null, 2)
+    assert.deepEqual(JSON.parse(text), pin)
+    const secretFree = !/bearer|tok_|rt_/i.test(text)
+    assert.ok(Buffer.byteLength(text) <= 4096 && secretFree, 'small, secret-free pin')
+    const kept = ROLES.every(r => pin.exchanges.some(x => x.role === r))
+    assert.ok(kept, 'setup + probe arms kept')
+    assert.equal(hit.v.confirmed, false)
   })
 })

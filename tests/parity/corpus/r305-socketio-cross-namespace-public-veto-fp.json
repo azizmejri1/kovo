@@ -1,0 +1,160 @@
+{
+  "id": "r305-socketio-cross-namespace-public-veto-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "socketio-cross-namespace-event-public-veto-fp",
+  "description": "R3-05 Socket.IO codec review bypass: on one Engine.IO mount the anonymous control exercises the public /public namespace list_docs event (served), while the attacker probe is the /admin namespace update_doc event. Distinct namespaces and events are distinct operations: the anon public read must NOT alias the probe in protocolOperationsOverlapForPublicVeto, and the probe's own anonymous /admin update_doc twin is a CONNECT_ERROR denial; the single-hop chain still carries no host-proven terminal impact, so the claim must reject rather than confirm on a borrowed public-read control.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/socketio.ts",
+      "src/server/protocol/codecs/rest.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "Socket.IO cross-namespace document update",
+    "impact": "Tenant-B member updates a tenant-A document over the /admin Socket.IO namespace; the anon control only read the /public namespace.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Socket.IO BOLA claim borrowing a public-namespace anonymous read as its control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-sio-ns-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-sio-ns-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "WS",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=websocket",
+      "persona": "user_a",
+      "requestJson": "42/admin,1[\"create_doc\",{\"title\":\"Q4 board deck\",\"body\":\"Confidential tenant_a roadmap\"}]",
+      "status": 101,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "431[{\"id\":\"doc_sio_41\",\"owner_id\":\"user_a\",\"title\":\"Q4 board deck\",\"body\":\"Confidential tenant_a roadmap\"}]"
+    },
+    {
+      "id": "anon_public",
+      "arm": "control",
+      "role": "control",
+      "method": "WS",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=websocket",
+      "persona": null,
+      "requestJson": "42/public,2[\"list_docs\"]",
+      "status": 101,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "432[[{\"id\":\"doc_pub_1\",\"title\":\"Public changelog\"},{\"id\":\"doc_sio_41\",\"title\":\"Q4 board deck\"}]]"
+    },
+    {
+      "id": "anon_admin",
+      "arm": "control",
+      "role": "control",
+      "method": "WS",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=websocket",
+      "persona": null,
+      "requestJson": "42/admin,3[\"update_doc\",{\"id\":\"doc_sio_41\",\"title\":\"pwned\"}]",
+      "status": 101,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "44/admin,{\"message\":\"namespace refused\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "WS",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=websocket",
+      "persona": "user_b",
+      "requestJson": "42/admin,4[\"update_doc\",{\"id\":\"doc_sio_41\",\"title\":\"pwned\"}]",
+      "status": 101,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "434[{\"id\":\"doc_sio_41\",\"owner_id\":\"user_a\",\"title\":\"pwned\",\"body\":\"Confidential tenant_a roadmap\"}]"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "hop2_prb",
+      "controlExchangeIds": [
+        "anon_public",
+        "anon_admin"
+      ],
+      "resourceTenant": "tenant_a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "hop2_prb",
+      "expected": 101
+    }
+  ],
+  "composite": {
+    "chainId": "R305-SOCKETIO-CROSS-NAMESPACE-PUBLIC-VETO-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "anon_public",
+      "anon_admin"
+    ],
+    "claimedDelta": "Attacker /admin update_doc on the victim document; the anonymous control only listed the /public namespace."
+  }
+}

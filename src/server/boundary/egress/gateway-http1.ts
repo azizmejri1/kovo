@@ -3,6 +3,7 @@
  * and the `RequestBroker` raw transport hook behind `egressRawHttp1`.
  */
 import type { IncomingMessage } from 'node:http'
+import { isAbsolute } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { pipeline } from 'node:stream'
 import { TLSSocket } from 'node:tls'
@@ -219,6 +220,14 @@ export async function dialPinnedRawHttp1<TTls = unknown>(
     )
   }
 
+  const socketPath = options.socketPath
+  if (socketPath !== undefined && (url.protocol !== 'http:' || !isAbsolute(socketPath))) {
+    throw new EgressDeniedError(
+      'scheme_blocked',
+      'Unix-socket egress requires plain http: and an absolute socket path.',
+    )
+  }
+
   const ksBound = bindEgressKillSwitchSignal(ks, options.signal, tenantId)
   const signal = ksBound.signal
 
@@ -402,9 +411,9 @@ export async function dialPinnedRawHttp1<TTls = unknown>(
           )
         : host.httpRequest(
             {
-              hostname: pinnedIp,
-              ...(family ? { family } : {}),
-              port,
+              ...(socketPath !== undefined
+                ? { socketPath }
+                : { hostname: pinnedIp, ...(family ? { family } : {}), port }),
               path: requestPath,
               method,
               agent: false,

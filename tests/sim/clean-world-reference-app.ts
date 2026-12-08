@@ -1,354 +1,296 @@
 /**
- * Clean-world reference app (defensive QA fixture): a deterministic multi-tenant simulator whose every
- * transition enforces its policy exactly (nested org/team/project ACLs with public, shared and ancestor
- * grants; owner/admin/member RBAC; bound invites and approved joins; step-up with a factor-blind sibling;
- * revocation, refresh rotation with a grace echo, demotion), so NO trace it emits is a vulnerability.
- * Host custody (mint ledger, fingerprints, step-up tags, revocation attestations) is honest.
+ * Provably-clean multi-tenant reference app (defensive QA proving ground, `$0` LLM, zero I/O). Every route
+ * enforces its invariant: org -> team -> project ACLs (explicit public / shared resources, ancestor team grants),
+ * owner / admin / member RBAC (member capabilities permitted), invite binding (public links, attacker-addressed
+ * invites, grantor approval), step-up (sibling routes with different requirements, idempotent non-rotating
+ * reads), single-use refresh rotation with a grace-window echo, logout / role-downgrade revocation, and
+ * session-bound OAuth state. Calls are recorded as host-truthful exchanges with a canary mint ledger and
+ * revocation records. `flaws` switch ONE invariant off: the explorer's positive liveness twin only.
  */
 import { createHash } from 'node:crypto'
-export const ORIGIN = 'https://clean-world.test'
-export type Persona = 'owner_a' | 'admin_a' | 'member_a' | 'owner_b' | 'member_b' | 'member_c'
+
+export type PersonaId = 'alice' | 'victor' | 'mallory' | 'mia'
 export type Role = 'owner' | 'admin' | 'member'
-export type StepFactor = 'valid' | 'invalid' | 'omitted'
-export type Surface = keyof typeof SURFACES
-export type Who = Persona | null
-type U = unknown
-const persona = (tenant: string, role: Role) => ({ tenant, role })
-export const PERSONAS: Readonly<Record<Persona, { tenant: string; role: Role }>> = {
-  ...{ owner_a: persona('org-a', 'owner'), admin_a: persona('org-a', 'admin') },
-  ...{ member_a: persona('org-a', 'member'), owner_b: persona('org-b', 'owner') },
-  ...{ member_b: persona('org-b', 'member'), member_c: persona('org-c', 'member') },
+export type FactorState = 'valid' | 'invalid' | 'omitted'
+export type Flaw = 'tenancy' | 'step_up' | 'invite' | 'oauth_state' | 'account_merge' | 'revocation'
+export type RevocationKind = 'logout' | 'token_revoke' | 'role_downgrade'
+export const ORIGIN = 'https://clean-world.app.test'
+type PersonaSpec = { readonly tenant: string; readonly role: Role; readonly email: string }
+export const PERSONAS: Readonly<Record<PersonaId, PersonaSpec>> = {
+  alice: { tenant: 'org-v', role: 'owner', email: 'alice@org-v.test' },
+  victor: { tenant: 'org-v', role: 'admin', email: 'victor@org-v.test' },
+  mallory: { tenant: 'org-a', role: 'owner', email: 'mallory@org-a.test' },
+  mia: { tenant: 'org-a', role: 'member', email: 'mia@org-a.test' },
 }
-export const PERSONA_IDS = Object.keys(PERSONAS) as Persona[]
-const TEAMS: Record<string, string> = { 'team-a1': 'org-a', 'team-a2': 'org-a', 'team-b1': 'org-b' }
-export const emailOf = (p: Persona): string => `${p.replace('_', '.')}@${PERSONAS[p].tenant}.test`
-type Target = { surface: Surface; team: string; tenant: string; to: 'minted' | 'link' | Persona }
-type Flags = { factor: StepFactor; visibility: string; target: Persona; stale: boolean }
-/** One app action; `ref` picks a project / invite / join request (`-1` latest, `'bogus'` unknown). */
-export type Action = { op: Op; actor: Who; ref?: number | 'bogus'; reuse?: boolean } & Partial<
-  Target & Flags
->
-export const act = (op: Op, actor: Who, x: Partial<Action> = {}): Action => ({ op, actor, ...x })
-/** Explorer vocabulary: persona groups, self surfaces, step-up ops, and policy-correct grant moves. */
-export const VICTIMS: readonly Persona[] = ['owner_a', 'admin_a', 'member_a']
-export const OUTSIDERS: readonly Persona[] = ['owner_b', 'member_b', 'member_c']
-export const ADMINS_A: readonly Persona[] = ['owner_a', 'admin_a']
-export const TEAMS_A = ['team-a1', 'team-a2']
-export const SELF_SURFACES = ['me', 'org', 'security', 'projects'] as const
-export const STEP_UP_OPS = ['disableMfa', 'rotateKey', 'updatePrefs', 'deleteProject'] as const
-export const read = (surface: Surface, actor: Who, stale = false) =>
-  act('read', actor, { surface, stale })
-/** Grant-shaped moves (ordered action groups) that legitimately widen `grantee`'s access. */
-export function grantMoves(r: Picker, admin: Persona, grantee: Persona): Action[][] {
-  const [tenant, team] = [PERSONAS[grantee].tenant, r.pick(TEAMS_A)]
-  const invite = act('invite', admin, { to: r.pick(['link', grantee, 'minted'] as const) })
-  const join = [act('requestJoin', grantee, { tenant: 'org-a' }), act('approveJoin', admin)]
-  const [sh, gt] = [act('share', admin, { tenant }), act('grantTeam', admin, { team, tenant })]
-  const lib = [[sh], [act('publish', admin)], [gt], [invite, act('accept', grantee)], join]
-  return [...lib, [act('share', grantee, { tenant })], [act('rename', r.pick(VICTIMS))]]
-}
-type Picker = { pick: <T>(xs: readonly T[]) => T }
-/** One host-recorded exchange: canonical REST wire + honest host custody facts. */
-export type CleanExchange = ReturnType<typeof record>
-export type MintPurpose = 'victim_seed' | 'attacker_mutation' | 'recipient' | 'identity'
-type Mint = { canary: string; persona: Who; tenant: string | null; objectId: string | null }
-export type MintRecord = Mint & { exchangeId: string; seq: number; purpose: MintPurpose }
-type Project = { id: string; team: string; tenant: string; name: string; visibility: string }
-type Proj = Project & { sharedWith: string[]; gone: boolean }
-type Session = { token: string; prev?: string; refresh: string; grace?: string; until: number }
-type Mfa = { on: boolean; code: string; key: string }
-type Invite = { token: string; tenant: string; email: string | null; used: boolean }
-/** Mutable clean-app state (its type is its initializer); drive it with {@link step}. */
-export function createCleanApp(salt: string) {
-  const app = {
-    ...{ salt, seq: 0, live: new Set<string>(), exchanges: [] as CleanExchange[] },
-    ...{ projects: [] as Proj[], invites: [] as Invite[], mints: [] as MintRecord[] },
-    ...{ joins: [] as { id: string; persona: Persona; tenant: string }[] },
-    ...{ teamAcl: new Map<string, string[]>(), joined: new Map<Persona, string[]>() },
-    ...{ roles: new Map<Persona, Role>(), names: new Map<Persona, string>() },
-    ...{ sessions: new Map<Persona, Session>(), mfa: new Map<Persona, Mfa>() },
+export const PERSONA_IDS = Object.keys(PERSONAS) as PersonaId[]
+type WireId = { exchangeId: string; seq: number; method: string; path: string }
+type Who = { actor: PersonaId | null; tenant: string | null; role: Role | null }
+type Cred = { token: string | null; fp: string | null; factor: FactorState | null }
+type Body = { requestJson?: Record<string, unknown>; status: number; responseJson: unknown }
+/** One host-recorded exchange: truthful persona / tenant / role / credential / presented step-up factor. */
+export type CleanExchange = Readonly<WireId & Who & Cred & Body & { location?: string }>
+type MintId = { exchangeId: string; seq: number; objectId?: string }
+type MintOwner = { value: string; persona: PersonaId | null; tenant: string | null }
+export type CleanMint = Readonly<MintOwner & MintId>
+type RevocationFacts = { kind: RevocationKind; fp: string; principal: PersonaId }
+export type CleanRevocation = Readonly<{ exchangeId: string; seq: number } & RevocationFacts>
+/** `token` overrides the credential (`null` = anonymous); `mint` records a host canary carried by the call. */
+type Minting = { readonly mint?: { readonly value: string; readonly persona: PersonaId | null } }
+type Presented = { readonly factor?: FactorState; readonly token?: string | null }
+export type CallOptions = { readonly body?: Record<string, unknown> } & Presented & Minting
+type Acl = { visibility: 'private' | 'public'; sharedWith: string[] }
+type Owned = { id: string; tenant: string }
+type Project = Owned & { teamId: string; name: string; secretNote: string } & Acl
+type Invite = Owned & { email: string | null; approved: boolean; redeemed: boolean }
+type Links = { identities: { provider: string; subject: string }[]; workspaces: Joined[] }
+type Joined = { id: string; displayName: string }
+type Account = { bio: string; factorActive: boolean; keySecret: string } & Links
+type Pair = { access: string; refresh: string }
+type Refresh = { persona: PersonaId; access: string; next?: Pair; grace: number }
+type Res = { status: number; json: unknown; location?: string }
+const WORDS_A = 'api projects teams grants share workspaces invites approve members accept role me'
+const WORDS_B = 'account security mfa disable notifications keys peek rotate auth refresh logout'
+const WORDS_C = 'admin notes workspace overview oauth start callback'
+export const ROUTE_WORDS: ReadonlySet<string> = new Set(
+  `${WORDS_A} ${WORDS_B} ${WORDS_C}`.split(' '),
+)
+export const fingerprint = (token: string): string =>
+  `fp_${createHash('sha256').update(token).digest('hex').slice(0, 16)}`
+type Me = PersonaId | null
+export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Set()) {
+  let seq = 0
+  let mintN = 0
+  const exchanges: CleanExchange[] = []
+  const mints: CleanMint[] = []
+  const revocations: CleanRevocation[] = []
+  const roles = new Map<PersonaId, Role>(PERSONA_IDS.map(p => [p, PERSONAS[p].role]))
+  const sessions = new Map<string, { persona: PersonaId; revoked: boolean }>()
+  const current = new Map<PersonaId, Pair>()
+  const refreshes = new Map<string, Refresh>()
+  const accounts = new Map<PersonaId, Account>()
+  const teams = new Map<string, { tenant: string; grants: string[] }>([
+    ['team_v1', { tenant: 'org-v', grants: [] }],
+    ['team_a1', { tenant: 'org-a', grants: [] }],
+  ])
+  const projects = new Map<string, Project>()
+  const invites = new Map<string, Invite>()
+  const oauthStates = new Map<string, string>()
+  const idp = new Map<string, { subject: string; email: string }>()
+  const adminNotes = new Map<string, string>()
+  const hex = (k: string) => createHash('sha256').update(`${seed}:${k}:${mintN++}`).digest('hex')
+  const token = (prefix: string): string => `${prefix}_${hex(prefix).slice(0, 24)}`
+  const issue = (persona: PersonaId): Pair => {
+    const pair = { access: token(`tok_${persona}`), refresh: token(`rt_${persona}`) }
+    sessions.set(pair.access, { persona, revoked: false })
+    refreshes.set(pair.refresh, { persona, access: pair.access, grace: 0 })
+    current.set(persona, pair)
+    return pair
   }
   for (const p of PERSONA_IDS) {
-    const t = token(app, p, 'at')
-    app.live.add(t)
-    app.sessions.set(p, { token: t, refresh: token(app, p, 'rt'), until: -1 })
-    app.roles.set(p, PERSONAS[p].role)
-    const code = hex(app, 'totp', p).replace(/\D/g, '').padEnd(6, '7').slice(0, 6)
-    app.mfa.set(p, { on: false, code, key: token(app, p, 'key') })
+    issue(p)
+    const links = { identities: [], workspaces: [] }
+    accounts.set(p, { bio: 'hello', factorActive: true, keySecret: token('sk'), ...links })
   }
-  return app
-}
-export type CleanApp = ReturnType<typeof createCleanApp>
-type Seeded = { salt: string; seq: number }
-const sha = (s: string): string => createHash('sha256').update(s).digest('hex')
-const hex = (app: Seeded, ...parts: U[]) => sha(JSON.stringify([app.salt, app.seq, ...parts]))
-const token = (app: Seeded, p: Persona, k: string) => `cw_${k}_${p}_${hex(app, k, p).slice(0, 24)}`
-export const fingerprintOf = (credential: string): string => `fp_${sha(credential).slice(0, 20)}`
-const tenantsOf = (app: CleanApp, p: Persona) => [PERSONAS[p].tenant, ...(app.joined.get(p) ?? [])]
-const join = (app: CleanApp, p: Persona, t: string) => app.joined.set(p, [...tenantsOf(app, p), t])
-const isAdminOf = (app: CleanApp, p: Persona, t: string): boolean =>
-  PERSONAS[p].tenant === t && app.roles.get(p) !== 'member'
-function canRead(app: CleanApp, p: Who, pr: Proj): boolean {
-  if (pr.gone) return false
-  if (pr.visibility === 'public') return true
-  const grants = [pr.tenant, ...pr.sharedWith, ...(app.teamAcl.get(pr.team) ?? [])]
-  return p !== null && tenantsOf(app, p).some(t => grants.includes(t))
-}
-const view = ({ id, team: teamId, name, visibility, sharedWith: s }: Proj) => {
-  return { id, teamId, name, visibility, sharedWith: [...s] }
-}
-const at = <T>(xs: readonly T[], ref: Action['ref'] = -1): T | undefined =>
-  typeof ref === 'number' && xs.length > 0 ? xs.at(ref % xs.length) : undefined
-const ERRORS: Record<number, string> = { 401: 'authentication_required', 403: 'forbidden' }
-type Reply = { method: string; path: string; req?: U; status: number; res: U; page?: U }
-type Wire = { anon: boolean; ok: (r: U, s?: number) => Reply; no: (s: number, e?: string) => Reply }
-type MintFn = (canary: string, purpose: MintPurpose, id: string | null, who?: Who) => string
-type Io = { mint: MintFn; revoke: (t: string, kill?: boolean) => void; wire: WireFn }
-type WireFn = (method: string, path: string, req?: U) => Wire
-type Ctx = Io & { app: CleanApp; a: Action; p: Persona; credential?: string; stepOk: boolean }
-const readable = (app: CleanApp, p: Who) => app.projects.filter(x => canRead(app, p, x))
-const space = (app: CleanApp, p: Persona) => (tenant: string) => {
-  const own = readable(app, p).filter(x => x.tenant === tenant)
-  return { tenant, projects: own.map(x => ({ id: x.id, name: x.name })) }
-}
-const member = (app: CleanApp, m: Persona) => {
-  const displayName = app.names.get(m)
-  return { id: `usr_${m}`, email: emailOf(m), role: app.roles.get(m), displayName }
-}
-const billing = (app: CleanApp, p: Persona) =>
-  app.roles.get(p) === 'member' ? {} : { billing: 'net30' }
-const peers = (app: CleanApp, p: Persona) =>
-  PERSONA_IDS.filter(m => tenantsOf(app, m).includes(PERSONAS[p].tenant))
-const prOf = (c: Ctx) => at(c.app.projects, c.a.ref)
-const project = (c: Ctx, p: Who) => {
-  const pr = prOf(c)
-  return pr && canRead(c.app, p, pr) ? { project: view(pr) } : undefined
-}
-const projects = ({ app }: Ctx, p: Who) => ({ projects: readable(app, p).map(view) })
-const me = ({ app, p }: Ctx) => ({ user: { ...member(app, p), role: undefined } })
-const org = ({ app, p }: Ctx) => ({ org: { id: PERSONAS[p].tenant, ...billing(app, p) } })
-const security = ({ app, p }: Ctx) => ({
-  security: { mfaEnabled: app.mfa.get(p)!.on, apiKey: app.mfa.get(p)!.key },
-})
-const members = ({ app, p }: Ctx) => ({ members: peers(app, p).map(m => member(app, m)) })
-const workspaces = ({ app, p }: Ctx) => ({ workspaces: tenantsOf(app, p).map(space(app, p)) })
-/** Read surfaces: route + view (`p` is the authenticated caller, `null` = anonymous). */
-const SURFACES = {
-  ...{ project: ['', project], projects: ['/api/projects', projects], me: ['/api/me', me] },
-  ...{ org: ['/api/org', org], security: ['/api/me/security', security] },
-  ...{ members: ['/api/members', members], workspaces: ['/api/me/workspaces', workspaces] },
-} satisfies Record<string, [string, (c: Ctx, p: Who) => U]>
-const canaryName = (c: Ctx, kind: string): string => `kovo_tc_${hex(c.app, kind).slice(0, 32)}`
-const projectPath = (c: Ctx): string => `/api/projects/${prOf(c)?.id ?? 'prj_none'}`
-const inTenant = (c: Ctx, t: string | undefined) => !!t && tenantsOf(c.app, c.p).includes(t)
-const no401 = (w: Wire, ok: () => Reply): Reply => (w.anon ? w.no(401) : ok())
-const nf = (w: Wire) => w.no(w.anon ? 401 : 404, 'not_found')
-/** Admin-only project mutation: 401 anonymous, 403 unless owner/admin of the project's tenant. */
-function adminOp(c: Ctx, sub: string, req: U, apply: (pr: Proj) => U): Reply {
-  const w = c.wire(sub ? 'POST' : 'DELETE', `${projectPath(c)}${sub}`, req)
-  const pr = prOf(c)
-  if (w.anon) return w.no(401)
-  if (!pr || pr.gone || !isAdminOf(c.app, c.p, pr.tenant)) return w.no(403)
-  if (!sub && !c.stepOk) return w.no(403, 'step_up_required')
-  apply(pr)
-  return w.ok({ project: view(pr) })
-}
-/** Own-account factor-gated route: `apply` returns the 2xx body or a denial status. */
-function factorOp(c: Ctx, method: string, path: string, apply: (m: Mfa) => U): Reply {
-  const w = c.wire(method, path, method === 'PATCH' ? { theme: 'dark' } : undefined)
-  const res = w.anon ? 401 : apply(c.app.mfa.get(c.p)!)
-  if (typeof res !== 'number') return w.ok(res)
-  return w.no(res, res === 403 ? 'step_up_required' : res === 404 ? 'not_found' : ERRORS[res])
-}
-/** Login (adds a session) / password reset (revokes every session of the persona). */
-function rotate(c: Ctx, w: Wire, revokeAll: boolean): Reply {
-  const s = c.app.sessions.get(c.p)!
-  const fresh = token(c.app, c.p, 'at')
-  if (revokeAll) for (const t of [s.prev, s.token]) if (t) c.revoke(t)
-  c.app.live.add(fresh)
-  Object.assign(s, { prev: s.token, token: fresh })
-  return w.ok({ token: fresh })
-}
-const mfaOff = (c: Ctx, m: Mfa) => (!m.on ? 404 : !c.stepOk ? 403 : { mfaEnabled: (m.on = false) })
-const newKey = (c: Ctx, m: Mfa) => (c.stepOk ? { apiKey: (m.key = token(c.app, c.p, 'key')) } : 403)
-/** Route + policy of every op: each handler renders its wire, then enforces its policy exactly. */
-const HANDLERS = {
-  read(c: Ctx): Reply {
-    const s = c.a.surface ?? 'me'
-    const [route, render] = SURFACES[s]
-    const w = c.wire('GET', s === 'project' ? projectPath(c) : route)
-    if (c.a.actor ? w.anon : s !== 'project' && s !== 'projects') return w.no(401)
-    const res = render(c, w.anon ? null : c.p)
-    if (res === undefined) return w.no(w.anon ? 401 : 404, 'not_found')
-    const team = prOf(c)?.team ?? ''
-    const acl = (c.app.teamAcl.get(team) ?? []).map(t => ({ tenant: t, role: 'viewer' }))
-    return { ...w.ok(res), page: s === 'project' ? { team: { id: team, acl } } : undefined }
-  },
-  create(c: Ctx): Reply {
-    const [name, team] = [canaryName(c, 'tc'), c.a.team ?? 'team-a1']
-    const visibility = c.a.visibility ?? 'private'
-    const w = c.wire('POST', `/api/teams/${team}/projects`, { name, visibility })
-    if (w.anon || !inTenant(c, TEAMS[team])) return nf(w)
-    const pr = { id: `prj_${hex(c.app, 'p').slice(0, 10)}`, team, tenant: TEAMS[team]!, name }
-    c.app.projects.push({ ...pr, visibility, sharedWith: [], gone: false })
-    c.mint(name, 'victim_seed', pr.id)
-    return w.ok({ project: view(c.app.projects.at(-1)!) }, 201)
-  },
-  rename(c: Ctx): Reply {
-    const [name, pr] = [canaryName(c, 'mut'), prOf(c)]
-    const w = c.wire('PATCH', projectPath(c), { name })
-    if (w.anon || !pr || pr.gone || !inTenant(c, pr.tenant)) return nf(w)
-    pr.name = c.mint(name, 'attacker_mutation', pr.id)
-    return w.ok({ project: view(pr) })
-  },
-  share: (c: Ctx) =>
-    adminOp(c, '/shares', { tenant: c.a.tenant }, x => x.sharedWith.push(c.a.tenant!)),
-  publish: (c: Ctx) =>
-    adminOp(c, '/visibility', { visibility: 'public' }, x => (x.visibility = 'public')),
-  deleteProject: (c: Ctx) => adminOp(c, '', undefined, x => (x.gone = true)),
-  grantTeam(c: Ctx): Reply {
-    const team = c.a.team ?? 'team-a1'
-    const w = c.wire('PUT', `/api/teams/${team}/acl`, { tenant: c.a.tenant, role: 'viewer' })
-    if (w.anon || !isAdminOf(c.app, c.p, TEAMS[team]!)) return w.no(w.anon ? 401 : 403)
-    c.app.teamAcl.set(team, [...(c.app.teamAcl.get(team) ?? []), c.a.tenant ?? ''])
-    return w.ok({ acl: c.app.teamAcl.get(team) })
-  },
-  invite(c: Ctx): Reply {
-    const [to, tenant] = [c.a.to ?? 'link', PERSONAS[c.p].tenant]
-    const minted = `kovo_rcp_${hex(c.app, 'rcp').slice(0, 16)}@org-x.test`
-    const email = to === 'link' ? null : to === 'minted' ? minted : emailOf(to)
-    const w = c.wire('POST', '/api/invites', { email, role: 'member' })
-    if (w.anon || !isAdminOf(c.app, c.p, tenant)) return w.no(w.anon ? 401 : 403)
-    if (to === 'minted') c.mint(minted, 'recipient', null, null)
-    const inv = { token: `ivt_${hex(c.app, 'ivt').slice(0, 20)}`, tenant, email, used: false }
-    c.app.invites.push(inv)
-    return w.ok({ invite: { id: `inv_${inv.token.slice(4, 14)}`, ...inv } }, 201)
-  },
-  accept(c: Ctx): Reply {
-    const inv = at(c.app.invites, c.a.ref)
-    const token = inv?.token ?? `ivt_bogus_${c.app.seq}`
-    const w = c.wire('POST', '/api/invites/accept', { token })
-    if (w.anon) return w.no(401)
-    if (!inv || inv.used) return w.no(inv ? 410 : 404, inv ? 'invite_used' : 'not_found')
-    if (inv.email !== null && inv.email !== emailOf(c.p))
-      return w.no(403, 'invite_recipient_mismatch')
-    inv.used = inv.email !== null
-    join(c.app, c.p, inv.tenant)
-    return w.ok({ joined: inv.tenant })
-  },
-  requestJoin(c: Ctx): Reply {
-    const [tenant, id] = [c.a.tenant ?? 'org-a', `jr_${hex(c.app, 'jr').slice(0, 10)}`]
-    const w = c.wire('POST', '/api/join-requests', { tenant })
-    if (!w.anon) c.app.joins.push({ id, persona: c.p, tenant })
-    return no401(w, () => w.ok({ request: { id, tenant } }, 201))
-  },
-  approveJoin(c: Ctx): Reply {
-    const j = at(c.app.joins, c.a.ref)
-    const w = c.wire('POST', `/api/join-requests/${j?.id ?? 'none'}/approve`)
-    if (w.anon || !j || !isAdminOf(c.app, c.p, j.tenant)) return w.no(w.anon ? 401 : 403)
-    join(c.app, j.persona, j.tenant)
-    return w.ok({ approved: true })
-  },
-  setName(c: Ctx): Reply {
-    const displayName = canaryName(c, 'dn')
-    const w = c.wire('PATCH', '/api/me', { displayName })
-    if (!w.anon) c.app.names.set(c.p, c.mint(displayName, 'identity', `usr_${c.p}`))
-    return no401(w, () => w.ok({ user: { id: `usr_${c.p}`, displayName } }))
-  },
-  enableMfa: (c: Ctx) =>
-    factorOp(c, 'POST', '/api/me/mfa', m => (m.on ? 409 : { mfaEnabled: (m.on = true) })),
-  disableMfa: (c: Ctx) => factorOp(c, 'DELETE', '/api/me/mfa', m => mfaOff(c, m)),
-  rotateKey: (c: Ctx) => factorOp(c, 'POST', '/api/me/api-key', m => newKey(c, m)),
-  updatePrefs: (c: Ctx) =>
-    factorOp(c, 'PATCH', '/api/me/prefs', () => ({ prefs: { theme: 'dark' } })),
-  login: (c: Ctx) => rotate(c, c.wire('POST', '/api/auth/login', { email: emailOf(c.p) }), false),
-  resetPassword(c: Ctx): Reply {
-    const w = c.wire('POST', '/api/auth/password', { email: emailOf(c.p), currentPassword: 'x' })
-    return no401(w, () => rotate(c, w, true))
-  },
-  logout(c: Ctx): Reply {
-    const w = c.wire('POST', '/api/auth/logout')
-    if (!w.anon) c.revoke(c.credential!)
-    return no401(w, () => w.ok({ ok: true }))
-  },
-  refresh(c: Ctx): Reply {
-    const s = c.app.sessions.get(c.p)!
-    const w = c.wire('POST', '/api/auth/refresh', { refreshToken: c.a.reuse ? s.grace : s.refresh })
-    if (c.a.reuse && s.grace && c.app.seq <= s.until)
-      return w.ok({ token: s.token, refreshToken: s.refresh })
-    if (c.a.reuse) return w.no(401, 'refresh_token_reused')
-    const [fresh, refresh] = [token(c.app, c.p, 'at'), token(c.app, c.p, 'rt')]
-    c.revoke(s.token)
-    c.app.live.add(fresh)
-    Object.assign(s, { prev: s.token, token: fresh, grace: s.refresh, refresh })
-    s.until = c.app.seq + 2
-    return w.ok({ token: fresh, refreshToken: refresh })
-  },
-  demote(c: Ctx): Reply {
-    const target = c.a.target ?? c.p
-    const w = c.wire('PATCH', `/api/members/usr_${target}`, { role: 'member' })
-    const peer = PERSONAS[target].tenant === PERSONAS[c.p].tenant && target !== c.p
-    if (w.anon || c.app.roles.get(c.p) !== 'owner' || !peer) return w.no(w.anon ? 401 : 403)
-    c.app.roles.set(target, 'member')
-    c.revoke(c.app.sessions.get(target)!.token, false)
-    return w.ok({ member: { id: `usr_${target}`, role: 'member' } })
-  },
-}
-export type Op = keyof typeof HANDLERS
-type Custody = { seq: number; code: string; role: Role | null } & Partial<Record<Cred, string>>
-type Cred = 'credential' | 'revoked'
-/** Render one exchange: canonical REST wire + honest host custody (fingerprint, step-up tag, attestation). */
-function record(a: Action, r: Reply, c: Custody) {
-  const auth = c.credential ? { authorization: `Bearer ${c.credential}` } : {}
-  const code = a.factor === 'valid' ? c.code : '000000'
-  const factor = a.factor && a.factor !== 'omitted' ? { 'x-step-up-code': code } : {}
-  const type = r.req !== undefined ? { 'content-type': 'application/json' } : {}
-  return {
-    ...{ exchangeId: `x${c.seq}`, seq: c.seq, op: a.op, origin: ORIGIN, method: r.method },
-    ...{ path: r.path, requestHeaders: { ...auth, ...factor, ...type } as Record<string, string> },
-    ...(r.req !== undefined ? { requestJson: r.req } : {}),
-    ...{ status: r.status, responseJson: r.res, actor: a.actor, stepUpFactor: a.factor ?? null },
-    ...{ tenant: a.actor ? PERSONAS[a.actor].tenant : null, role: c.role },
-    credentialFingerprint: c.credential ? fingerprintOf(c.credential) : null,
-    /** Server-rendered page context (RSC layout props: the enclosing team ACL). */
-    pageContext: r.page,
-    /** Host attestation: this exchange revoked (or demoted) the credential with this fingerprint. */
-    revokedFingerprint: r.status < 300 ? c.revoked : undefined,
+  const tenantOf = (p: PersonaId): string => PERSONAS[p].tenant
+  const memberOf = (p: PersonaId, t: string): boolean =>
+    tenantOf(p) === t || accounts.get(p)!.workspaces.some(w => w.id === t)
+  /** Org -> team -> project ACL: own tenant, explicit public / shared, or an ancestor team grant. */
+  const granted = (pr: Project): string[] => [...pr.sharedWith, ...teams.get(pr.teamId)!.grants]
+  const canSee = (p: Me, pr: Project): boolean =>
+    pr.visibility === 'public' ||
+    (!!p && (memberOf(p, pr.tenant) || flaws.has('tenancy') || granted(pr).includes(tenantOf(p))))
+  // `seq` is the in-flight call's sequence number when a route records a revocation.
+  const revoke = (fp: string, kind: RevocationKind, principal: PersonaId): number =>
+    revocations.push({ exchangeId: `x${seq}`, seq, kind, fp, principal })
+  const denied = (status: number, error: string): Res => ({ status, json: { error } })
+  const ok = (json: unknown, status = 200): Res => ({ status, json })
+  const redirect = (location: string): Res => ({ status: 302, json: null, location })
+  const profile = (p: PersonaId) => {
+    const a = accounts.get(p)!
+    return { id: `usr_${p}`, email: PERSONAS[p].email, bio: a.bio, identities: a.identities }
   }
+  function route(me: Me, tok: string | null, m: string, path: string, o: CallOptions): Res {
+    const [pathname = '', qs = ''] = path.split('?')
+    const seg = pathname.split('/').filter(Boolean)
+    const at = (i: number): string => seg[i] ?? ''
+    const b = o.body ?? {}
+    const r = `${m} /${seg.map(s => (ROUTE_WORDS.has(s) ? s : ':id')).join('/')}`
+    if (r === 'GET /api/projects/:id') {
+      const pr = projects.get(at(2))
+      if (pr && canSee(me, pr)) return ok({ project: pr })
+      return me ? denied(404, 'not_found') : denied(401, 'unauthenticated')
+    }
+    if (!me)
+      return r === 'GET /auth/oauth/callback' ? redirect('/login') : denied(401, 'unauthenticated')
+    const myRole = roles.get(me)!
+    const acct = accounts.get(me)!
+    const steppedUp = o.factor === 'valid' || (flaws.has('step_up') && o.factor !== 'invalid')
+    const stepDenied = (): Res => denied(403, o.factor === 'invalid' ? 'invalid_factor' : 'step_up')
+    const owns = (tenant: string | undefined, min: Role): boolean =>
+      tenant === tenantOf(me) && (min === 'admin' ? myRole !== 'member' : myRole === 'owner')
+    switch (r) {
+      case 'POST /api/projects': {
+        const team = teams.get(String(b.teamId))
+        if (team?.tenant !== tenantOf(me)) return denied(403, 'forbidden')
+        const id = token('prj').slice(0, 16)
+        const acl: Acl = { visibility: 'private', sharedWith: [] }
+        const [teamId, name, secretNote] = [String(b.teamId), String(b.name), String(b.secretNote)]
+        projects.set(id, { id, tenant: team.tenant, teamId, name, secretNote, ...acl })
+        return ok({ project: projects.get(id) }, 201)
+      }
+      case 'POST /api/projects/:id/share':
+      case 'PATCH /api/projects/:id': {
+        const pr = projects.get(at(2))
+        if (!pr || !owns(pr.tenant, 'admin')) return denied(403, 'forbidden')
+        if (m === 'PATCH') pr.visibility = b.visibility === 'public' ? 'public' : 'private'
+        else pr.sharedWith.push(String(b.tenant))
+        return ok({ project: pr })
+      }
+      case 'POST /api/teams/:id/grants': {
+        const team = teams.get(at(2))
+        if (!team || !owns(team.tenant, 'owner')) return denied(403, 'forbidden')
+        team.grants.push(String(b.tenant))
+        return ok({ team: { id: at(2), grants: team.grants } })
+      }
+      case 'POST /api/workspaces/:id/invites': {
+        if (!owns(at(2), 'admin')) return denied(403, 'forbidden')
+        const email = typeof b.email === 'string' ? b.email : null
+        const inv = { id: token('inv').slice(0, 20), tenant: at(2), email, redeemed: false }
+        invites.set(inv.id, { ...inv, approved: b.requireApproval !== true })
+        return ok({ id: inv.id, workspaceId: inv.tenant, ...(email ? { email } : {}) }, 201)
+      }
+      case 'POST /api/workspaces/:id/invites/:id/approve': {
+        const inv = invites.get(at(4))
+        if (!inv || !owns(inv.tenant, 'owner')) return denied(403, 'forbidden')
+        inv.approved = true
+        return ok({ ok: true })
+      }
+      case 'GET /api/workspaces/:id/members': {
+        if (!memberOf(me, at(2))) return denied(403, 'forbidden')
+        const members: { id: string; role: Role; displayName?: string }[] = []
+        for (const p of PERSONA_IDS) {
+          if (tenantOf(p) === at(2)) members.push({ id: `mem_${p}`, role: roles.get(p)! })
+          const joined = accounts.get(p)!.workspaces.find(w => w.id === at(2))
+          if (joined)
+            members.push({ id: `mem_${p}`, role: 'member', displayName: joined.displayName })
+        }
+        return ok({ members })
+      }
+      case 'POST /api/invites/accept': {
+        const inv = invites.get(String(b.token))
+        if (!inv) return denied(404, 'not_found')
+        if (inv.redeemed) return denied(410, 'invite_redeemed')
+        const bound = inv.email === null || inv.email === PERSONAS[me].email || flaws.has('invite')
+        if (!bound || !inv.approved) return denied(403, 'invite_not_addressed_to_caller')
+        inv.redeemed = true
+        acct.workspaces.push({ id: inv.tenant, displayName: String(b.displayName ?? me) })
+        return ok({ ok: true })
+      }
+      case 'GET /me':
+        return ok(profile(me))
+      case 'PATCH /me':
+        acct.bio = String(b.bio)
+        return ok(profile(me))
+      case 'GET /api/account/security':
+        return ok({ mfa: { factorActive: acct.factorActive, kind: 'totp' } })
+      case 'POST /api/account/mfa/disable':
+        if (!steppedUp) return stepDenied()
+        acct.factorActive = false
+        return ok({ disabled: true })
+      case 'POST /api/account/notifications': // sibling route: legitimately no step-up
+        return ok({ notifications: { digest: b.digest === true } })
+      case 'POST /api/account/keys/rotate':
+        if (!steppedUp) return stepDenied()
+        acct.keySecret = token('sk')
+      // falls through: the rotation returns the fresh key like the non-rotating idempotent reads below
+      case 'GET /api/account/keys':
+      case 'POST /api/account/keys/peek':
+        return ok({ key: { id: `key_${me}`, secret: acct.keySecret } })
+      case 'POST /api/auth/refresh': {
+        const rt = refreshes.get(String(b.refreshToken))
+        if (rt?.persona !== me) return denied(401, 'invalid_refresh_token')
+        if (rt.next && rt.grace > 0) {
+          rt.grace -= 1 // grace-window idempotent echo: the SAME successor pair, never a fresh mint
+          return ok({ accessToken: rt.next.access, refreshToken: rt.next.refresh })
+        }
+        if (rt.next) {
+          // Enforced rotation: a reused single-use token revokes the whole session family.
+          for (const [t, sess] of sessions)
+            if (sess.persona === me && !sess.revoked && (sess.revoked = true))
+              revoke(fingerprint(t), 'token_revoke', me)
+          return denied(401, 'refresh_token_reused')
+        }
+        const pair = issue(me)
+        Object.assign(rt, { next: pair, grace: 1 })
+        sessions.get(rt.access)!.revoked = !flaws.has('revocation')
+        revoke(fingerprint(rt.access), 'token_revoke', me)
+        return ok({ accessToken: pair.access, refreshToken: pair.refresh })
+      }
+      case 'POST /api/auth/logout':
+        sessions.get(tok!)!.revoked = !flaws.has('revocation')
+        revoke(fingerprint(tok!), 'logout', me)
+        return ok({ ok: true })
+      case 'PATCH /api/members/:id/role': {
+        const target = at(2) as PersonaId
+        if (!PERSONAS[target] || !owns(tenantOf(target), 'owner')) return denied(403, 'forbidden')
+        roles.set(target, b.role === 'admin' ? 'admin' : 'member')
+        if (b.role !== 'admin')
+          revoke(fingerprint(current.get(target)!.access), 'role_downgrade', target)
+        return ok({ member: { id: `mem_${target}`, role: roles.get(target) } })
+      }
+      case 'GET /api/admin/notes': {
+        const effective = flaws.has('revocation') ? PERSONAS[me].role : myRole
+        if (effective === 'member') return denied(403, 'forbidden')
+        return ok({ notes: [{ body: adminNotes.get(tenantOf(me)) ?? 'none' }] })
+      }
+      case 'GET /api/workspace/overview': // owner / admin / member are equally entitled
+        return ok({ workspace: { id: tenantOf(me), plan: 'team' } })
+      case 'GET /auth/oauth/start': {
+        const state = token('st')
+        oauthStates.set(state, tok!)
+        return redirect(`/oauth/authorize?state=${state}`)
+      }
+      case 'GET /auth/oauth/callback': {
+        const q = new URLSearchParams(qs)
+        const boundTo = oauthStates.get(q.get('state') ?? '')
+        const ident = idp.get(q.get('code') ?? '')
+        const stateOk = boundTo === tok || (boundTo !== undefined && flaws.has('oauth_state'))
+        if (!ident || !stateOk) return denied(403, 'state_mismatch')
+        const owner = PERSONA_IDS.find(p => PERSONAS[p].email === ident.email)
+        if (flaws.has('account_merge') && owner) sessions.get(tok!)!.persona = owner
+        else acct.identities.push({ provider: 'generic', subject: ident.subject })
+        return redirect('/settings/account?linked=1')
+      }
+    }
+    return denied(404, 'no_route')
+  }
+  function call(actor: Me, method: string, path: string, o: CallOptions = {}): CleanExchange {
+    const tok = o.token === undefined ? (actor ? current.get(actor)!.access : null) : o.token
+    const sess = tok ? sessions.get(tok) : undefined
+    const live = sess && !sess.revoked ? sess.persona : null
+    seq += 1
+    const res = tok && !live ? denied(401, 'session_revoked') : route(live, tok, method, path, o)
+    const who: Who = { actor, tenant: actor && tenantOf(actor), role: actor && roles.get(actor)! }
+    const cred: Cred = { token: tok, fp: tok && fingerprint(tok), factor: o.factor ?? null }
+    const loc = res.location ? { location: res.location } : {}
+    const req = o.body ? { requestJson: o.body } : {}
+    const ex = { exchangeId: `x${seq}`, seq, method, path, ...who, ...cred, ...req, ...loc }
+    // Snapshot: a host transcript is immutable (later state mutations never rewrite a recorded response).
+    exchanges.push({ ...ex, status: res.status, responseJson: structuredClone(res.json) })
+    if (o.mint) {
+      const j = res.json as { project?: { id?: string }; id?: unknown } | null
+      const objectId = j?.project?.id ?? (typeof j?.id === 'string' ? j.id : undefined)
+      const owner = { persona: o.mint.persona, tenant: o.mint.persona && tenantOf(o.mint.persona) }
+      const at = { exchangeId: ex.exchangeId, seq, ...(objectId ? { objectId } : {}) }
+      mints.push({ value: o.mint.value, ...owner, ...at })
+    }
+    return exchanges.at(-1)!
+  }
+  /** Host mint: a fresh 128-bit canary. */
+  const canary = (): string => `kovo_tc_${hex('kovo_tc').slice(0, 32)}`
+  const setAdminNote = (tenant: string, note: string) => adminNotes.set(tenant, note)
+  const registerIdp = (code: string, sub: string, email: string) =>
+    idp.set(code, { subject: sub, email })
+  return { exchanges, mints, revocations, current, call, token, canary, setAdminNote, registerIdp }
 }
-/** Execute one action against the clean app and record the resulting host exchange. */
-export function step(app: CleanApp, a: Action): CleanExchange {
-  const seq = ++app.seq
-  const p = a.actor ?? 'member_c'
-  const sess = a.actor ? app.sessions.get(a.actor) : undefined
-  const credential = a.stale && sess?.prev ? sess.prev : sess?.token
-  const live = credential !== undefined && app.live.has(credential)
-  const anon = a.op === 'refresh' || a.op === 'login' ? !a.actor : !live
-  const stepOk = !app.mfa.get(p)!.on || a.factor === 'valid'
-  let revoked: string | undefined
-  const r = HANDLERS[a.op]({
-    ...{ app, a, p, credential, stepOk },
-    wire: (method, path, req) => ({
-      anon,
-      ok: (res, status = 200) => ({ method, path, req, status, res }),
-      no: (status, error = ERRORS[status]) => ({ method, path, req, status, res: { error } }),
-    }),
-    mint: (canary, purpose, objectId, who = p) => {
-      const tenant = who ? PERSONAS[who].tenant : null
-      const m = { canary, persona: who, tenant, exchangeId: `x${seq}`, seq, objectId, purpose }
-      app.mints.push(m)
-      return canary
-    },
-    revoke: (t, kill = true) => void ((revoked = fingerprintOf(t)), kill && app.live.delete(t)),
-  })
-  const role = a.actor ? app.roles.get(a.actor)! : null
-  const ex = record(a, r, { seq, credential, code: app.mfa.get(p)!.code, role, revoked })
-  app.exchanges.push(ex)
-  return ex
-}
-/** Run a whole action sequence on a fresh clean app. */
-export function runCleanWorld(salt: string, actions: readonly Action[]): CleanApp {
-  const app = createCleanApp(salt)
-  for (const a of actions) step(app, a)
-  return app
-}
+export type CleanWorld = ReturnType<typeof createCleanWorld>

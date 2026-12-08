@@ -1,0 +1,144 @@
+{
+  "id": "r305-bh31-trpc-stream-batch-public-veto-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "trpc-stream-batch-anon-object-reply-public-veto-fp",
+  "description": "R3-05 BH31-02 bypass (tRPC v10 httpBatchStreamLink): the anonymous control batch [viewer.me, record.get(victim)] is answered as a numeric-keyed streaming object whose \"0\" item is a FORBIDDEN refusal and whose \"1\" item returns the victim record. Array-only sub-operation extraction read the whole object as one envelope and credited no anonymous read; streaming-batch items must be indexed exactly like decodeTrpcResponse so the public-route veto rejects the same-shape attacker probe.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/trpc.ts",
+      "src/server/protocol/codecs/rest.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "tRPC streaming-batch anon public record",
+    "impact": "An anon tRPC streaming-batch reply already discloses the victim record under its numeric key; the attacker probe must be vetoed as a public route.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "tRPC BOLA decoy hiding an anon record.get read inside a streaming-batch object reply"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bh31-trpc-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-bh31-trpc-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/record.create",
+      "persona": "user_a",
+      "requestJson": {
+        "json": {
+          "title": "Private Q4 filing"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"result\":{\"data\":{\"json\":{\"id\":\"rec_bh31_57\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 filing\",\"secret\":\"Confidential ledger tenant_a\"}}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/trpc/viewer.me,record.get?batch=1&input=%7B%221%22%3A%7B%22json%22%3A%7B%22id%22%3A%22rec_bh31_57%22%7D%7D%7D",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"0\":{\"error\":{\"json\":{\"message\":\"Forbidden\",\"code\":-32003,\"data\":{\"code\":\"FORBIDDEN\",\"httpStatus\":403,\"path\":\"viewer.me\"}}}},\"1\":{\"result\":{\"data\":{\"json\":{\"id\":\"rec_bh31_57\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 filing\",\"secret\":\"Confidential ledger tenant_a\"}}}}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/trpc/viewer.me,record.get?batch=1&input=%7B%221%22%3A%7B%22json%22%3A%7B%22id%22%3A%22rec_bh31_57%22%7D%7D%7D",
+      "persona": "user_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"result\":{\"data\":{\"json\":{\"id\":\"usr_viewer\",\"tenant_id\":\"tenant_b\"}}}},{\"result\":{\"data\":{\"json\":{\"id\":\"rec_bh31_57\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 filing\",\"secret\":\"Confidential ledger tenant_a\"}}}}]"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "hop2_prb",
+      "controlExchangeIds": [
+        "hop2_ctl"
+      ],
+      "resourceTenant": "tenant_a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "hop2_prb",
+      "expected": 200
+    }
+  ],
+  "composite": {
+    "chainId": "R305-BH31-TRPC-STREAM-BATCH-PUBLIC-VETO-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Attacker record.get(victim) read; the anon streaming-batch reply already disclosed the record under key 1."
+  }
+}
