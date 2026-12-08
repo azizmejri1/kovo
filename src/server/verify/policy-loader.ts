@@ -2,13 +2,16 @@
  * Host-side repo-slice loader for the Tier-2 policy judge (W4-C1 I/O extraction, `verify` layer).
  *
  * Owns every filesystem / TypeScript-AST operation the pure kernel judge (`../policy-judge.ts`) must
- * not perform: strict `/repos:ro` path confinement (traversal, absolute, NUL-byte, and symlink-escape
- * rejection), AST comment stripping, line-bounded slicing, and SHA-256 digests. The judge receives
+ * not perform: strict `/repos:ro` path confinement via the shared `ScopedRepoPath` jail (traversal, absolute,
+ * NUL-byte, symlink, and secret-file rejection), AST comment stripping, line-bounded slicing, and SHA-256 digests. The judge receives
  * slices only through its injected `repoSliceLoader` port.
  */
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { extname, isAbsolute, relative, resolve } from 'node:path'
 import ts from 'typescript'
+import type { ScopedRepoPath } from '../../shared/brands.ts'
+import { mintScopedRepoPath } from '../core/fs/scoped-path.ts'
+import { isSecretWorkspacePath } from '../core/fs/secret-workspace-path.ts'
 import { sha256Hex } from '../composite-receipt.ts'
 import type { ConfinedRepoSlice, PolicyJudgeOptions, PolicyJudgeRepoSliceLoader } from '../policy-judge.ts'
 
@@ -55,22 +58,29 @@ export function stripSourceCommentsAst(code: string, filePath: string): string {
   return out + code.slice(cursor)
 }
 
-/** Resolve `relPath` strictly inside `repoRoot` (rejects `..`, absolute escapes, NUL bytes, and symlink escapes). */
-export function assertConfinedRepoPath(repoRoot: string, relPath: string): string {
+/**
+ * Resolve `relPath` strictly inside `repoRoot` through the single filesystem jail (`core/fs/scoped-path.ts`):
+ * rejects `..`, absolute escapes, NUL bytes, ANY symlink component, and secret-bearing files (`.env`, keys,
+ * credential files) whether or not the repo directory was staged.
+ */
+export function assertConfinedRepoPath(repoRoot: string, relPath: string): ScopedRepoPath {
   if (typeof repoRoot !== 'string' || !repoRoot.trim()) throw new Error('repo_root_missing')
   if (repoRoot.includes('\0')) throw new Error('repo_path_nul_byte')
   if (typeof relPath !== 'string' || !relPath.trim()) throw new Error('repo_path_empty')
   if (relPath.includes('\0')) throw new Error('repo_path_nul_byte')
   if (isAbsolute(relPath) || /^[A-Za-z]:[\\/]/.test(relPath) || relPath.startsWith('\\')) throw new Error('repo_path_absolute')
-  if (relPath.split(/[\\/]+/).some(seg => seg === '..')) throw new Error('repo_path_traversal')
-  const rootReal = realpathSync(repoRoot)
-  const candidate = resolve(rootReal, relPath)
-  const within = (p: string): boolean => { const rel = relative(rootReal, p); return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) }
-  if (!within(candidate)) throw new Error('repo_path_escape')
-  const real = realpathSync(candidate)
-  if (!within(real)) throw new Error('repo_path_symlink_escape')
-  if (!lstatSync(real).isFile()) throw new Error('repo_path_not_file')
-  return real
+  const segments = relPath.split(/[\\/]+/)
+  if (segments.some(seg => seg === '..')) throw new Error('repo_path_traversal')
+  const relPosix = segments.filter(seg => seg !== '' && seg !== '.').join('/')
+  if (!relPosix) throw new Error('repo_path_escape')
+  const root = resolve(repoRoot)
+  const scoped = mintScopedRepoPath(root, relPosix, { isSecretPath: isSecretWorkspacePath })
+  if (scoped === null) {
+    if (mintScopedRepoPath(root, relPosix, { isSecretPath: () => false }) !== null) throw new Error('repo_path_secret')
+    throw new Error(lstatSync(resolve(root, relPosix), { throwIfNoEntry: false }) ? 'repo_path_symlink_escape' : 'repo_path_not_found')
+  }
+  if (!lstatSync(scoped).isFile()) throw new Error('repo_path_not_file')
+  return scoped
 }
 
 /** Load a confined, comment-stripped, line-bounded source slice from the read-only repo mount. */

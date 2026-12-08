@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { lstatSync, rmdirSync, unlinkSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { and, asc, eq, inArray, or, sql, type SQL } from 'drizzle-orm'
 import {
   originPolicyFromBrokerExchanges,
@@ -19,15 +19,17 @@ import {
   type TriagedFinding,
 } from '../../core/dedup/finding-codec.ts'
 import { redact, redactJsonValue, type NamedSecret } from '../../redact.ts'
+import type { BlobRef, RunId } from '../../../shared/brands.ts'
+import { mintScopedArtifactPath } from '../../core/fs/scoped-path.ts'
+import { parseBlobRef, parseRunId } from '../../core/ids/custody-ids.ts'
 import * as tables from '../schema.ts'
 import {
   artifactBucket,
-  artifactShardFile,
   boundedArtifactSize,
   clampInteger,
   normalizeFactKind,
   safeFileSize,
-  tenantBlobFile,
+  tenantBlobSegment,
   type Assignment,
   type CoverageEntry,
   type Fact,
@@ -183,8 +185,12 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
     }
     if (blobIds.size > 0) {
       this.session.afterCommit(() => {
+        // Custody-typed deletion: a run or blob id that is not a custody token is never unlinked.
+        const runRef = parseRunId(run.id)
         for (const blobId of blobIds) {
-          const removed = this.deleteBlobIfUnreferenced(run.id, blobId)
+          const blobRef = parseBlobRef(blobId)
+          if (runRef === null || blobRef === null) continue
+          const removed = this.deleteBlobIfUnreferenced(runRef, blobRef)
           if (removed.deleted) {
             result.blobs += 1
             result.blobBytes += removed.bytes
@@ -272,11 +278,12 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
   /**
    * Remove a content-addressed exchange body blob once no exchange row in the run's tenant
    * references it as a response body (`body_artifact_id`) or request body (`req_body_artifact_id`).
-   * Strictly tenant-scoped: never scans other tenants' directories on disk.
+   * Strictly tenant-scoped: never scans other tenants' directories on disk. Every unlink/rmdir target is
+   * minted by the single filesystem jail (`ScopedArtifactPath`) under `artifacts/` (no symlink component).
    */
   private deleteBlobIfUnreferenced(
-    runId: string,
-    blobId: string,
+    runId: RunId,
+    blobId: BlobRef,
   ): { deleted: boolean; bytes: number } {
     const tenantId = this.session.effectiveRunTenant(runId) ?? 'default'
     const tenantReferenced = this.session.client
@@ -294,9 +301,9 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
     if (tenantReferenced?.hit) return { deleted: false, bytes: 0 }
 
     const bucket = artifactBucket(blobId)
-    const tenantPath = tenantBlobFile(this.session.directory, tenantId, blobId)
-    const runPath = artifactShardFile(this.session.directory, runId, blobId, 'blobs')
-    const candidates = new Set<string>([tenantPath, runPath])
+    const tenantDir = `${tenantBlobSegment(tenantId)}/blobs/${bucket}`
+    const runDir = `${runId}/blobs/${bucket}`
+    const candidates = new Set<string>([`${tenantDir}/${blobId}.txt`, `${runDir}/${blobId}.txt`])
 
     const globallyReferenced = this.session.client
       .prepare(
@@ -304,13 +311,16 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
       )
       .get(blobId, blobId) as { hit?: number } | undefined
     if (!globallyReferenced?.hit) {
-      candidates.add(join(this.session.directory, 'artifacts', blobId + '.txt'))
+      candidates.add(`${blobId}.txt`)
     }
 
+    const artifactsRoot = join(this.session.directory, 'artifacts')
     let bytes = 0
     let deleted = false
-    for (const file of candidates) {
+    for (const rel of candidates) {
       try {
+        const file = mintScopedArtifactPath(artifactsRoot, rel)
+        if (file === null) continue
         const info = lstatSync(file)
         if (!info.isFile()) continue
         bytes += info.size
@@ -321,15 +331,13 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
       }
     }
     if (deleted) {
-      try {
-        rmdirSync(dirname(tenantPath))
-      } catch {
-        /* non-empty */
-      }
-      try {
-        rmdirSync(join(this.session.directory, 'artifacts', runId, 'blobs', bucket))
-      } catch {
-        /* non-empty */
+      for (const rel of [tenantDir, runDir]) {
+        try {
+          const dir = mintScopedArtifactPath(artifactsRoot, rel)
+          if (dir !== null) rmdirSync(dir)
+        } catch {
+          /* missing or non-empty */
+        }
       }
     }
     return { deleted, bytes }
