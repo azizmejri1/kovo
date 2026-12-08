@@ -6,14 +6,15 @@
  * seeding ONLY uncovered operations — static REST collection/detail routes, GraphQL SDL queries,
  * tRPC GET procedures, and paired Next.js Server Actions — directly into `CapturedWireVault` +
  * `PersonaObjectLedger` so `executeAutorizeReplay` + `confirmAutorizeAnomalies` run over ONE store.
+ *
+ * C32 W1: the static surface is the session's (held route projection + already-built route IR; no synchronous repo
+ * re-walk), seed probes run under the caller's bounded child `AbortSignal` over ONE workload-scaled request ceiling
+ * and `concurrency` lanes, and decoded 2xx frames commit in INPUT order (deterministic vault / ledger order). The
+ * dependent seed phases (collections -> paired Server Actions -> detail routes) each read the ids the previous one
+ * harvested; target planning is pure (`static-obligation-seed-plan.ts`).
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import {
-  harvestDestructiveReason,
-  isSessionDestructiveText,
-} from '../boundary/browser/scoped-browser-request-policy.ts'
-import { decodeURIComponentSafe } from '../core/dedup/dedupe.ts'
 import type { CapturedWireFrame, CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { normalizeRouteTemplate } from '../core/url/route-template.ts'
 import type {
@@ -21,35 +22,34 @@ import type {
   GraphqlSdlOperation,
 } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
-import { materializeAppRouterRoute } from '../discovery/nextjs-server-actions.ts'
-import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
+import type { RouteGuardIRRecord } from '../discovery/route-ir/types.ts'
+import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import type { NamedSecret } from '../redact.ts'
-import { resolveStaticObligationFallbackBudget } from '../core/budgets/run-safety-budgets-workload.ts'
-import { resolveMatrixSweepUnboundFallbackCap } from '../run-safety-budgets.ts'
+import {
+  resolveStaticObligationFallbackBudget,
+  type ResolvedStaticObligationFallbackBudget,
+} from '../core/budgets/run-safety-budgets-workload.ts'
 import { classifyTargetClass } from '../target-load-policy.ts'
-import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
-import type { AutorizeReplayTransport } from './autorize-replay.ts'
+import type { AuthXRayReport } from './auth-xray.ts'
 import {
-  buildGraphqlBaselineSeedSpecs,
-  buildNextActionHeaders,
-  isTrpcPath,
-  materializeMultiParamPath,
-} from './matrix-sweep-protocol-slots.ts'
-import {
-  attachServerActionShapes,
-  entityForFkName,
-  getServerActionShapes,
-  hydrateServerActionBody,
-  isMutatingActionName,
-  isSecondaryFkName,
-  resolveNextActionPagePath,
-  type ServerActionParamShape,
-} from './next-action-hydrate.ts'
-import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
+  mapAutorizePool,
+  type AutorizeReplayResponse,
+  type AutorizeReplayTransport,
+} from './autorize-replay.ts'
+import { buildGraphqlBaselineSeedSpecs, isTrpcPath } from './matrix-sweep-protocol-slots.ts'
+import { attachServerActionShapes } from './next-action-hydrate.ts'
+import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import { resolveMatrixSweepActors } from './principal-topology.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
-import { OwnerProbeRunner } from './static-obligation-sweep-probe.ts'
+import {
+  collectPairedNextActionTargets,
+  normOrigin,
+  normTenant,
+  PARAM_SEG_RE,
+  planDetailTargets,
+  type SeedTarget,
+} from './static-obligation-seed-plan.ts'
 import { staticRouteProjectionFor } from './static-route-projection.ts'
 import { resolveTrpcMountPrefix } from './trpc-mount-prefix.ts'
 
@@ -61,6 +61,8 @@ export interface EnrichMatrixSweepRoutesInput {
   readonly policyLeads?: readonly MissingRoleGuardLead[]
   readonly sdlOperations?: readonly GraphqlSdlOperation[]
   readonly precomputedAuthXRay?: AuthXRayReport | null
+  /** The session's already-built route IR (`SessionStaticSurface.routeIr`): HTTP records enrich without a repo walk. */
+  readonly staticRouteIr?: readonly RouteGuardIRRecord[]
 }
 
 export interface StaticObligationSweepDeps {
@@ -76,7 +78,9 @@ export interface StaticObligationSweepDeps {
   readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly repoDir?: string | null
   readonly precomputedAuthXRay?: AuthXRayReport | null
+  readonly staticRouteIr?: readonly RouteGuardIRRecord[]
   readonly secrets?: readonly NamedSecret[]
+  /** The seeder's bounded child signal (the pre-swarm stage mints it with the seed-sweep deadline). */
   readonly signal?: AbortSignal
   readonly shouldStop?: () => string | null
   readonly now?: () => number
@@ -92,10 +96,6 @@ export interface StaticObligationSweepResult {
   readonly elapsedMs: number
 }
 
-const PARAM_SEG_RE =
-  /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[[A-Za-z_][A-Za-z0-9_]*\])/
-const ROUTE_PARAM_NAME_RE =
-  /^(?::([A-Za-z_][A-Za-z0-9_]*)|\[([A-Za-z_][A-Za-z0-9_]*)\]|\{([A-Za-z_][A-Za-z0-9_]*)\})$/
 const ROUTE_HINT_PREFIX_RE = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/\S+)/i
 const ROUTE_HINT_RE = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9_/:.{}-]+)/g
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -122,9 +122,6 @@ const STATIC_ASSET_EXTS = new Set([
 const MAX_OBLIGATION_FILE_READ_BYTES = 8_192
 
 const is2xx = (status: number): boolean => status >= 200 && status < 300
-const normOrigin = (v: string): string => v.trim().toLowerCase()
-const normTenant = (v: string | null | undefined): string =>
-  (v ?? '').trim().toLowerCase().replace(/_/g, '-')
 
 function isStaticAssetPath(pathname: string): boolean {
   const clean = pathname.split('?')[0] ?? pathname
@@ -162,7 +159,8 @@ export function extractRouteHintsFromObligationFile(
 }
 
 /**
- * Shared route enrichment: base routes + AuthXRay routes + policy-lead route hints + static route projection
+ * Shared route enrichment: base routes + precomputed AuthXRay routes / the session's HTTP route IR (never a synchronous
+ * repo re-walk) + policy-lead route hints + static route projection
  * (HTTP routes, tRPC procedures on resolved live mounts, obligation hints, Server Action shapes) + GraphQL mount.
  */
 export function enrichMatrixSweepRoutes(input: EnrichMatrixSweepRoutesInput): GridRoute[] {
@@ -190,18 +188,12 @@ export function enrichMatrixSweepRoutes(input: EnrichMatrixSweepRoutesInput): Gr
       authoritative: true,
     })
   }
-  const authXRay =
-    input.precomputedAuthXRay ??
-    (input.repoDir
-      ? (() => {
-          try {
-            return analyzeRepoAuthXRay(input.repoDir!)
-          } catch {
-            return null
-          }
-        })()
-      : null)
-  for (const r of authXRay?.routes ?? []) if (r.path.startsWith('/')) add(r.method, r.path)
+  for (const r of input.precomputedAuthXRay?.routes ?? [])
+    if (r.path.startsWith('/')) add(r.method, r.path)
+  for (const r of input.staticRouteIr ?? []) {
+    if (r.protocol !== 'http' || !r.pathTemplate.startsWith('/')) continue
+    add(r.method === 'ALL' ? 'GET' : r.method, r.pathTemplate)
+  }
   for (const lead of input.policyLeads ?? []) {
     const m = lead.routeHint ? ROUTE_HINT_PREFIX_RE.exec(lead.routeHint.trim()) : null
     if (m) add(m[1]!, m[2]!.split('#')[0]!)
@@ -258,17 +250,6 @@ function observedGraphqlMountRoutes(frames: readonly CapturedWireFrame[]): GridR
     })
   }
   return out
-}
-
-interface SeedTarget {
-  readonly origin: string
-  readonly method: string
-  readonly path: string
-  readonly headers: Readonly<Record<string, string>>
-  readonly body?: string
-  readonly operationKey: string
-  readonly retryBody?: string
-  readonly prio: number
 }
 
 function isCovered(
@@ -360,223 +341,170 @@ function collectGraphqlTargets(
   return out
 }
 
-interface NextActionOwner {
-  readonly id: string
-  readonly tenant: string
-  readonly role: string
+/** One owner send: `sent: false` = refused before the wire (stop / budget); `commit` records a decoded 2xx frame. */
+interface OwnerSend {
+  readonly sent: boolean
+  readonly ok: boolean
+  readonly responseBody?: string
+  readonly commit?: () => void
 }
 
-interface PairedNextActionInput {
-  readonly actions: readonly RuntimeServerAction[]
-  readonly routes: readonly GridRoute[]
-  readonly allowed: ReadonlySet<string>
-  readonly defaultOrigin: string
-  readonly coveredOps: ReadonlySet<string>
-  readonly ledger: PersonaObjectLedger | null | undefined
-  readonly owner: NextActionOwner
-  /** Concrete victim-owner URLs already captured (harvested page ids for `:param` page templates). */
-  readonly concreteUrls: readonly string[]
+interface OwnerSeederInput {
+  readonly vault: CapturedWireVaultPort
+  readonly transport: AutorizeReplayTransport
+  readonly personaLedger?: PersonaObjectLedger | null
+  readonly secrets?: readonly NamedSecret[]
+  readonly ownerId: string
+  readonly budget: ResolvedStaticObligationFallbackBudget
+  readonly stopped: () => boolean
+  /** Covered-op sets the later seed phases read; committed frames extend them. */
+  readonly coveredOps: Set<string>
+  readonly coveredGetPaths: Set<string>
 }
 
-const routeSegs = (raw: string): string[] =>
-  (raw.split(/[?#]/, 1)[0] ?? '').split('/').filter(Boolean)
+/** A GraphQL connection / unknown-field reply the target's alternate body (`retryBody`) may satisfy. */
+const graphqlShapeMiss = (reply: string): boolean =>
+  reply.includes('Cannot query field') || reply.includes('edges') || reply.includes('Connection')
 
 /**
- * Page-route param bindings: aligns a `:param` / `[param]` page template with the concrete page the action is
- * POSTed to (`/:environmentId/x` vs `/clx1/x`) and returns each bound segment as a victim-owned id entry, so a
- * Server Action arg naming that param (`{ environmentId }`) hydrates with the id the victim's own page carries.
+ * Bounded-concurrency owner-persona seeder: ONE request ceiling reserved synchronously before each await (concurrent
+ * lanes never overshoot it); decoded 2xx frames commit to `CapturedWireVault` + `PersonaObjectLedger` in INPUT order.
  */
-function bindPageRouteParams(
-  template: string,
-  concretePath: string,
-  owner: NextActionOwner,
-  origin: string,
-): PersonaObjectEntry[] {
-  const t = routeSegs(template)
-  const c = routeSegs(concretePath)
-  if (t.length !== c.length) return []
-  const out: PersonaObjectEntry[] = []
-  for (let i = 0; i < t.length; i += 1) {
-    const m = ROUTE_PARAM_NAME_RE.exec(t[i]!)
-    if (!m) {
-      if (t[i] !== c[i]) return []
-      continue
-    }
-    if (PARAM_SEG_RE.test(c[i]!)) return []
-    const name = m[1] ?? m[2] ?? m[3]!
-    const value = decodeURIComponentSafe(c[i]!).trim()
-    if (!value) return []
-    const prev = i > 0 && !ROUTE_PARAM_NAME_RE.test(t[i - 1]!) ? t[i - 1]! : name
-    out.push({
-      resourceId: value,
-      entityKind: isSecondaryFkName(name) ? entityForFkName(name) : prev,
-      fieldName: name,
-      ownerPersona: owner.id,
-      tenant: owner.tenant,
-      role: owner.role,
-      mintSource: 'browser',
-      origin,
-    })
-  }
-  return out
-}
+class OwnerSeeder {
+  requestsSent = 0
+  framesCaptured = 0
+  /** Targets never sent because the run stopped or the request ceiling was reached. */
+  unsentTargets = 0
+  private readonly input: OwnerSeederInput
 
-/** Page templates an action is reachable under: runtime page route/path templates, then the repo-colocated template. */
-function pageTemplatesFor(
-  action: RuntimeServerAction,
-  shape: ServerActionParamShape | undefined,
-): string[] {
-  const raw = [action.pageRoute, action.pagePath, shape?.inferredPageTemplate]
-  return raw
-    .map(v => (v ?? '').trim())
-    .filter(v => v && PARAM_SEG_RE.test(v))
-    .map(v => (v.startsWith('/') ? v : `/${v}`))
-}
-
-/**
- * Seed bodies for one paired action. A parsed signature hydrates through `hydrateServerActionBody` over page-bound
- * ids first, then ledger ids. Without a parsed signature, page-bound params seed an object arg
- * `[{ <param>: <id> }]`, with a scalar positional `["<id>"]` retry for single-id signatures.
- */
-function nextActionSeedBodies(
-  shape: ServerActionParamShape | undefined,
-  pageBound: readonly PersonaObjectEntry[],
-  victimEntries: readonly PersonaObjectEntry[],
-): { readonly body: string; readonly retryBody?: string; readonly boundFk: boolean } {
-  if (shape) {
-    const hydrated = hydrateServerActionBody(shape, [...pageBound, ...victimEntries])
-    return { body: hydrated.body, boundFk: Boolean(hydrated.victimFkId) }
+  constructor(input: OwnerSeederInput) {
+    this.input = input
   }
-  const last = pageBound[pageBound.length - 1]
-  if (!last) return { body: '[]', boundFk: false }
-  const obj = Object.fromEntries(pageBound.map(e => [e.fieldName, e.resourceId]))
-  return {
-    body: JSON.stringify([obj]),
-    retryBody: JSON.stringify([last.resourceId]),
-    boundFk: true,
-  }
-}
 
-function collectPairedNextActionTargets(input: PairedNextActionInput): SeedTarget[] {
-  const { actions, routes, allowed, defaultOrigin, coveredOps, ledger, owner } = input
-  if (actions.length === 0) return []
-  const shapes = getServerActionShapes(routes)
-  const victimEntries = (ledger?.list() ?? []).filter(
-    e => normTenant(e.tenant) === normTenant(owner.tenant),
-  )
-  const out: SeedTarget[] = []
-  const seen = new Set<string>()
-  for (const action of actions) {
-    const actionId = action.actionId?.trim()
-    if (!actionId) continue
-    const origin = normOrigin(action.origin ?? defaultOrigin)
-    if (!allowed.has(origin)) continue
-    const shape = action.exportName
-      ? shapes.find(s => s.actionName.toLowerCase() === action.exportName!.toLowerCase())
-      : undefined
-    // Pair read or non-destructive hydrated actions; destructive actions are blocked below by `harvestDestructiveReason`.
-    if (shape?.isMutating && !action.exportName) continue
-    const templates = pageTemplatesFor(action, shape)
-    const rawPage = (action.pagePath ?? action.pageRoute ?? '').trim()
-    // An unbound page template binds to a victim page URL already captured before falling back to ledger ids.
-    const unboundTemplate = PARAM_SEG_RE.test(rawPage)
-      ? templates[0]
-      : !rawPage || rawPage === '/'
-        ? shape?.inferredPagePath
-          ? undefined
-          : templates[0]
-        : undefined
-    const harvested = unboundTemplate
-      ? materializeAppRouterRoute(unboundTemplate, {
-          concreteUrls: input.concreteUrls,
-          ids: victimEntries,
-        })
-      : undefined
-    const pagePath = resolveNextActionPagePath(
-      harvested ? { pagePath: harvested } : action,
-      shape,
-      routes,
-      victimEntries,
+  get exhausted(): boolean {
+    return this.requestsSent >= this.input.budget.maxRequests
+  }
+
+  /** Seed `targets` over `budget.concurrency` lanes (one alternate-body retry each); commit frames in input order. */
+  async runPhase(targets: readonly SeedTarget[]): Promise<void> {
+    const results = await mapAutorizePool(
+      targets,
+      this.input.budget.concurrency,
+      t => this.probe(t),
+      () => this.input.stopped() || this.exhausted,
     )
-    const operationKey = `POST ${pagePath}#next-action:${actionId}`
-    if (coveredOps.has(operationKey) || seen.has(`${origin}|${operationKey}`)) continue
-    let parsedUrl: URL
-    try {
-      parsedUrl = new URL(pagePath, origin)
-    } catch {
-      continue
+    for (const sends of results) {
+      if (!sends?.[0]?.sent) this.unsentTargets += 1
+      for (const s of sends ?? []) s.commit?.()
     }
-    let pageBound: PersonaObjectEntry[] = []
-    for (const tpl of templates) {
-      pageBound = bindPageRouteParams(tpl, parsedUrl.pathname, owner, origin)
-      if (pageBound.length > 0) break
-    }
-    // Page-bound ids only feed actions whose export name is known AND classified read-safe (non-mutating): an
-    // unnamed or mutating action keeps the ledger-only hydration, so Pass 1 never arms a valid write with page ids.
-    const exportName = action.exportName?.trim() ?? ''
-    const readSafe = Boolean(exportName) && !shape?.isMutating && !isMutatingActionName(exportName)
-    const seed = nextActionSeedBodies(shape, readSafe ? pageBound : [], victimEntries)
-    if (shape?.isMutating && !seed.boundFk && victimEntries.length === 0) continue
-    if (isSessionDestructiveText(exportName)) continue
-    const blocked = [seed.body, seed.retryBody].some(
-      b =>
-        b !== undefined &&
-        harvestDestructiveReason({ method: 'POST', url: parsedUrl, body: b }) !== null,
-    )
-    if (blocked) continue
-    seen.add(`${origin}|${operationKey}`)
-    out.push({
-      origin,
-      method: 'POST',
-      path: pagePath,
-      headers: buildNextActionHeaders(actionId),
-      body: seed.body,
-      ...(seed.retryBody ? { retryBody: seed.retryBody } : {}),
-      operationKey,
-      prio: 2,
-    })
   }
-  return out
+
+  private async probe(target: SeedTarget): Promise<readonly OwnerSend[]> {
+    const first = await this.send(target, target.body)
+    const { retryBody } = target
+    if (first.ok || !retryBody) return [first]
+    if (!target.retryOnAnyFailure && !graphqlShapeMiss(first.responseBody ?? '')) return [first]
+    return [first, await this.send(target, retryBody)]
+  }
+
+  private async send(t: SeedTarget, body: string | undefined): Promise<OwnerSend> {
+    if (this.input.stopped() || this.exhausted) return { sent: false, ok: false }
+    this.requestsSent += 1
+    const { origin, method, path, headers } = t
+    const withBody = body !== undefined ? { body } : {}
+    const res = await this.input.transport({
+      origin,
+      method,
+      pathAndQuery: path,
+      headers,
+      ...withBody,
+      persona: this.input.ownerId,
+      ...(method !== 'GET' && method !== 'HEAD' ? { csrfBind: true } : {}),
+    })
+    if (!res || res.status < 200 || res.status >= 300)
+      return { sent: true, ok: false, ...(res ? { responseBody: res.responseBody } : {}) }
+    const decReq = decodeProtocolRequest({ origin, method, path, headers, ...withBody })
+    const decRes = decodeProtocolResponse(decReq, {
+      status: res.status,
+      headers: res.responseHeaders,
+      body: res.responseBody,
+    })
+    if (decRes.outcome !== 'ok') return { sent: true, ok: false, responseBody: res.responseBody }
+    return {
+      sent: true,
+      ok: true,
+      responseBody: res.responseBody,
+      commit: () => this.record(t, body, res),
+    }
+  }
+
+  private record(t: SeedTarget, body: string | undefined, res: AutorizeReplayResponse): void {
+    const { vault, personaLedger, secrets, coveredOps, coveredGetPaths } = this.input
+    const frame = vault.record({
+      origin: t.origin,
+      method: t.method,
+      path: t.path,
+      requestHeaders: t.headers,
+      ...(body !== undefined ? { requestBody: body } : {}),
+      responseStatus: res.status,
+      responseHeaders: res.responseHeaders,
+      responseBody: res.responseBody,
+      personaLabel: this.input.ownerId,
+      hostExchangeId: res.hostExchangeId,
+      ...(secrets ? { secrets } : {}),
+    })
+    if (!frame) return
+    this.framesCaptured += 1
+    coveredOps.add(frame.operationKey)
+    if (t.method === 'GET') {
+      coveredGetPaths.add(`${t.origin}|${t.path.split('?')[0] ?? t.path}`)
+      coveredGetPaths.add(`${t.origin}|${frame.pathTemplate}`)
+    }
+    personaLedger?.ingestCapturedFrame(frame, secrets)
+  }
 }
 
 /**
  * Coverage-gap static-obligation sweep: computes `coveredOps` from `CapturedWireVault.listTemplates()` and seeds
  * ONLY uncovered static REST collection/detail routes, GraphQL SDL queries, tRPC GET procedures, and paired
- * Next.js Server Actions directly into Plane-1 `CapturedWireVault` + `PersonaObjectLedger`.
+ * Next.js Server Actions directly into Plane-1 `CapturedWireVault` + `PersonaObjectLedger`. Bounded by `deps.signal`
+ * (the caller's seed-sweep child deadline), `deps.shouldStop` and one workload-scaled request ceiling (truncation:
+ * `autorize.static_sweep.budget_truncated`).
  */
 export async function runStaticObligationSweep(
   deps: StaticObligationSweepDeps,
 ): Promise<StaticObligationSweepResult> {
   const now = deps.now ?? (() => Date.now())
   const startedAt = now()
-  const actors = resolveMatrixSweepActors(deps.principals)
-  const victimOwner = actors.victimOwner
+  const victimOwner = resolveMatrixSweepActors(deps.principals).victimOwner
   const allowed = new Set(deps.allowedOrigins.map(normOrigin).filter(Boolean))
   const defaultOrigin = [...allowed][0] ?? ''
-  const enrichedRoutes =
+  const enrich =
     deps.repoDir ||
+    (deps.staticRouteIr?.length ?? 0) > 0 ||
     (deps.obligations?.length ?? 0) > 0 ||
     (deps.policyLeads?.length ?? 0) > 0 ||
     (deps.sdlOperations?.length ?? 0) > 0
-      ? enrichMatrixSweepRoutes({
-          baseRoutes: deps.routes,
-          primaryOrigin: defaultOrigin || deps.routes[0]?.origin,
-          ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}),
-          ...(deps.obligations ? { obligations: deps.obligations } : {}),
-          ...(deps.policyLeads ? { policyLeads: deps.policyLeads } : {}),
-          ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
-          ...(deps.precomputedAuthXRay !== undefined
-            ? { precomputedAuthXRay: deps.precomputedAuthXRay }
-            : {}),
-        })
-      : [...deps.routes]
+  const enrichedRoutes = enrich
+    ? enrichMatrixSweepRoutes({
+        baseRoutes: deps.routes,
+        primaryOrigin: defaultOrigin || deps.routes[0]?.origin,
+        ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}),
+        ...(deps.obligations ? { obligations: deps.obligations } : {}),
+        ...(deps.policyLeads ? { policyLeads: deps.policyLeads } : {}),
+        ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
+        ...(deps.precomputedAuthXRay ? { precomputedAuthXRay: deps.precomputedAuthXRay } : {}),
+        ...(deps.staticRouteIr ? { staticRouteIr: deps.staticRouteIr } : {}),
+      })
+    : [...deps.routes]
+  const elapsed = () => Math.max(0, now() - startedAt)
   if (!victimOwner || !defaultOrigin) {
     return {
       activated: false,
       requestsSent: 0,
       framesCaptured: 0,
       enrichedRoutesCount: enrichedRoutes.length,
-      elapsedMs: Math.max(0, now() - startedAt),
+      elapsedMs: elapsed(),
     }
   }
 
@@ -590,7 +518,6 @@ export async function runStaticObligationSweep(
       coveredGetPaths.add(`${f.origin}|${f.pathTemplate}`)
     }
   }
-
   const budget = resolveStaticObligationFallbackBudget({
     discoveredOps:
       enrichedRoutes.length +
@@ -602,122 +529,90 @@ export async function runStaticObligationSweep(
   })
   const stopped = (): boolean =>
     Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null)
-  const runner = new OwnerProbeRunner({
+  const seeder = new OwnerSeeder({
     vault: deps.vault,
     transport: deps.transport,
     ...(deps.personaLedger !== undefined ? { personaLedger: deps.personaLedger } : {}),
     ...(deps.secrets ? { secrets: deps.secrets } : {}),
-    ...(deps.onEvent ? { onEvent: deps.onEvent } : {}),
     ownerId: victimOwner.id,
     budget,
     stopped,
     coveredOps,
     coveredGetPaths,
   })
-
-  // Pass 1: uncovered static REST collections, tRPC GET procedures, GraphQL SDL queries.
-  const pass1: SeedTarget[] = [
-    ...collectRestAndTrpcTargets(
-      enrichedRoutes,
-      deps.policyLeads ?? [],
-      allowed,
-      defaultOrigin,
-      coveredOps,
-      coveredGetPaths,
-    ),
-    ...collectGraphqlTargets(
-      deps.sdlOperations ?? [],
-      [...observedGraphqlMountRoutes(vaultFrames), ...enrichedRoutes],
-      allowed,
-      coveredOps,
-    ),
+  const owner = { id: victimOwner.id, tenant: victimOwner.tenant, role: victimOwner.role }
+  const victimEntries = () =>
+    (deps.personaLedger?.list() ?? []).filter(
+      e => normTenant(e.tenant) === normTenant(owner.tenant),
+    )
+  // Each phase plans over the ids the previous one harvested: collections (REST, tRPC GET, GraphQL SDL queries) ->
+  // paired Server Actions -> parameterized GET detail routes.
+  const phases: readonly (() => SeedTarget[])[] = [
+    () => [
+      ...collectRestAndTrpcTargets(
+        enrichedRoutes,
+        deps.policyLeads ?? [],
+        allowed,
+        defaultOrigin,
+        coveredOps,
+        coveredGetPaths,
+      ),
+      ...collectGraphqlTargets(
+        deps.sdlOperations ?? [],
+        [...observedGraphqlMountRoutes(vaultFrames), ...enrichedRoutes],
+        allowed,
+        coveredOps,
+      ),
+    ],
+    () =>
+      collectPairedNextActionTargets({
+        actions: deps.runtimeServerActions ?? [],
+        routes: enrichedRoutes,
+        allowed,
+        defaultOrigin,
+        coveredOps,
+        ledger: deps.personaLedger,
+        owner,
+        concreteUrls: deps.vault
+          .listTemplates({ persona: owner.id })
+          .filter(f => f.method.toUpperCase() === 'GET' && is2xx(f.status))
+          .map(f => f.pathAndQuery),
+      }),
+    () =>
+      planDetailTargets({
+        routes: enrichedRoutes,
+        allowed,
+        coveredOps,
+        coveredGetPaths,
+        victimEntries: victimEntries(),
+      }),
   ]
-  await runner.runPass(pass1, async target => {
-    const first = await runner.send(target)
-    const { retryBody } = target
-    const reply = first.responseBody ?? ''
-    const shapeMiss =
-      reply.includes('Cannot query field') ||
-      reply.includes('edges') ||
-      reply.includes('Connection')
-    if (first.ok || !retryBody || !shapeMiss) return [first]
-    return [first, await runner.send({ ...target, body: retryBody })]
-  })
-
-  // Pass 1.5: paired Next.js Server Actions hydrated with victim entity IDs harvested in Pass 1.
-  const nextActions = collectPairedNextActionTargets({
-    actions: deps.runtimeServerActions ?? [],
-    routes: enrichedRoutes,
-    allowed,
-    defaultOrigin,
-    coveredOps,
-    ledger: deps.personaLedger,
-    owner: { id: victimOwner.id, tenant: victimOwner.tenant, role: victimOwner.role },
-    concreteUrls: deps.vault
-      .listTemplates({ persona: victimOwner.id })
-      .filter(f => f.method.toUpperCase() === 'GET' && is2xx(f.status))
-      .map(f => f.pathAndQuery),
-  })
-  await runner.runPass(nextActions, async target => {
-    const first = await runner.send(target)
-    const { retryBody } = target
-    return !first.ok && retryBody
-      ? [first, await runner.send({ ...target, body: retryBody })]
-      : [first]
-  })
-
-  // Pass 2: materialize uncovered parameterized GET detail routes using harvested victim entity IDs.
-  // Entity-matched routes run first; speculative (unbound) routes are capped via `resolveMatrixSweepUnboundFallbackCap`.
-  const victimEntries = (deps.personaLedger?.list() ?? []).filter(
-    e => normTenant(e.tenant) === normTenant(victimOwner.tenant),
-  )
-  if (victimEntries.length > 0 && !stopped()) {
-    const detailSeen = new Set<string>()
-    const jsonHdrs: Readonly<Record<string, string>> = { accept: 'application/json' }
-    const boundDetails: Array<{ readonly origin: string; readonly path: string }> = []
-    const unboundDetails: Array<{ readonly origin: string; readonly path: string }> = []
-    for (const r of enrichedRoutes) {
-      if (r.isAuthInfra || r.isMutation || r.method.toUpperCase() !== 'GET') continue
-      const o = normOrigin(r.origin)
-      if (!allowed.has(o) || !PARAM_SEG_RE.test(r.pathTemplate)) continue
-      const tpl = normalizeRouteTemplate((r.pathTemplate.split('?')[0] ?? '').trim())
-      if (coveredOps.has(`GET ${tpl}`) || coveredGetPaths.has(`${o}|${tpl}`)) continue
-      const segs = (r.pathTemplate.split('?')[0] ?? '').split('/').filter(Boolean)
-      const noun = (
-        segs
-          .slice(0, -1)
-          .reverse()
-          .find(s => !PARAM_SEG_RE.test(s) && s !== 'api' && !/^v\d+$/i.test(s)) ?? ''
-      )
-        .toLowerCase()
-        .replace(/s$/, '')
-      const boundEntry = victimEntries.find(
-        e => e.entityKind.toLowerCase().replace(/s$/, '') === noun,
-      )
-      const matched = boundEntry ?? victimEntries[0]
-      const concrete = materializeMultiParamPath(
-        r.pathTemplate,
-        matched?.resourceId ?? null,
-        victimEntries,
-      )
-      if (!concrete) continue
-      const key = `${o}|GET|${concrete}`
-      if (detailSeen.has(key) || coveredGetPaths.has(`${o}|${concrete}`)) continue
-      detailSeen.add(key)
-      ;(boundEntry ? boundDetails : unboundDetails).push({ origin: o, path: concrete })
-    }
-    const unboundCap = resolveMatrixSweepUnboundFallbackCap(boundDetails.length)
-    await runner.runPass([...boundDetails, ...unboundDetails.slice(0, unboundCap)], async item => [
-      await runner.send({ origin: item.origin, method: 'GET', path: item.path, headers: jsonHdrs }),
-    ])
+  for (const plan of phases) {
+    if (stopped()) break
+    await seeder.runPhase(plan())
   }
 
-  runner.reportTruncation()
+  if (seeder.unsentTargets > 0 && seeder.exhausted) {
+    deps.onEvent?.(
+      'autorize.static_sweep.budget_truncated',
+      `Static-obligation sweep reached its ${budget.maxRequests}-request ceiling with ${seeder.unsentTargets} ` +
+        'target(s) unsent.',
+      {
+        maxRequests: budget.maxRequests,
+        requestsSent: seeder.requestsSent,
+        unsentTargets: seeder.unsentTargets,
+        discoveredOps: budget.discoveredOps,
+        scaled: budget.scaled,
+        concurrency: budget.concurrency,
+        targetClass: budget.targetClass,
+      },
+    )
+  }
   return {
-    activated: runner.requestsSent > 0,
-    requestsSent: runner.requestsSent,
-    framesCaptured: runner.framesCaptured,
+    activated: seeder.requestsSent > 0,
+    requestsSent: seeder.requestsSent,
+    framesCaptured: seeder.framesCaptured,
     enrichedRoutesCount: enrichedRoutes.length,
-    elapsedMs: Math.max(0, now() - startedAt),
+    elapsedMs: elapsed(),
   }
 }

@@ -5,7 +5,7 @@
  * `flash-world-seeder`, `world-escrow`, `startup-lanes`, `option7-c12-runtime`, `asset-triage`) with
  * ONE zero-waterfall `SwarmCoordinator` + `SwarmBlackboard` + read-only `AppKnowledgeIndex` + pooled
  * `run_sandbox_script` + single `verify_finding`. The `$0`-LLM Autorize + matrix-sweep stage runs ONCE inside
- * `RunSession`; agentic runs stream it CONCURRENTLY with the T=0 swarm (C27 W1, `async-pre-swarm-handoff.ts`): Tier-0
+ * `RunSession`; agentic runs stream it CONCURRENTLY with the T=0 swarm (C27 W1, typed `PreSwarmHandle`): Tier-0
  * units ride the swarm unit stream, confirmed outcomes fan out Sibling-Sweeps live, and the engine settles the stage
  * before returning. A frozen handoff (`deps.preSwarm`) still seeds the board and Tier-0 units when supplied.
  */
@@ -33,7 +33,6 @@ import {
   type AppKnowledgeStaticSurface,
 } from './app-knowledge-index.ts'
 import { ArmedExchangeIndex } from './armed-exchange-index.ts'
-import { asyncPreSwarmOf, settleAsyncPreSwarm } from './async-pre-swarm-handoff.ts'
 import { autorizeLiveWireAnomalies, capturedTrpcProtocolFrames } from './autorize-handoff.ts'
 import { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import type { ContextMessage } from './context-fork.ts'
@@ -99,6 +98,7 @@ import {
   attachRawCapture,
   getRawCapture,
   type ArmScopedPrincipalPolicy,
+  isPreSwarmHandle,
   type EngineHttpRequest,
   type EngineHttpResponse,
   type EngineRaceBurstRequest,
@@ -261,12 +261,13 @@ class SwarmEngineSession implements Option7ToolContext {
   }
 
   async run(): Promise<Option7RunResult> {
-    const asyncPreSwarm = asyncPreSwarmOf(this.factLog)
+    const given = this.deps.preSwarm ?? null
+    const asyncPreSwarm = isPreSwarmHandle(given) ? given : null
     try {
       this.seedGrid()
       this.authXRayState = resolveAuthXRayState(this.deps)
       this.liveRoutes = this.deps.routes
-      const preSwarm = this.deps.preSwarm ?? null
+      const preSwarm = isPreSwarmHandle(given) ? null : given
       const dossiers = preSwarm?.autorizeDossiers ?? []
       this.confirmedEndpoints.setKnownRoutes(this.liveRoutes)
       const preConfirmed = (preSwarm?.confirmed ?? []).map(c => this.ingestPreSwarmConfirmed(c.outcome, c.findingId))
@@ -495,9 +496,7 @@ class SwarmEngineSession implements Option7ToolContext {
       })
       const swarm = await swarmRun.finally(() => stopConfirmed?.())
       const settled = asyncPreSwarm
-        ? await settleAsyncPreSwarm(asyncPreSwarm, this.deps.hostBreaker ?? null, (kind, message, detail) =>
-            this.deps.onEvent?.(kind, message, detail),
-          )
+        ? await asyncPreSwarm.settle((kind, message, detail) => this.deps.onEvent?.(kind, message, detail))
         : null
       for (const c of settled?.handoff?.confirmed ?? [])
         if (!liveIngested.has(c.outcome)) this.ingestPreSwarmConfirmed(c.outcome, c.findingId)
