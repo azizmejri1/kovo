@@ -13,7 +13,8 @@
     "src/server/proof-kernel/**/*.ts",
     "src/server/verify/**/*.ts",
     "src/server/boundary/**/*.ts",
-    "src/server/storage/**/*.ts"
+    "src/server/storage/**/*.ts",
+    "tests/type-contracts/**/*.typecheck.ts"
   ],
   "exclude": ["**/*.test.ts"]
 }
