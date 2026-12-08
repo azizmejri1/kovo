@@ -62,7 +62,10 @@ import {
 } from '../src/server/engine/code-auditor-cam.ts'
 import type { CamVerificationRecipeV1 } from '../src/server/engine/code-auditor-recipe.ts'
 import type { AppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
-import { SwarmBlackboard, type SwarmExploitBlueprint } from '../src/server/engine/swarm-blackboard.ts'
+import {
+  SwarmBlackboard,
+  type SwarmExploitBlueprint,
+} from '../src/server/engine/swarm-blackboard.ts'
 import type { CodeCallSite } from '../src/server/discovery/graph/code-graph-port.ts'
 
 const route = (
@@ -601,13 +604,20 @@ describe('two-gate blueprint admission', () => {
       '{"decision":"refute","counterLine":"src/mw/check.ts:2","predicateKind":"auth_middleware","reason":"401"}',
     )
     for (const dominatingPredicateKind of ['tenant_scope_filter', 'role_guard'] as const) {
-      const out = await runFlashSkeptic({ ...claim, dominatingPredicateKind }, { repoDir, llm: authn })
+      const out = await runFlashSkeptic(
+        { ...claim, dominatingPredicateKind },
+        { repoDir, llm: authn },
+      )
       assert.equal(out.decision, 'admit', dominatingPredicateKind)
       assert.equal(out.invariantMatched, false)
       assert.equal(out.citedPredicateKind, 'auth_middleware')
     }
     const missingAuthn = await runFlashSkeptic(
-      { ...claim, guardGapKind: 'missing_authentication', dominatingPredicateKind: 'auth_middleware' },
+      {
+        ...claim,
+        guardGapKind: 'missing_authentication',
+        dominatingPredicateKind: 'auth_middleware',
+      },
       { repoDir, llm: authn },
     )
     assert.equal(missingAuthn.decision, 'refute')
@@ -626,7 +636,13 @@ describe('two-gate blueprint admission', () => {
     write('src/wide/a.ts', wide)
     const chain = [13, 40, 67].map(line => ({ file: 'src/wide/a.ts', line }))
     const out = await runFlashSkeptic(
-      { ...claim, sinkFile: 'src/wide/a.ts', sinkLine: undefined, traceChain: chain, guardChain: [] },
+      {
+        ...claim,
+        sinkFile: 'src/wide/a.ts',
+        sinkLine: undefined,
+        traceChain: chain,
+        guardChain: [],
+      },
       { repoDir, llm: llm('{"decision":"admit","reason":"r"}') },
     )
     assert.ok(out.sliceBytes <= CAM_SKEPTIC_BUDGET_BYTES)
@@ -908,7 +924,11 @@ describe('C34 recipe emission + packed kickoff context', () => {
   } as unknown as AppKnowledgeIndex
   const draft = (over: Record<string, unknown> = {}) => ({
     schema: 'kovo.cam.recipe/v1',
-    wireTarget: { transport: 'graphql', method: 'POST', endpoint: '/graphql#gql:mutation:updateWorkspace' },
+    wireTarget: {
+      transport: 'graphql',
+      method: 'POST',
+      endpoint: '/graphql#gql:mutation:updateWorkspace',
+    },
     requestTemplate: { contentType: 'json', headers: { Authorization: 'Bearer x' } },
     prereqSteps: [],
     defect: {
@@ -925,7 +945,10 @@ describe('C34 recipe emission + packed kickoff context', () => {
       guardChain: [],
       guardGapKind: 'missing_tenant_scope',
     },
-    cleanTwinFalsifier: { dominatingPredicateKind: 'tenant_scope_filter', expectedCleanBehavior: 'deny' },
+    cleanTwinFalsifier: {
+      dominatingPredicateKind: 'tenant_scope_filter',
+      expectedCleanBehavior: 'deny',
+    },
     ...over,
   })
   const harness = () => {
@@ -953,7 +976,10 @@ describe('C34 recipe emission + packed kickoff context', () => {
   it('enqueues the full canonical recipe (mount-resolved, credential-free) without prose flattening', async () => {
     const h = harness()
     const out = JSON.parse(
-      await serveEmitBlueprint(h.host, h.admission, h.scope, { tool: 'emit_blueprint', ...draft() }),
+      await serveEmitBlueprint(h.host, h.admission, h.scope, {
+        tool: 'emit_blueprint',
+        ...draft(),
+      }),
     )
     assert.equal(out.ok, true, JSON.stringify(out))
     assert.equal(h.enqueued.length, 1)
@@ -965,7 +991,10 @@ describe('C34 recipe emission + packed kickoff context', () => {
     assert.equal(bp.recipe.wireTarget.operation, 'updateWorkspace')
     assert.equal(bp.recipe.requestTemplate.headers, undefined)
     assert.equal(bp.recipe.cleanTwinFalsifier.dominatingPredicateKind, 'tenant_scope_filter')
-    assert.equal(h.admission.admitted.get('POST /metadata')?.helperSymbol, 'WsResolver.updateWorkspace')
+    assert.equal(
+      h.admission.admitted.get('POST /metadata')?.helperSymbol,
+      'WsResolver.updateWorkspace',
+    )
   })
 
   it('a draft the canonicalizer refuses never reaches Gate A and is reported pre-gate', async () => {
@@ -977,7 +1006,11 @@ describe('C34 recipe emission + packed kickoff context', () => {
     assert.equal(out.error, 'RECIPE_REJECTED')
     assert.equal(h.enqueued.length, 0)
     const rejected = h.events.find(([k]) => k === RECIPE_REJECTED_PRE_GATE)
-    assert.deepEqual(rejected?.[1], { workerId: 'mission:C/ops/ws', code: 'INVALID_ENUM', field: 'defect.oracle' })
+    assert.deepEqual(rejected?.[1], {
+      workerId: 'mission:C/ops/ws',
+      code: 'INVALID_ENUM',
+      field: 'defect.oracle',
+    })
     assert.ok(!h.events.some(([k]) => k === 'swarm.blueprint_gate.evaluated'))
   })
 

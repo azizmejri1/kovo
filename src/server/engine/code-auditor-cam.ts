@@ -202,7 +202,10 @@ function mountSection(mission: CodeAuditorMission, knowledge: AppKnowledgeIndex)
   const gql = ops.filter(t => t.transport === 'graphql')
   if (gql.length > 0 && mounts.length > 0) lines.push(`GraphQL mounts: ${mounts.join(', ')}`)
   for (const t of gql) {
-    const label = briefingOperationLabel(`${t.method} ${t.pathTemplate}`, knowledge.graphqlMountByOp)
+    const label = briefingOperationLabel(
+      `${t.method} ${t.pathTemplate}`,
+      knowledge.graphqlMountByOp,
+    )
     lines.push(`- ${label}: request {document, operationName, variables}`)
   }
   for (const t of ops.filter(o => o.transport === 'trpc')) {
@@ -259,7 +262,12 @@ function actionSection(
   }
 }
 
-type PackedHop = { readonly name?: string; readonly label?: string; readonly file: string; readonly startLine: number }
+type PackedHop = {
+  readonly name?: string
+  readonly label?: string
+  readonly file: string
+  readonly startLine: number
+}
 const hopRef = (h: PackedHop): string => `${h.name ?? h.label ?? '?'}@${h.file}:${h.startLine}`
 
 /** Compact depth-2 `read_call_chain` slices (locations only) for GraphQL / delegated (DI-dispatched) operations. */
@@ -458,7 +466,9 @@ export async function runCamScheduler(
     plan,
     guardContracts: guardContractsOf(routeIr),
     serverActionShapes: () =>
-      (actionShapes ??= runtime.repoDir ? extractServerActionParamShapesFromRepo(runtime.repoDir) : []),
+      (actionShapes ??= runtime.repoDir
+        ? extractServerActionParamShapesFromRepo(runtime.repoDir)
+        : []),
     onEvent,
   }
   const poolCap = runtime.poolCap ?? CODE_AUDITOR_SCHEDULER_BOUNDS.minWorkers
