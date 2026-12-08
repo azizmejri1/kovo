@@ -4,9 +4,10 @@
  *
  * File: `KOVO_WARM_FARM_TOPOLOGY`, else `${KOVO_STATE_DIR:-~/.config/kovo}/warm-farm-topology.json`
  * (schema `warm-farm-topology/v1`: `nodes.<name>.{apps, role, maxStandingContainers}` + optional `appToNode`).
- * A missing file resolves to `DEFAULT_TOPOLOGY` (deterministic 4 + 4 fallback); a malformed file throws
- * `TopologyError` (fail closed, never a silent fallback). Under the `node --test` runner the operator's real
- * file is ignored unless `KOVO_WARM_FARM_TOPOLOGY` points at a test fixture (hermetic, like pool-leases).
+ * A missing file resolves to `DEFAULT_TOPOLOGY` (deterministic 4 + 4 + 0 fallback over all 3 headless
+ * workers); a malformed file throws `TopologyError` (fail closed, never a silent fallback). Under the
+ * `node --test` runner the operator's real file is ignored unless `KOVO_WARM_FARM_TOPOLOGY` points at a test
+ * fixture (hermetic, like pool-leases).
  *
  * Routing is per-node SSH: the node name is the ssh host every caller targets. A remote `DOCKER_HOST`
  * (ssh:// / tcp:// / http(s)://) is refused by `assertNoRemoteDockerHost` so no caller drives a
@@ -30,9 +31,11 @@ const REMOTE_DOCKER_RE = /^(?:ssh|tcp|https?):\/\//i
 
 export class TopologyError extends Error {}
 
+/** Every headless pool worker (pool-profiles DEFAULT_POOL); kovo-worker-3 homes no app yet (slot + sync capacity). */
 const FALLBACK_NODES = Object.freeze({
   'kovo-worker-1': ['formbricks', 'documenso', 'directus', 'twenty'],
   'kovo-worker-2': ['chatwoot', 'label-studio', 'xwiki', 'grafana'],
+  'kovo-worker-3': [],
 })
 
 const deepFreeze = obj => {

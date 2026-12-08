@@ -8,7 +8,7 @@
  *   scripts/run-batch.mjs      runBatch(): one batch, one summary, per-job timeout, HANDOFF_IMMEDIATE.
  *   scripts/pool-scheduler.mjs selectNode()/probePool() placement for EVERY job (a single job too),
  *                              so work lands on the node with the most live + predicted headroom
- *                              (`local` vs `kovo-worker-1`) and never piles onto `local` by default;
+ *                              (`local` vs every headless kovo-worker-*) and never piles onto `local` by default;
  *                              remote placement goes through `remote-exec` (the local HEAD sha is git-bundled
  *                              into an isolated remote worktree with both `node_modules` and
  *                              `worker/node_modules` symlinked; new commits come back through a forced
@@ -126,7 +126,7 @@ export const USAGE = `Usage:
       [--auto-merge] [--kernel-review] [--auto-repair <n>] [--timeout-sec <n>] [--red-lock-wait-sec <n>] [--dry-run]
       [--target-branch <ref> [--promote-main]] [--preflight-review] [--enqueue-merge]
 
-One declarative Claude Code dispatcher for the compute pool (local + kovo-worker-1). Every job (a
+One declarative Claude Code dispatcher for the compute pool (local + the headless workers). Every job (a
 single job too) is placed by scripts/pool-scheduler.mjs on the node with the most headroom and runs
 scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 handoff) there.
 

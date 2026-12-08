@@ -5,7 +5,15 @@
  * Hermetic: temp ledgers / topology files, a local fake ssh, no Docker, no network.
  */
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -40,11 +48,12 @@ const writeTopology = (dir: string, doc: unknown) => {
 const readLedger = (path: string) => JSON.parse(readFileSync(path, 'utf8')).leases as Mod[]
 
 describe('warm-farm topology resolution', () => {
-  test('missing file -> deterministic 4 + 4 fallback; every app maps to its headless home node', t => {
+  test('missing file -> deterministic 4 + 4 + 0 fallback over all 3 headless workers; apps map home', t => {
     const env = { KOVO_WARM_FARM_TOPOLOGY: join(tempDir(t), 'absent.json') }
     const tp = topo.loadWarmFarmTopology({ env })
     assert.equal(tp.source, 'fallback')
-    assert.deepEqual(topo.headlessNodes(tp), ['kovo-worker-1', 'kovo-worker-2'])
+    assert.deepEqual(topo.headlessNodes(tp), ['kovo-worker-1', 'kovo-worker-2', 'kovo-worker-3'])
+    assert.deepEqual(tp.nodes['kovo-worker-3'].apps, [])
     assert.deepEqual(topo.topologyApps(tp), [...W1, ...W2])
     for (const a of W1) assert.equal(topo.homeNodeFor(tp, a), 'kovo-worker-1')
     for (const a of W2) assert.equal(topo.homeNodeFor(tp, a), 'kovo-worker-2')
@@ -370,6 +379,46 @@ describe('renewable slot leases (cross-process ledger)', () => {
       async (s: Mod) => s,
     )
     assert.deepEqual(off, { placed: true, slot: null, value: null })
+  })
+
+  test('holdFarmNodeSlot admits through the probe: standing cap + headroom refuse, healthy node places', async t => {
+    const leaseOpts = { path: join(tempDir(t), 'pool-leases.json') }
+    const topology = topo.parseTopology({
+      schema: topo.TOPOLOGY_SCHEMA,
+      nodes: { 'box-a': { apps: ['alpha'], role: 'headless', maxStandingContainers: 4 } },
+    })
+    const probed = (extra: Mod) => async () => ({
+      nodes: [
+        {
+          name: 'box-a',
+          host: 'box-a',
+          online: true,
+          load1: 0,
+          nproc: 32,
+          memTotalKb: 256 * 1024 * 1024,
+          memAvailKb: 240 * 1024 * 1024,
+          hasClaude: true,
+          hasDocker: true,
+          diskAvailGb: 500,
+          activeContainers: 1,
+          activeEphemeralContainers: 1,
+          standingWarmContainers: 0,
+          ...extra,
+        },
+      ],
+    })
+    const hold = (probe: () => Promise<Mod>) =>
+      place.holdFarmNodeSlot({ topology, node: 'box-a', waitMs: 0, leaseOpts, probe })
+    const crowded = await hold(probed({ standingWarmContainers: 9 }))
+    assert.deepEqual([crowded.held, crowded.reason], [false, 'standing_containers_over_cap'])
+    const saturated = await hold(probed({ load1: 64 }))
+    assert.equal(saturated.held, false)
+    assert.equal(existsSync(leaseOpts.path), false, 'a refused hold records no lease')
+    const ok = await hold(probed({}))
+    assert.equal(ok.held, true)
+    assert.equal(readLedger(leaseOpts.path)[0].node, 'box-a')
+    ok.release()
+    assert.deepEqual(readLedger(leaseOpts.path), [])
   })
 })
 

@@ -37,7 +37,7 @@
  * CLI:
  *   node scripts/pool-scheduler.mjs status [--json] [--ssh-timeout-ms <ms>]
  *   node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>] [--no-lease] [--dry-run]
- *        [--lease-pid <pid>] [--lease-ttl-ms <ms>]
+ *        [--lease-pid <pid>] [--lease-ttl-ms <ms>] [--node-name <name>] [--exclude-node <name>]
  *   node scripts/pool-scheduler.mjs release --lease-id <id>
  *   node scripts/pool-scheduler.mjs renew --lease-id <id>   (exit 0 renewed, 3 lease gone)
  *     (exit 0 = placed, 3 = wait / no eligible node, 2 = usage error)
@@ -546,9 +546,11 @@ export function buildRemoteGateScript({
   forceFullGate = false,
   hasBundle = true,
   hasBaseRef = false,
+  nodeName,
 } = {}) {
   const repoExpr = remotePathExpr(remoteRepoDir)
   const validSha = validateSha(sha, 'sha')
+  if (!NODE_NAME_RE.test(nodeName ?? '')) throw new PoolConfigError(`invalid nodeName ${JSON.stringify(nodeName)}`)
   const validBase = baseSha ? validateSha(baseSha, 'baseSha') : ''
   if (!REMOTE_TMP_RE.test(remoteTmp)) throw new PoolConfigError(`invalid remoteTmp ${JSON.stringify(remoteTmp)}`)
   const transferRef = `refs/kovo-transfer/${runId}`
@@ -594,6 +596,8 @@ export function buildRemoteGateScript({
     'cd "$WT"',
     ...(validBase ? [`export KOVO_CONTRACT_BASE=${shellQuote(validBase)}`, `export KOVO_GATE_BASE_REF=${shellQuote(validBase)}`] : []),
     `export KOVO_MERGE_STREAM_BASE=${shellQuote(baseRef)}`,
+    // Pool role for worker-gate.sh (worker-memcap nodeRole): a headless node gets the headless gate slice.
+    `export KOVO_POOL_NODE=${shellQuote(nodeName)} KOVO_POOL_REMOTE=1 KOVO_POOL_JOB_KIND=merge-gate`,
     ...(forceFullGate ? ['export KOVO_GATE_FULL=1'] : []),
     `bash -c ${shellQuote(gateCmd)}`,
   )
@@ -807,6 +811,7 @@ export async function runRemoteGate({
   gateCmd = DEFAULT_GATE_CMD,
   forceFullGate = false,
   sshTimeoutMs = DEFAULT_SSH_TIMEOUT_MS,
+  nodeName,
   env = process.env,
   stdout = process.stdout,
   stderr = process.stderr,
@@ -819,6 +824,8 @@ export async function runRemoteGate({
   const targetRepoDir = validateRemoteRepoDir(
     resolveRemoteRepoDir({ host, remoteRepoDir, env, loadPool, defaultDir: DEFAULT_REMOTE_REPO_DIR }),
   )
+  // The gate's pool node (KOVO_POOL_NODE): explicit, else the registry node behind this ssh host.
+  const poolNode = nodeName ?? loadPool({ env }).find((n) => !n.local && (n.name === host || n.host === host))?.name ?? host
   if (branch) validateBranchName(branch)
   if (baseSha) validateSha(baseSha, 'baseSha')
 
@@ -910,6 +917,7 @@ export async function runRemoteGate({
       forceFullGate,
       hasBundle: shipped.hasBundle,
       hasBaseRef: shipped.hasBaseRef,
+      nodeName: poolNode,
     })
     const runRes = await streamCmd(
       sshBin,
@@ -1149,12 +1157,13 @@ export async function runRemoteJob({
 export const USAGE = `Usage:
   node scripts/pool-scheduler.mjs status [--json] [--ssh-timeout-ms <ms>]
   node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>] [--no-lease] [--dry-run]
-      [--lease-pid <pid>] [--lease-ttl-ms <ms>]
+      [--lease-pid <pid>] [--lease-ttl-ms <ms>] [--node-name <name>] [--exclude-node <name>]
   node scripts/pool-scheduler.mjs release --lease-id <id> [--json]
   node scripts/pool-scheduler.mjs renew --lease-id <id> [--json]
   node scripts/pool-scheduler.mjs gc [--node-name <name>] [--dry-run] [--json]
   node scripts/pool-scheduler.mjs remote-gate --host <host> [--repo <dir>] [--remote-repo <dir>]
-      [--branch <ref>] [--sha <sha>] [--base-sha <sha>] [--base-ref <ref>] [--gate-cmd <cmd>] [--full] [--json]
+      [--branch <ref>] [--sha <sha>] [--base-sha <sha>] [--base-ref <ref>] [--gate-cmd <cmd>] [--full]
+      [--node-name <name>] [--json]
   node scripts/pool-scheduler.mjs remote-exec --host <host> --cmd <cmd> [--repo <dir>] [--remote-repo <dir>]
       [--branch <ref>] [--base-ref <ref>] [--job-name <name>] [--job-kind <kind>] [--node-name <name>] [--json]
 
@@ -1192,6 +1201,7 @@ export function parseCliArgs(argv) {
     jobName: undefined,
     jobKind: undefined,
     nodeName: undefined,
+    excludeNode: undefined,
     noLease: false,
     dryRun: false,
     leasePid: undefined,
@@ -1231,6 +1241,7 @@ export function parseCliArgs(argv) {
     else if (flag === '--job-name') opts.jobName = take()
     else if (flag === '--job-kind') opts.jobKind = take()
     else if (flag === '--node-name') opts.nodeName = take()
+    else if (flag === '--exclude-node') opts.excludeNode = take()
     else if (flag === '--ssh-timeout-ms') {
       const v = take()
       if (!/^[1-9]\d{2,5}$/.test(v)) throw new PoolConfigError(`--ssh-timeout-ms must be 100..999999 (got "${v}")`)
@@ -1240,6 +1251,9 @@ export function parseCliArgs(argv) {
   }
   if (opts.help) return opts
   if (!opts.cmd) throw new PoolConfigError('expected a command: status | pick | release | renew | gc | remote-gate | remote-exec')
+  for (const n of [opts.nodeName, opts.excludeNode]) {
+    if (n !== undefined && !NODE_NAME_RE.test(n)) throw new PoolConfigError(`invalid node name ${JSON.stringify(n)}`)
+  }
   if (opts.cmd === 'pick') {
     if (!opts.job) throw new PoolConfigError('pick requires --job <kind>')
     resolveProfile(opts.job)
@@ -1319,12 +1333,16 @@ let memoryLeaseStore = null
 /**
  * `pick`: ONE pool-leases transaction (the same accounting run-batch and pool-daemon use): live leases folded with
  * the turbo model (`leaseInflight`), pending container reservations (`withContainerReservations`), select, record.
- * `--dry-run` / `--no-lease` select against leases without recording. A disabled file ledger falls back to a
+ * `--dry-run` / `--no-lease` select against leases without recording; `--node-name` pins the candidates to one node and
+ * `--exclude-node` drops one (name or ssh host; bisect pins / sibling retries). A disabled file ledger falls back to a
  * process-local memory store; a ledger error is a `lease_ledger_unavailable` wait, never a lease-less placement.
  */
-export function pickWithLeases(state, { job, dryRun = false, noLease = false, leasePid, leaseTtlMs: ttlOverride } = {}, leaseOpts = {}) {
+export function pickWithLeases(state, opts = {}, leaseOpts = {}) {
+  const { job, dryRun = false, noLease = false, leasePid, leaseTtlMs: ttlOverride, nodeName, excludeNode } = opts
   const prof = resolveProfile(job)
-  const nodes = Array.isArray(state) ? state : state?.nodes ?? []
+  const is = (n, x) => n.name === x || n.host === x || (x === 'local' && n.local)
+  const nodes = (Array.isArray(state) ? state : state?.nodes ?? [])
+    .filter((n) => (!nodeName || is(n, nodeName)) && !(excludeNode && is(n, excludeNode)))
   const now = leaseOpts.now ?? Date.now()
   const select = ({ lastPlacedAt, leases }) =>
     selectNode(withContainerReservations(nodes, leases, now), job, leaseInflight(leases, now), { lastPlacedAt })
@@ -1379,6 +1397,7 @@ async function main() {
       gateCmd: opts.gateCmd,
       forceFullGate: opts.forceFullGate,
       sshTimeoutMs: opts.sshTimeoutMs,
+      nodeName: opts.nodeName,
       stdout: opts.json ? process.stderr : process.stdout,
       stderr: process.stderr,
     })

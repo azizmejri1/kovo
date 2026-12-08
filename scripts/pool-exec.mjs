@@ -9,9 +9,10 @@
  *     [--oss-mirror <https-url>@<sha>] -- <command...>
  *
  * Acquires a pool-leases.json v2 placement lease through pool-daemon (or directly through the same
- * ledger when the daemon is unavailable / --no-daemon); the lease is heartbeated and released. On `local`, executes directly. On a remote node (e.g. kovo-worker-1),
- * ships HEAD via secret-free git bundle + optional dirty working-tree patch via scp, executes
- * inside an isolated temp worktree under ~/guardian-lab/repo with symlinked node_modules,
+ * ledger when the daemon is unavailable / --no-daemon); the lease is heartbeated and released. On `local`,
+ * executes directly. On a remote headless node (any of kovo-worker-1..3), ships HEAD via secret-free git bundle
+ * + optional dirty working-tree patch via scp, executes inside an isolated temp worktree under
+ * ~/guardian-lab/repo with symlinked node_modules,
  * streams stdout/stderr live, cleans up, releases the lease, and exits with the exact exit code.
  * `--pull-artifact` copies worktree files back (SQLite WAL checkpointed, SHA-256 verified before the remote temp
  * dir is removed; scripts/lib/pool-artifact-pull.mjs). `--oss-mirror` pre-hydrates a shared read-only source
@@ -905,7 +906,7 @@ export function parseShardJsonOutput(rawStdout) {
 export function aggregateFastTestShards(localShard, remoteShard, { expectedFiles = [], meta = {} } = {}) {
   const shards = [
     { label: 'local', node: meta.localNode ?? 'local', ...localShard },
-    { label: 'remote', node: meta.remoteNode ?? 'kovo-worker-1', ...remoteShard },
+    { label: 'remote', node: meta.remoteNode ?? 'remote', ...remoteShard },
   ]
   const shardErrors = []
   const failedFiles = []

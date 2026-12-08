@@ -48,15 +48,13 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { appendPoolEvent } from './pool-events.mjs'
+import { INFLIGHT_RAMP_MS, leaseInflight } from './pool-headroom.mjs'
 import { JOB_PROFILES } from './pool-profiles.mjs'
 
 const LEASES_VERSION = 2
 const LOCK_STALE_MS = 10_000
 const LOCK_TIMEOUT_MS = 5_000
 const LOCK_RETRY_MS = 5
-/** Ramp/residual defaults mirror pool-scheduler's INFLIGHT_RAMP_MS / INFLIGHT_RESIDUAL. */
-const RAMP_MS = 60_000
-const RESIDUAL = 0.5
 
 function leasesPath(env = process.env) {
   if (env.KOVO_POOL_LEASES_PATH) return env.KOVO_POOL_LEASES_PATH
@@ -303,46 +301,41 @@ export function readLeaseSnapshot(opts = {}) {
   }))
 }
 
-/** Default ramp weight: full cost for RAMP_MS, then fades to RESIDUAL (same curve as pool-scheduler). */
-function rampWeight(ageMs) {
-  if (!(ageMs > 0)) return 1
-  return Math.max(RESIDUAL, 1 - (ageMs / RAMP_MS) * (1 - RESIDUAL))
-}
-
-/** Fold leases into pool-scheduler's inflightByNode shape: { [node]: { cores, ramGb, jobs } }. */
-export function leasesToInflight(leases, now = Date.now(), { weight = rampWeight } = {}) {
-  const out = {}
-  for (const l of leases ?? []) {
-    if (!l?.node) continue
-    const w = l.startedAt ? weight(now - Number(l.startedAt)) : 1
-    const acc = (out[l.node] ??= { cores: 0, ramGb: 0, jobs: 0 })
-    acc.cores += (Number(l.cores) || 0) * w
-    acc.ramGb += (Number(l.ramGb) || 0) * w
-    acc.jobs++
-  }
-  return out
+/**
+ * Fold leases into pool-scheduler's inflightByNode shape ({ [node]: { cores, ramGb, jobs } }) with THE shared
+ * turbo model (pool-headroom `leaseInflight`: 45s decay-only CPU launch reservation, RAM ramp residual, I/O-bound
+ * 0.5 core / 2 GiB `claude` billing), so pool-daemon, run-batch, warm-farm-placement and `pick` agree on headroom.
+ * The pre-turbo per-caller `weight` override is retired: extra arguments are ignored.
+ */
+export function leasesToInflight(leases, now = Date.now()) {
+  return leaseInflight(leases, now)
 }
 
 /**
  * Probed nodes with the containers of leases still inside the start-up ramp (placed, containers not
- * yet visible to the cgroup probe) added to `activeContainers`, so pool-scheduler's Docker admission
- * (`containers_saturated`) counts reservations, not just already-running containers.
+ * yet visible to the cgroup probe) added to `activeContainers` AND, when the probe reports it,
+ * `activeEphemeralContainers` (pool-disk-quota `dockerAdmission` counts that one first), so
+ * pool-scheduler's Docker admission (`containers_saturated`) counts reservations, not just running containers.
  */
 export function withContainerReservations(nodes, leases, now = Date.now()) {
   const reserved = {}
   for (const l of leases ?? []) {
-    if (!(l?.containers > 0) || now - Number(l.startedAt) >= RAMP_MS) continue
+    if (!(l?.containers > 0) || now - Number(l.startedAt) >= INFLIGHT_RAMP_MS) continue
     reserved[l.node] = (reserved[l.node] ?? 0) + l.containers
   }
-  return (nodes ?? []).map(n =>
-    reserved[n.name] && Number.isFinite(n.activeContainers)
-      ? {
-          ...n,
-          activeContainers: n.activeContainers + reserved[n.name],
-          reservedContainers: reserved[n.name],
-        }
-      : n,
-  )
+  return (nodes ?? []).map(n => {
+    const add = reserved[n.name]
+    if (!add || !Number.isFinite(n.activeContainers)) return n
+    const ephemeral = Number.isFinite(n.activeEphemeralContainers)
+      ? { activeEphemeralContainers: n.activeEphemeralContainers + add }
+      : {}
+    return {
+      ...n,
+      activeContainers: n.activeContainers + add,
+      ...ephemeral,
+      reservedContainers: add,
+    }
+  })
 }
 
 function newLease(ledger, decision, spec, now) {
@@ -441,8 +434,9 @@ export function renewPlacementLease(id, { ttlMs, pgid, ...opts } = {}) {
  * `lease(decision)` returns { jobKind, pid, pgid?, caller?, ttlMs, cores, ramGb, containers? } to
  * record, or null to skip. The decision is journaled (`place` with `leased`/`queueWaitMs`, or
  * `wait`) unless `journal: false` (a dry run that places nothing); `jobKind` labels `wait` events, which record no lease.
+ * `inflightByNode` is always the shared turbo fold (`leaseInflight`); a legacy `weight` option is ignored.
  */
-export function transactPlacement({ select, lease, weight, jobKind, journal = true, ...opts }) {
+export function transactPlacement({ select, lease, jobKind, journal = true, ...opts }) {
   const o = resolveOpts(opts)
   const res = o.off
     ? {
@@ -450,17 +444,17 @@ export function transactPlacement({ select, lease, weight, jobKind, journal = tr
         lease: null,
         activeLeases: 0,
       }
-    : selectAndRecord(o, { select, lease, weight })
+    : selectAndRecord(o, { select, lease })
   if (journal)
     journalPlacement({ decision: res.decision, rec: res.lease, jobKind, now: o.now, env: o.env })
   return res
 }
 
-function selectAndRecord(o, { select, lease, weight }) {
+function selectAndRecord(o, { select, lease }) {
   return transact(o, ledger => {
     const leases = ledger.leases.map(l => ({ ...l }))
     const decision = select({
-      inflightByNode: leasesToInflight(leases, o.now, weight ? { weight } : {}),
+      inflightByNode: leaseInflight(leases, o.now),
       lastPlacedAt: { ...ledger.lastPlacedAt },
       leases,
     })

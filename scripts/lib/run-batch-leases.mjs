@@ -28,12 +28,7 @@ import {
   withContainerReservations,
 } from './pool-leases.mjs'
 import { leaseTtlMs } from './pool-profiles.mjs'
-import {
-  CAPACITY_WAIT_REASONS,
-  inflightWeight,
-  resolveProfile,
-  selectNode,
-} from '../pool-scheduler.mjs'
+import { CAPACITY_WAIT_REASONS, resolveProfile, selectNode } from '../pool-scheduler.mjs'
 
 /** Floor decision: `selectNode`'s capacity wait (CAPACITY_WAIT_REASONS) turned into a place on its best node. */
 function floorDecision(decision, nodes) {
@@ -87,7 +82,7 @@ export function createInflightLedger(deps = {}) {
     const res = transactPlacement({
       ...ledger,
       now: t,
-      weight: inflightWeight,
+      jobKind: job.kind,
       select: ({ inflightByNode, lastPlacedAt, leases }) => {
         if (force) return forcedDecision(force)
         const view = withContainerReservations(nodes, leases, t)

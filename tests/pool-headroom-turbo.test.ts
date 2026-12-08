@@ -100,8 +100,16 @@ describe('(a) I/O-bound claude billing keeps the desktop placeable', () => {
     )
     assert.ok(untracked.freeCpuRatio > 0.5, `untracked cpu headroom ${untracked.freeCpuRatio}`)
     // The pre-turbo fold (full profile cost, 50% residual forever) is what read the desktop as saturated.
-    const legacy = leases.leasesToInflight(live, now, { weight: pool.inflightWeight }).local
+    const w = pool.inflightWeight(60_000)
+    const cw = pool.JOB_PROFILES['coding-worker']
+    const legacy = { cores: 5 * cw.cores * w, ramGb: 5 * cw.ramGb * w, jobs: 5 }
     assert.ok(pool.computeHeadroom(local, legacy).freeCpuRatio < 0.5)
+    // The ledger fold every placement path uses (pool-daemon, run-batch, warm-farm, pick) IS the turbo fold.
+    assert.deepEqual(leases.leasesToInflight(live, now), pool.leaseInflight(live, now))
+    assert.deepEqual(
+      leases.leasesToInflight(live, now, { weight: () => 1 }),
+      pool.leaseInflight(live, now),
+    )
   })
 
   it('claude kinds resolve to the billed 0.5 core / 2 GiB cost; CPU-heavy kinds keep their profile', () => {
@@ -290,6 +298,59 @@ describe('(e) pickWithLeases shares the pool-leases transaction', () => {
     assert.equal(second.lease, null)
   })
 
+  it('container reservations also count against activeEphemeralContainers (what dockerAdmission reads)', () => {
+    const store = leases.createMemoryLeaseStore()
+    // 60 running, 45 of them ephemeral (15 resting warm-farm): the ephemeral ceiling (48) is what binds.
+    const busy = { nproc: 32, activeContainers: 60, activeEphemeralContainers: 45 }
+    const state = [headlessAt('kovo-worker-1', 0.6, busy)]
+    const now = 9_000_000
+    const pick = (t: number) =>
+      pool.pickWithLeases(state, { job: 'bench-scan', leasePid: process.pid }, { store, now: t })
+    assert.equal(pick(now).decision.action, 'place')
+    const second = pick(now + 1_000)
+    assert.equal(second.decision.action, 'wait', 'the pending reservation is not dropped')
+    assert.deepEqual(second.decision.rejected, [
+      { node: 'kovo-worker-1', reason: 'containers_saturated' },
+    ])
+    const [view] = leases.withContainerReservations(state, store.ledger.leases, now + 1_000)
+    const added = pool.JOB_PROFILES['bench-scan'].containers
+    assert.deepEqual(
+      [view.activeContainers, view.activeEphemeralContainers, view.reservedContainers],
+      [60 + added, 45 + added, added],
+    )
+  })
+
+  it('--node-name pins and --exclude-node skips candidates (by name, ssh host, or the local keyword)', () => {
+    const state = [
+      node('local', { nproc: 32, load1: 0 }),
+      headlessAt('kovo-worker-1', 0.9, { host: 'w1.internal' }),
+      headlessAt('kovo-worker-2', 0.6),
+    ]
+    const pick = (o: AnyNode) =>
+      pool.pickWithLeases(
+        state,
+        { job: 'merge-gate', noLease: true, ...o },
+        { store: leases.createMemoryLeaseStore() },
+      )
+    assert.equal(pick({}).decision.node, 'kovo-worker-1')
+    assert.equal(pick({ nodeName: 'kovo-worker-2' }).decision.node, 'kovo-worker-2')
+    assert.equal(pick({ excludeNode: 'w1.internal' }).decision.node, 'kovo-worker-2')
+    assert.equal(pick({ nodeName: 'local' }).decision.node, 'local')
+    assert.equal(pick({ nodeName: 'kovo-worker-9' }).decision.action, 'wait')
+    assert.throws(
+      () => pool.parseCliArgs(['pick', '--job', 'merge-gate', '--exclude-node', 'a b']),
+      /invalid node name/,
+    )
+    const cli = pool.parseCliArgs([
+      'pick',
+      '--job',
+      'merge-gate',
+      '--exclude-node',
+      'kovo-worker-1',
+    ])
+    assert.equal(cli.excludeNode, 'kovo-worker-1')
+  })
+
   it('records the billed cost and the container weight on the lease', () => {
     const store = leases.createMemoryLeaseStore()
     const r = pool.pickWithLeases(
@@ -382,7 +443,10 @@ describe('merge-gate placement: bounded wait + lease heartbeat', async () => {
       renew: () => (++calls < 3 ? { id: 'pl-x' } : null),
       log: (m: string) => logs.push(m),
     })
-    await new Promise(r => setTimeout(r, 60))
+    // Poll for the stop instead of a fixed sleep: timers lag under a loaded gate (5ms ticks can slip past 60ms).
+    const deadline = Date.now() + 5_000
+    while (logs.length === 0 && Date.now() < deadline) await new Promise(r => setTimeout(r, 5))
+    await new Promise(r => setTimeout(r, 30)) // a few more intervals: a stopped heartbeat must not renew again
     stop()
     assert.equal(calls, 3)
     assert.equal(logs.length, 1)
@@ -413,6 +477,30 @@ describe('node-role slice caps + low-priority background sync', async () => {
       'CPUQuota=2600%',
     ])
     assert.equal(memcap.sliceCaps('gates', 'headless').slice, 'kovo-gates.slice')
+  })
+
+  it('the remote gate script exports the pool node env, so worker-gate on a headless node gets the headless role', () => {
+    const sha = 'a'.repeat(40)
+    const script = pool.buildRemoteGateScript({
+      remoteTmp: '/tmp/kovo-rg-1',
+      runId: 'r1',
+      sha,
+      nodeName: 'kovo-worker-3',
+    })
+    const line = script.split('\n').find((l: string) => l.includes('KOVO_POOL_NODE='))
+    assert.equal(
+      line,
+      "export KOVO_POOL_NODE='kovo-worker-3' KOVO_POOL_REMOTE=1 KOVO_POOL_JOB_KIND=merge-gate",
+    )
+    assert.ok(
+      script.indexOf(line) < script.indexOf('bash -c'),
+      'exported before the gate command runs',
+    )
+    assert.equal(memcap.nodeRole({ KOVO_POOL_NODE: 'kovo-worker-3' }), 'headless')
+    assert.throws(
+      () => pool.buildRemoteGateScript({ remoteTmp: '/tmp/x', runId: 'r', sha }),
+      /invalid nodeName/,
+    )
   })
 
   it('sync git work runs under nice + ionice on Linux only when both are available', () => {
