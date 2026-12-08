@@ -10,7 +10,7 @@
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -185,15 +185,18 @@ test('mintKernelConfirmedVerdict rejects unconfirmed and thenable verdicts and f
 test('brand-cast gate rejects minting or casting KernelConfirmedVerdict outside the kernel manifest', t => {
   const root = mkdtempSync(join(tmpdir(), 'kovo-kcv-gate-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  for (const rel of [
+  // Every registered brand ownerFile must exist in the fixture tree, so derive them from the registry.
+  const registry = JSON.parse(
+    readFileSync(join(REPO_ROOT, 'scripts/brand-registry.json'), 'utf8'),
+  ) as { brands: Record<string, { ownerFile: string }> }
+  const ownerFiles = Object.values(registry.brands).map(entry => entry.ownerFile)
+  for (const rel of new Set([
     'scripts/brand-registry.json',
     'scripts/kernel-manifest.json',
     'src/shared/brands.ts',
-    'src/server/core/ids/custody-ids.ts',
-    'src/server/core/fs/scoped-path.ts',
-    'src/server/kernel/spi.ts',
+    ...ownerFiles,
     'src/server/kernel/index.ts',
-  ]) {
+  ])) {
     mkdirSync(dirname(join(root, rel)), { recursive: true })
     cpSync(join(REPO_ROOT, rel), join(root, rel))
   }

@@ -4,6 +4,7 @@ import {
   SECRET_QUERY_PARAM_RE,
   SENSITIVE_HTTP_HEADER_RE,
 } from '../../../secret-redaction.ts'
+import type { RedactedWireBody } from '../../../shared/brands.ts'
 import { redactHost } from './redact-host.ts'
 import { compileSecretMatcher, type SecretMatcher } from './redact-matcher.ts'
 import {
@@ -18,7 +19,10 @@ import {
 } from './redact-sentinel.ts'
 import type { NamedSecret } from './redact-types.ts'
 
-/** Heuristic text / header / JSON redaction over the exact-secret matcher (split from `src/server/redact.ts`). */
+/**
+ * Heuristic text / header / JSON redaction over the exact-secret matcher (split from `src/server/redact.ts`).
+ * Sole minter of the Plane-2 `RedactedWireBody` brand: only text that finished `applyHeuristicRedaction` carries it.
+ */
 
 function replacePatternOnView(
   text: string,
@@ -45,9 +49,10 @@ function replacePatternOnView(
 
 export const MAX_REDACT_INPUT_BYTES = 4_194_304
 
-function applyHeuristicRedaction(text: string): string {
+function applyHeuristicRedaction(text: string): RedactedWireBody {
   const { credentialPatterns, maskStructuredCapabilityTags, redactHeaderLineMatch } = redactHost()
-  if (!text || text.length < 7) return text
+  // Shorter than the smallest credential pattern: nothing to scrub, the text is already wire-safe.
+  if (!text || text.length < 7) return text as RedactedWireBody
   let out = text
   out = out.replace(credentialPatterns[0]!, '[redacted]')
   if (out.includes('eyJ')) {
@@ -129,7 +134,7 @@ function applyHeuristicRedaction(text: string): string {
             return `${origPrefix}${preserved !== undefined ? preserved : '"[redacted]"'}`
           })
   }
-  return out
+  return out as RedactedWireBody
 }
 
 /**
@@ -154,8 +159,8 @@ export function redactSignedUrlQueryParams(text: string): string {
   )
 }
 
-export function redactWithMatcher(text: string, matcher?: SecretMatcher): string {
-  if (!text) return text
+export function redactWithMatcher(text: string, matcher?: SecretMatcher): RedactedWireBody {
+  if (!text) return applyHeuristicRedaction(text)
   const bounded =
     text.length > MAX_REDACT_INPUT_BYTES
       ? `${text.slice(0, MAX_REDACT_INPUT_BYTES)}…[truncated]`
@@ -164,6 +169,10 @@ export function redactWithMatcher(text: string, matcher?: SecretMatcher): string
   return applyHeuristicRedaction(exact)
 }
 
+/**
+ * Declared `string` (not `RedactedWireBody`) on purpose: callers that post-process the result (IAST pattern scrub,
+ * kernel canary re-insertion) reassign it to plain text; brand-requiring sinks use `redactForExport` / the sanitizer.
+ */
 export function redact(text: string, secrets: readonly NamedSecret[] = []): string {
   if (!text) return text
   const matcher = secrets.length > 0 ? compileSecretMatcher(secrets, { minLength: 4 }) : undefined
@@ -174,8 +183,13 @@ export function redact(text: string, secrets: readonly NamedSecret[] = []): stri
  * User-facing / external redaction (SARIF, v9 narratives & corroborated copy, proof display text): everything `redact()`
  * scrubs plus signed-URL query parameters. Never use on write-time evidence an oracle re-reads (see `redactSignedUrlQueryParams`).
  */
-export function redactForExport(text: string, secrets: readonly NamedSecret[] = []): string {
-  return redactSignedUrlQueryParams(redact(text, secrets))
+export function redactForExport(
+  text: string,
+  secrets: readonly NamedSecret[] = [],
+): RedactedWireBody {
+  const matcher = secrets.length > 0 ? compileSecretMatcher(secrets, { minLength: 4 }) : undefined
+  // The signed-URL scrub only replaces query values inside already-redacted text, so the result stays Plane-2.
+  return redactSignedUrlQueryParams(redactWithMatcher(text, matcher)) as RedactedWireBody
 }
 
 const RESERVED_PROTO_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])

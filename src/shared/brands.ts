@@ -21,6 +21,7 @@ declare const scopedScratchPathTag: unique symbol
 declare const scopedArtifactPathTag: unique symbol
 declare const exchangeIdTag: unique symbol
 declare const kernelConfirmedVerdictTag: unique symbol
+declare const redactedWireBodyTag: unique symbol
 
 /** Custody identifiers that become filesystem segments: pairwise non-assignable string brands. */
 export type RunId = string & { readonly [runIdTag]: true }
@@ -46,3 +47,10 @@ type ScopedPath = string & { readonly [scopedPathTag]: true }
 export type ScopedRepoPath = ScopedPath & { readonly [scopedRepoPathTag]: true }
 export type ScopedScratchPath = ScopedPath & { readonly [scopedScratchPathTag]: true }
 export type ScopedArtifactPath = ScopedPath & { readonly [scopedArtifactPathTag]: true }
+
+/**
+ * Plane-2 text: a body/value that already passed heuristic credential redaction (`redactWithMatcher` and the
+ * `EgressSanitizer` wire channels), so it may cross into LLM context, logs, UI, or exports. Plane-1 raw bytes stay
+ * plain `string`; only `src/server/core/redact/redact-heuristic.ts` mints this brand.
+ */
+export type RedactedWireBody = string & { readonly [redactedWireBodyTag]: true }
