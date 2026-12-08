@@ -10,7 +10,13 @@
  *   3. no composition  — `experiments/<A>/**` never imports `experiments/<B>/**` (the shared `registry.ts`
  *                        at the experiments root is allowed);
  *   4. kernel boundary — experiments never import private kernel internals (`kernel/oracles/`,
- *                        `kernel/support/`); they go through `core/ports/kovo-scan-runtime` or `kernel/index`.
+ *                        `kernel/support/`); they go through `core/ports/kovo-scan-runtime` or `kernel/index`;
+ *   5. no_custom_plumbing — non-test `experiments/<id>/**` .ts/.tsx/.mts/.cts files consume the host-owned
+ *                        `KovoScanRuntime` ports (broker / kernel / vault / browser / repo / telemetry) and never
+ *                        re-invent them: no `fetch(` call, no `node:http(s|2)` / `node:net` / `node:tls` / `undici`
+ *                        value import, no raw LLM API host literal, no `new RequestBroker(`, and no direct read of
+ *                        a credential store path (`credentials/`, `openrouter.key`). Parser-only (TS AST), so
+ *                        comments never match.
  *
  * There are deliberately NO count, age/TTL, or size caps: experiment count, `ageDays`, and `loc` are printed as
  * informational inventory telemetry and never fail the gate.
@@ -20,9 +26,15 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import ts from 'typescript'
 import { extractImports } from './lib/ts-imports.ts'
 
-export type ExperimentViolationKind = 'manifest' | 'fence' | 'cross-experiment' | 'kernel-private'
+export type ExperimentViolationKind =
+  | 'manifest'
+  | 'fence'
+  | 'cross-experiment'
+  | 'kernel-private'
+  | 'no_custom_plumbing'
 
 export interface ExperimentViolation {
   readonly kind: ExperimentViolationKind
@@ -67,6 +79,16 @@ const ISO_DATE_RE =
   /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/
 const PRIVATE_KERNEL_DIRS = ['oracles', 'support'] as const
 const DAY_MS = 86_400_000
+/** Invariant #5 scope: experiment TypeScript sources, minus tests. */
+const PLUMBING_SOURCE_RE = /\.(?:ts|tsx|mts|cts)$/
+const PLUMBING_TEST_RE = /\.(?:test|spec)\.(?:ts|tsx|mts|cts)$/
+/** Transport modules an experiment must reach only through `rt.broker` / `rt.browser`. */
+const TRANSPORT_MODULES = new Set(['http', 'https', 'http2', 'net', 'tls', 'dgram', 'undici'])
+/** Raw LLM provider API hosts; LLM access belongs to the host runtime, never an experiment-local client. */
+const LLM_API_HOSTS = ['openrouter.ai', 'api.openai.com', 'api.anthropic.com'] as const
+/** Credential-store paths the host vault owns (`credentials/<profile-id>`, legacy fixture key file). */
+const CREDENTIAL_PATH_RE = /(?:^|[\\/])credentials[\\/]|openrouter\.key/
+const GLOBAL_RECEIVERS = new Set(['globalThis', 'global', 'window', 'self'])
 
 const within = (path: string, dir: string): boolean => path === dir || path.startsWith(dir + sep)
 
@@ -164,6 +186,78 @@ function checkImports(
   }
 }
 
+function transportModuleOf(specifier: string): string | null {
+  const bare = specifier.startsWith('node:') ? specifier.slice('node:'.length) : specifier
+  const head = bare.split('/')[0]!
+  return TRANSPORT_MODULES.has(head) ? head : null
+}
+
+function scriptKindOf(file: string): ts.ScriptKind {
+  return file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+}
+
+/** Invariant #5: one experiment source file re-inventing host plumbing instead of using `KovoScanRuntime`. */
+function checkNoCustomPlumbing(
+  file: string,
+  rel: (p: string) => string,
+  errors: ExperimentViolation[],
+): void {
+  const text = readFileSync(file, 'utf8')
+  const push = (line: number, detail: string): void => {
+    errors.push({ kind: 'no_custom_plumbing', file: rel(file), line, detail })
+  }
+  for (const edge of extractImports(text, file)) {
+    const mod = edge.kind === 'value' ? transportModuleOf(edge.specifier) : null
+    if (mod !== null) {
+      push(
+        edge.line,
+        `imports transport '${edge.specifier}' — send HTTP through rt.broker / rt.browser`,
+      )
+    }
+  }
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindOf(file))
+  const lineOf = (n: ts.Node): number => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression
+      const isFetch =
+        (ts.isIdentifier(callee) && callee.text === 'fetch') ||
+        (ts.isPropertyAccessExpression(callee) &&
+          callee.name.text === 'fetch' &&
+          ts.isIdentifier(callee.expression) &&
+          GLOBAL_RECEIVERS.has(callee.expression.text))
+      if (isFetch) push(lineOf(node), 'calls fetch( directly — send HTTP through rt.broker.send')
+    } else if (ts.isNewExpression(node)) {
+      const ctor = node.expression
+      const name = ts.isIdentifier(ctor)
+        ? ctor.text
+        : ts.isPropertyAccessExpression(ctor)
+          ? ctor.name.text
+          : null
+      if (name === 'RequestBroker') {
+        push(lineOf(node), 'instantiates new RequestBroker( — use the host-bound rt.broker')
+      }
+    } else if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
+      const value = node.text
+      const host = LLM_API_HOSTS.find(h => value.includes(h))
+      if (host !== undefined) {
+        push(
+          lineOf(node),
+          `references raw LLM API host '${host}' — LLM access belongs to the host runtime`,
+        )
+      }
+      if (CREDENTIAL_PATH_RE.test(value)) {
+        push(
+          lineOf(node),
+          'references a credential store path — credentials stay in the host vault',
+        )
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+}
+
 export function validateExperimentsDir(opts: ValidateExperimentsOptions): ExperimentsReport {
   const { experimentsDir, srcDir, nowMs } = opts
   const root = dirname(dirname(srcDir))
@@ -188,6 +282,10 @@ export function validateExperimentsDir(opts: ValidateExperimentsOptions): Experi
         loc,
         status: m ? ((m.status as string | undefined) ?? 'active') : 'invalid',
       })
+      for (const f of walkSources(dir)) {
+        if (PLUMBING_SOURCE_RE.test(f) && !PLUMBING_TEST_RE.test(f))
+          checkNoCustomPlumbing(f, rel, errors)
+      }
     }
   }
   for (const file of walkSources(srcDir)) checkImports(file, opts, rel, errors)
