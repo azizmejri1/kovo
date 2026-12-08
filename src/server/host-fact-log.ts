@@ -7,12 +7,13 @@
  * Plane 2 (Worker Egress View): worker views (`buildWorkerView`) are derived lazily through
  * `EgressSanitizer` without ever mutating the host fact plane.
  */
-import type { EgressChannel, EgressSanitizer } from './boundary/egress/sanitizer.ts'
+import type * as Ports from './core/ports/kernel-host-ports.ts'
+import type { WireCredentialProvenance } from './core/ports/kernel-host-ports.ts'
+import { mintExchangeId, parseExchangeId } from './core/ids/custody-ids.ts'
+import type { ExchangeId } from '../shared/brands.ts'
 import type { ArmProvenance } from './evidence-provenance.ts'
-export type { ArmProvenance } from './evidence-provenance.ts'
 import { resolvePersonaIdentity, type AmbientAuth, type ImpactStep, type RoleName } from './oracle-invariants.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, WireCredentialProvenance } from './boundary/transport/broker.ts'
-export type { WireCredentialProvenance } from './boundary/transport/broker.ts'
+export type { ArmProvenance, WireCredentialProvenance }
 import { sha256Hex, signHostRecord } from './kernel/invariants/crypto-forgery.ts'
 import type {
   HostAsyncPollRecord, HostBrowserTrace, HostCryptoAttestation,
@@ -295,7 +296,7 @@ export interface WorkerExchangeView extends Pick<
 }
 
 export interface HostFactLogOptions {
-  sanitizer?: EgressSanitizer
+  sanitizer?: Ports.EgressSanitizerPort
   /** R2-C-9: When true, `recordExchange` throws if the kernel request plane contains `[redacted:cap:...]`. */
   assertCleanRequestPlane?: boolean
   /** H-14: Optional HMAC-SHA256 signing key used to sign host fact entries (including `wireCredentialProvenance`). */
@@ -807,12 +808,12 @@ function recordOnce<T extends { readonly id: string }>(map: Map<string, T>, froz
 }
 
 export class HostFactLog {
-  private readonly exchanges = new Map<string, HostExchangeFact>()
-  private readonly signedEntries = new Map<string, HostTranscriptEntry>()
+  private readonly exchanges = new Map<ExchangeId, HostExchangeFact>()
+  private readonly signedEntries = new Map<ExchangeId, HostTranscriptEntry>()
   private readonly oobEvents = new Map<string, HostOobCallbackFact>()
   private readonly browserTraces = new Map<string, HostBrowserTrace>()
   private readonly asyncPolls = new Map<string, HostAsyncPollRecord>()
-  private readonly sanitizer?: EgressSanitizer
+  private readonly sanitizer?: Ports.EgressSanitizerPort
   private readonly assertCleanRequestPlane: boolean
   private readonly signingKey?: string
   readonly runId?: string
@@ -830,7 +831,7 @@ export class HostFactLog {
   /** R2-C-9: Assert that recorded kernel request-plane fields never contain vault-scrubbed `[redacted:cap:...]` tokens. */
   assertKernelRequestPlaneClean(exchangeId?: string): void {
     if (exchangeId) {
-      const fact = this.exchanges.get(exchangeId)
+      const fact = this.getExchange(exchangeId)
       if (fact) assertCleanKernelRequestPlane(fact, 'HostFactLog')
       return
     }
@@ -839,7 +840,8 @@ export class HostFactLog {
 
   /** Record one immutable host-observed exchange. Duplicate exchangeIds are rejected (append-only). */
   recordExchange(input: HostExchangeFactInput): Readonly<HostExchangeFact> {
-    const existing = this.exchanges.get(input.exchangeId)
+    const exchangeId = mintExchangeId(input.exchangeId)
+    const existing = this.exchanges.get(exchangeId)
     if (existing) return existing
     const seq = typeof input.seq === 'number' && Number.isFinite(input.seq)
       ? (this.nextSeq = Math.max(this.nextSeq, input.seq), input.seq)
@@ -906,7 +908,7 @@ export class HostFactLog {
     const fact: HostExchangeFact = freezeCompact({
       ...pickKeys(input, FACT_SCALAR_KEYS),
       seq,
-      exchangeId: input.exchangeId,
+      exchangeId,
       op: input.op || undefined,
       method,
       url,
@@ -947,13 +949,13 @@ export class HostFactLog {
       secretMatches: freezeStringList(input.secretMatches),
       artifact: input.artifact === undefined ? undefined : (input.artifact ? Object.freeze({ ...input.artifact }) : null),
     })
-    this.exchanges.set(fact.exchangeId, fact)
+    this.exchanges.set(exchangeId, fact)
     if (this.signingKey && !fact.hostSignature) {
       const unsignedEntry = this.projectFactToHostEntry(fact)
       const hostSignature = signHostRecord(unsignedEntry, this.signingKey)
       const signedFact: HostExchangeFact = Object.freeze({ ...fact, hostSignature })
-      this.exchanges.set(signedFact.exchangeId, signedFact)
-      this.signedEntries.set(signedFact.exchangeId, freezeHostEntry({ ...unsignedEntry, hostSignature }))
+      this.exchanges.set(exchangeId, signedFact)
+      this.signedEntries.set(exchangeId, freezeHostEntry({ ...unsignedEntry, hostSignature }))
       return signedFact
     }
     return fact
@@ -972,9 +974,8 @@ export class HostFactLog {
   }
 
   private rememberSignedEntry(entry: HostTranscriptEntry | undefined): void {
-    if (entry?.hostSignature && !this.signedEntries.has(entry.exchangeId)) {
-      this.signedEntries.set(entry.exchangeId, freezeHostEntry(entry))
-    }
+    const key = entry?.hostSignature ? parseExchangeId(entry.exchangeId) : null
+    if (entry && key !== null && !this.signedEntries.has(key)) this.signedEntries.set(key, freezeHostEntry(entry))
   }
 
   private recordSideChannels(src: {
@@ -989,11 +990,14 @@ export class HostFactLog {
   }
 
   /** Strictly read-only lookup of an immutable host fact. */
-  getExchange(id: string): Readonly<HostExchangeFact> | undefined { return this.exchanges.get(id) }
+  getExchange(id: string): Readonly<HostExchangeFact> | undefined {
+    const key = parseExchangeId(id)
+    return key === null ? undefined : this.exchanges.get(key)
+  }
 
   /** Host-authoritative capability emission/consumption summary for Auto-DAG causal inference. */
   getExchangeCapabilityFlow(id: string): HostExchangeCapabilityFlow | undefined {
-    const fact = this.exchanges.get(id)
+    const fact = this.getExchange(id)
     if (!fact) return undefined
     const emitted = dedupNonEmpty([
       ...(fact.emittedCapabilities ?? []),
@@ -1027,7 +1031,7 @@ export class HostFactLog {
     const list: HostExchangeFact[] = []
     if (ids) {
       for (const id of dedupNonEmpty(ids)) {
-        const fact = this.exchanges.get(id)
+        const fact = this.getExchange(id)
         if (fact) list.push(fact)
       }
     } else {
@@ -1044,7 +1048,7 @@ export class HostFactLog {
    * to `'Lax'` (never `'None'`).
    */
   resolveSameSite(exchangeId: string): string | null {
-    const fact = this.exchanges.get(exchangeId)
+    const fact = this.getExchange(exchangeId)
     if (!fact || fact.credentialPlacement?.mixed || fact.ambientAuth !== 'cookie') return null
     const authCookie = fact.credentialPlacement?.authenticatingCookieName?.trim().toLowerCase() ?? null
     if (!authCookie) return 'Lax'
@@ -1063,10 +1067,10 @@ export class HostFactLog {
   /** Plane-2: scrubbed worker-facing view of a host fact via `EgressSanitizer` (NEVER mutates the stored fact). */
   buildWorkerView(
     id: string,
-    sanitizer: EgressSanitizer | undefined = this.sanitizer,
-    channel: EgressChannel = 'worker_rpc',
+    sanitizer: Ports.EgressSanitizerPort | undefined = this.sanitizer,
+    channel: Ports.KernelEgressChannel = 'worker_rpc',
   ): WorkerExchangeView | undefined {
-    const fact = this.exchanges.get(id)
+    const fact = this.getExchange(id)
     if (!fact) return undefined
     if (!sanitizer) {
       throw new Error('HostFactLog.buildWorkerView requires an injected EgressSanitizer (fail-closed; no unsanitized fallback).')
@@ -1096,7 +1100,7 @@ export class HostFactLog {
     exchangeId: string,
     overrides?: { arm?: ImpactStep['arm']; evidenceRole?: string },
   ): ImpactStep | undefined {
-    const fact = this.exchanges.get(exchangeId)
+    const fact = this.getExchange(exchangeId)
     if (!fact) return undefined
     const json = safeJsonParse(fact.rawResponseBody)
     const requestJson = fact.rawRequestBody !== null ? (safeJsonParse(fact.rawRequestBody) ?? fact.rawRequestBody) : undefined
@@ -1204,7 +1208,7 @@ export class HostFactLog {
     const effectiveSigningKey = options?.signingKey ?? this.signingKey
     const entries: HostTranscriptEntry[] = this.orderedExchanges().map(fact => {
       // Signatures cover the signed entry: project only explicit overrides that differ from it.
-      const signed = this.signedEntries.get(fact.exchangeId)
+      const signed = this.signedEntries.get(mintExchangeId(fact.exchangeId))
       const armOverride = options?.armOverrides?.get(fact.exchangeId)
       const roleOverride = options?.evidenceRoleOverrides?.get(fact.exchangeId)
       if (signed) {
@@ -1315,14 +1319,14 @@ export class HostFactLog {
     return log
   }
 
-  /** Immutable `HostFactLog` from a `TranscriptStore`; ordinal `rawRequestBodies` fill only keys with no store body. */
+  /** `HostFactLog` from a `TranscriptStore`; a captured request body binds only to its own exchange id + digest. */
   static fromTranscriptStore(
     store: TranscriptStore,
     opts?: {
       rawRequestBodies?: ReadonlyMap<string, string>
       rawResponseBodies?: ReadonlyMap<string, string>
       hostTranscript?: HostSignedTranscript | null
-      sanitizer?: EgressSanitizer
+      sanitizer?: Ports.EgressSanitizerPort
       runId?: string
     },
   ): HostFactLog {
@@ -1330,8 +1334,6 @@ export class HostFactLog {
     const log = new HostFactLog(omitUndefined({ sanitizer: opts?.sanitizer, runId: effRunId || undefined }))
     const hostEntriesById = new Map((opts?.hostTranscript?.entries ?? []).map(e => [e.exchangeId, e]))
     const records = store.list() as readonly VerifyTranscriptRecord[]
-    const k = (r: VerifyTranscriptRecord) => `${r.request?.method} ${r.request?.origin} ${r.request?.pathAndQuery}`
-    const stored = new Set(records.filter(r => store.requestBody?.(r.exchangeId) !== undefined).map(k))
     for (const record of records) {
       const hostEntry = hostEntriesById.get(record.exchangeId)
       const req = record.request
@@ -1340,8 +1342,9 @@ export class HostFactLog {
         ?? (hostEntry?.step.json !== undefined ? JSON.stringify(hostEntry.step.json) : undefined)
         ?? store.body(record.exchangeId)
         ?? null
+      const captured = opts?.rawRequestBodies?.get(record.exchangeId)
       const rawReq = store.requestBody?.(record.exchangeId)
-        ?? (stored.has(k(record)) ? undefined : opts?.rawRequestBodies?.get(record.exchangeId))
+        ?? (captured !== undefined && sha256Hex(captured) === req?.bodySha256 ? captured : undefined)
         ?? (hostEntry?.step.requestJson !== undefined
           ? stringifyJsonOrRaw(hostEntry.step.requestJson)
           : parseBodyFromCarrierText(hostEntry?.carrierText, hostEntry?.step.requestHeaders, rawResp))
@@ -1439,8 +1442,8 @@ export class HostFactLog {
   /** Record a brokered HTTP exchange + its originating request directly into this log. */
   recordBrokerExchange(
     exchangeId: string,
-    request: Pick<BrokerHttpRequest, 'origin' | 'method' | 'pathAndQuery' | 'headers' | 'body' | 'persona' | 'session'>,
-    exchange: BrokerExchangeResult,
+    request: Ports.KernelBrokerRequestPort,
+    exchange: Ports.KernelBrokerExchangePort,
     meta?: {
       arm?: ImpactStep['arm']
       armProvenance?: ArmProvenance

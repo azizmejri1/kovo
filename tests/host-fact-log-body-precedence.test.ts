@@ -14,6 +14,7 @@ function recordExchange(
   pathAndQuery: string,
   requestBody?: string,
   response: { status: number; body: string } = { status: 200, body: '{}' },
+  wireBody: string | undefined = requestBody,
 ) {
   return store.record({
     op: 'http',
@@ -24,8 +25,8 @@ function recordExchange(
       method,
       pathAndQuery,
       headers: { 'content-type': 'application/json' },
-      bodyBytes: Buffer.byteLength(requestBody ?? ''),
-      bodySha256: sha256(requestBody ?? ''),
+      bodyBytes: Buffer.byteLength(wireBody ?? ''),
+      bodySha256: sha256(wireBody ?? ''),
       personaHandle: 'alice',
       actorRoleLabel: null,
       nonce: 'n-body-precedence',
@@ -47,8 +48,16 @@ test('host fact log: store request body (or its absence) beats ordinal capture c
   // ex1: empty body (store records nothing); ex2: same (method, origin, path) with a body.
   const ex1 = recordExchange(store, 'POST', '/api/items/7/publish')
   const ex2 = recordExchange(store, 'POST', '/api/items/7/publish', '{"force":true}')
-  // ex3: a key where the store recorded no request body at all (capture-only gap).
-  const ex3 = recordExchange(store, 'PUT', '/api/items/7')
+  // ex3: a key where the store recorded no request body at all (capture-only gap); the request digest still
+  // binds the body that went on the wire, exactly as `requestMeta.bodySha256` does in production.
+  const ex3 = recordExchange(
+    store,
+    'PUT',
+    '/api/items/7',
+    undefined,
+    undefined,
+    '{"title":"renamed"}',
+  )
   assert.equal(store.requestBody(ex1.exchangeId), undefined)
   assert.equal(store.requestBody(ex2.exchangeId), '{"force":true}')
   assert.equal(store.requestBody(ex3.exchangeId), undefined)

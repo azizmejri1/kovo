@@ -37,6 +37,7 @@ import {
   KERNEL_SPI_VERSION,
   assertSynchronousVerdict,
   createKernelEnv,
+  mintKernelConfirmedVerdict,
   type Kernel,
   type KernelEnv,
   type KernelEnvInput,
@@ -178,7 +179,8 @@ export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
       const isolatedPolicy = policyContext.publicnessReplayBudget || (!policyContext.runId && !policyContext.publicnessReplayProbe)
         ? policyContext
         : { ...policyContext, publicnessReplayBudget: (instancePublicnessBudget ??= new PublicnessReplayBudgetLedger()) }
-      return assertSynchronousVerdict(registry.evaluate(factLog, pointerRef, isolatedPolicy), 'kernel.evaluateTerminalOracle')
+      const res = assertSynchronousVerdict(registry.evaluate(factLog, pointerRef, isolatedPolicy), 'kernel.evaluateTerminalOracle')
+      return res.confirmed ? mintKernelConfirmedVerdict(res) : res
     },
     classifyTerminalEffect: (...args: Parameters<typeof classifyTerminalEffect>) => assertSynchronousVerdict(classifyTerminalEffect(...args), 'kernel.classifyTerminalEffect'),
     evaluateScaCorroboratedCve: (...args: Parameters<typeof evaluateScaCorroboratedCve>) => assertSynchronousVerdict(evaluateScaCorroboratedCve(...args), 'kernel.evaluateScaCorroboratedCve'),

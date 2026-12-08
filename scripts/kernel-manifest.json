@@ -5,6 +5,8 @@
     "src/server/composite-receipt.ts",
     "src/server/composite-terminal.ts",
     "src/server/core/http/next-flight.ts",
+    "src/server/core/ids/custody-ids.ts",
+    "src/server/core/ports/kernel-host-ports.ts",
     "src/server/core/text/response-similarity.ts",
     "src/server/core/url/path-shape.ts",
     "src/server/evidence-provenance.ts",
@@ -137,6 +139,26 @@
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
         "src/server/kernel/oracles/protocol-state.ts::evaluateProtocolStateOracle",
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
+      ]
+    },
+    {
+      "file": "src/server/core/ids/custody-ids.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+      ]
+    },
+    {
+      "file": "src/server/core/ports/kernel-host-ports.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
       ]
     },
     {

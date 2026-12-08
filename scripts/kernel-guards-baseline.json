@@ -6,10 +6,10 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 96,
-    "totalBytes": 2846882,
+    "manifestFiles": 99,
+    "totalBytes": 2852865,
     "over35KB": 11,
-    "over160CharLines": 478,
+    "over160CharLines": 477,
     "is2xxCopies": 0,
     "deniedStatusCopies": 0
   },

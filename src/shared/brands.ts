@@ -19,6 +19,8 @@ declare const scopedPathTag: unique symbol
 declare const scopedRepoPathTag: unique symbol
 declare const scopedScratchPathTag: unique symbol
 declare const scopedArtifactPathTag: unique symbol
+declare const exchangeIdTag: unique symbol
+declare const kernelConfirmedVerdictTag: unique symbol
 
 /** Custody identifiers that become filesystem segments: pairwise non-assignable string brands. */
 export type RunId = string & { readonly [runIdTag]: true }
@@ -26,6 +28,18 @@ export type SessionId = string & { readonly [sessionIdTag]: true }
 export type ArtifactId = string & { readonly [artifactIdTag]: true }
 /** Content-addressed artifact blob id (`blob-<64 lowercase hex>`). */
 export type BlobRef = string & { readonly [blobRefTag]: true }
+
+/** Host exchange id: the single custody key of `HostFactLog` exchanges / signed entries (never a route tuple). */
+export type ExchangeId = string & { readonly [exchangeIdTag]: true }
+
+/**
+ * Frozen witness that the R3-05 confirmation kernel synchronously evaluated a verdict to `confirmed: true`.
+ * Minted only by `mintKernelConfirmedVerdict` (`src/server/kernel/spi.ts`), callable only from kernel files.
+ */
+export type KernelConfirmedVerdict<T extends { readonly confirmed: boolean }> = Readonly<T> & {
+  readonly confirmed: true
+  readonly [kernelConfirmedVerdictTag]: true
+}
 
 /** Filesystem paths proven to resolve inside a verified jail root (no NUL, `..`, or symlink escape). */
 type ScopedPath = string & { readonly [scopedPathTag]: true }
