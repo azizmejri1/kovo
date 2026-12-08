@@ -293,7 +293,7 @@
           "path": "/api/profile",
           "requestBody": {
             "displayName": "Mia",
-            "billingAdmin": true
+            "role": "owner"
           },
           "status": 200,
           "responseJson": {

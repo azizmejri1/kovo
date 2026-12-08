@@ -7,6 +7,7 @@ import { hasPublicAccessVeto, isHttp2xx, isObjectIdKey, isSubstantiveSuccess } f
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import {
   assessMintedCapabilityEscalation, assessOwnerExclusiveCanaryRead, isStrictAuthzDenial, nonCredHeadersMatch, type CausalArm,
+  type CausalOutcome,
 } from '../support/capability-lattice.ts'
 import { foldOutcome, foldStatus, outcomeIsAuthDenial, outcomeIsOk, outcomeIsRedirect } from '../support/typed-outcome.ts'
 import { collectSubjectIds, credKey, requestTokens, samePathAndQuery } from './intra-tenant-rbac-helpers.ts'
@@ -39,7 +40,7 @@ export const isDynamicRolePremise = (p: { readonly kind: string }): p is Dynamic
 export interface DynamicPremiseContext {
   readonly graph: EvidenceFactGraph; readonly transcript: readonly Ex[]; readonly probe: Ex
   readonly pf: FactExchange; readonly tenant: string; readonly atLeast: (role: string | null) => boolean
-  readonly privControlKey: string | null
+  readonly privControlKey: string | null; readonly below: (role: string) => boolean
 }
 export type DynamicCheckResult =
   | { readonly ok: true; readonly anonControlId?: string } | { readonly ok: false; readonly code: string; readonly reason: string }
@@ -458,7 +459,7 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
 }
 export const isDynamicDeleteProbe = (p: { readonly kind: string; readonly probeEffectRank?: number }, pf: FactExchange): boolean =>
   p.kind === 'dynamic_sibling_denial' ? p.probeEffectRank === 2 : p.kind === 'server_page_gate' && (p.probeEffectRank === 2 || pf.method === 'DELETE')
-/** Tier 3 delegation: resolve host transcript ids to graph arms; the causal verdict lives in the capability lattice. */
+/** Tier 3: resolve host transcript ids to graph arms; the capability lattice owns the causal verdict. */
 function validateCausalEscalation(p: CausalEscalationPremise, ctx: DynamicPremiseContext): DynamicCheckResult {
   const byFact = new Map<string, Ex>()
   for (const ex of ctx.transcript) byFact.set(oracleFactId(ex), ex)
@@ -472,25 +473,24 @@ function validateCausalEscalation(p: CausalEscalationPremise, ctx: DynamicPremis
     return e ? arm(e.fact) : null
   }
   const base = { graph: ctx.graph, tenant: ctx.tenant, pf: arm(ctx.pf), arm }
-  const anonOk = (factId?: string): DynamicCheckResult => {
-    const id = factId ? byFact.get(factId)?.exchangeId : undefined
-    return id ? { ok: true, anonControlId: id } : OK
-  }
+  let r: CausalOutcome
   if (p.mode === 'minted_capability_escalation') {
     const [privG, memberBase, uB, uA] = [p.privGId, p.memberBaseId, p.uBId, p.uAId].map(pick)
     if (!privG || !memberBase || !uB || !uA) return no('causal_witness_not_found', 'privG, memberBase, uB and uA required')
-    const r = assessMintedCapabilityEscalation({ ...base, privG, memberBase, uB, uA })
-    return r.ok ? anonOk(r.anonControlFactId) : no(r.rejectedBy, `minted_capability_escalation rejected at ${r.failedStage}`)
-  }
-  if (p.mode !== 'owner_exclusive_canary_read') return no('invalid_causal_escalation_mode', 'unsupported causal_escalation mode')
-  const [ownerSeed, ownerRead, memberDenied] = [p.ownerSeedId, p.ownerReadId, p.memberDeniedId].map(pick)
-  if (!ownerSeed || !ownerRead || !memberDenied) return no('causal_witness_not_found', 'ownerSeed, ownerRead and memberDenied required')
-  const canary = typeof p.canary === 'string' ? p.canary : ''
-  const r = assessOwnerExclusiveCanaryRead({ ...base, ownerSeed, ownerRead, memberDenied, canary })
-  if (!r.ok) return no(r.rejectedBy, `owner_exclusive_canary_read rejected at ${r.failedStage}`)
-  const alive = resolveAlive(tx, p.memberAliveId, memberDenied.fact, ctx)
-  return alive && extractPrincipalSelfIds(alive.fact.responseJson).size === 1
-    ? anonOk(r.anonControlFactId) : no('denial_witness_session_unproven', 'post-denial principal-shaped ID-free memberAlive 2xx required')
+    r = assessMintedCapabilityEscalation({ ...base, privG, memberBase, uB, uA, grantsRole: ctx.below })
+  } else if (p.mode === 'owner_exclusive_canary_read') {
+    const [ownerSeed, ownerRead, memberDenied] = [p.ownerSeedId, p.ownerReadId, p.memberDeniedId].map(pick)
+    if (!ownerSeed || !ownerRead || !memberDenied) return no('causal_witness_not_found', 'ownerSeed, ownerRead and memberDenied required')
+    const alive = resolveAlive(tx, p.memberAliveId, memberDenied.fact, ctx)
+    if (!alive || extractPrincipalSelfIds(alive.fact.responseJson).size !== 1) {
+      return no('denial_witness_session_unproven', 'post-denial principal-shaped ID-free memberAlive 2xx required')
+    }
+    const canary = typeof p.canary === 'string' ? p.canary : ''
+    r = assessOwnerExclusiveCanaryRead({ ...base, ownerSeed, ownerRead, memberDenied, canary, memberAlive: alive.fact })
+  } else return no('invalid_causal_escalation_mode', 'unsupported causal_escalation mode')
+  if (!r.ok) return no(r.rejectedBy, `${p.mode} rejected at ${r.failedStage}`)
+  const id = r.anonControlFactId && byFact.get(r.anonControlFactId)?.exchangeId
+  return id ? { ok: true, anonControlId: id } : OK
 }
 export const validateDynamicPremise = (p: DynamicRolePremise, ctx: DynamicPremiseContext): DynamicCheckResult =>
   p.kind === 'server_page_gate' ? validateServerPageGate(p, ctx)

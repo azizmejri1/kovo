@@ -230,7 +230,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
     return (r: string | null) => normStr(r) === reqRole || (k >= 0 && intraTenantRoleRank(r) >= k)
   }
   const dynCtx = (reqRole: string): DynamicPremiseContext => ({
-    graph, transcript: input.transcript!, probe, pf: probeFact, tenant, atLeast: atLeastFor(reqRole),
+    graph, transcript: input.transcript!, probe, pf: probeFact, tenant, atLeast: atLeastFor(reqRole), below,
     privControlKey: input.privilegedControlExchange ? oracleFactId(input.privilegedControlExchange) : null,
   })
   const prem = validatePremise(input.premise, below, probeFact, dynCtx)

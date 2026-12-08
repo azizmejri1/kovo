@@ -121,6 +121,7 @@ export const REFUTED_KERNEL_REJECT_CODES: Readonly<Record<string, true>> = Objec
   causal_sequence_invalid: true,
   causal_side_door_addresses_entity: true,
   causal_side_door_not_exposed: true,
+  causal_unlock_privilege_unbound: true,
   causal_unlock_step_shared: true,
   causal_unlock_tenant_unbound: true,
   challenge_not_distinct: true,

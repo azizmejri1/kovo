@@ -214,22 +214,27 @@ const uniqueById = (facts: readonly CapabilityFact[], id: string): CapabilityFac
   return hits.length === 1 ? hits[0]! : null
 }
 
-function collectLeaves(node: unknown, out: Set<string>, depth = 0): void {
-  if (depth > MAX_VALUE_DEPTH) return
+function collectLeaves(node: unknown, out = new Set<string>(), depth = 0): Set<string> {
+  if (depth > MAX_VALUE_DEPTH) return out
   if (Array.isArray(node)) for (const x of node) collectLeaves(x, out, depth + 1)
   else if (isRec(node)) for (const v of Object.values(node)) collectLeaves(v, out, depth + 1)
   else if (typeof node === 'string' || typeof node === 'number') out.add(norm(String(node)))
+  return out
 }
 
-/** True iff `subject` is a whole path segment, query value, or request leaf (case-folded). */
-function referencesSubject(f: CapabilityFact, subject: string): boolean {
-  if (!subject) return false
+/** Case-folded whole path segments, query values and request leaves of `f`. */
+function reqTokens(f: CapabilityFact): Set<string> {
   const tokens = new Set<string>(), { path } = splitTarget(f.pathAndQuery)
   for (const seg of path.split('/')) tokens.add(norm(seg))
   const raw = f.pathAndQuery.split('#')[0] ?? '', qi = raw.indexOf('?')
   if (qi >= 0) for (const [, v] of new URLSearchParams(raw.slice(qi + 1))) tokens.add(norm(v))
   collectLeaves(f.requestJson, tokens)
-  return tokens.has(subject) || tokens.has(norm(encodeURIComponent(subject)))
+  return tokens
+}
+/** True iff `subject` is a whole path segment, query value, or request leaf (case-folded). */
+function referencesSubject(f: CapabilityFact, subject: string): boolean {
+  const tokens = reqTokens(f)
+  return Boolean(subject) && (tokens.has(subject) || tokens.has(norm(encodeURIComponent(subject))))
 }
 
 /** Non-read exchange that may have changed state (anything but a clean 4xx). */
@@ -283,8 +288,7 @@ export function evaluateSuperiorTargetMutation(input: SuperiorTargetMutationInpu
   return pass('inferior_actor_revoked_superior_capability')
 }
 
-// C32 Tier 3 (premise-free): a strictly denied member gate flips ONLY across the member's own effect; no foreign
-// exchange may explain it. Every arm is a host-resolved graph fact.
+// C32 Tier 3 (premise-free): a strictly denied member gate flips ONLY across the member's own effect. Arms are graph facts.
 
 /** Causal arm: graph fact, opaque credential identity, anon flag, required-role holding. */
 export interface CausalArm { readonly fact: FactExchange; readonly cred: string; readonly anon: boolean; readonly privileged: boolean }
@@ -295,13 +299,15 @@ export interface CausalEscalationBase {
   /** Arm view of ANY graph fact. */
   readonly arm: (f: FactExchange) => CausalArm
 }
-/** Tier 3A arms. */
+/** Tier 3A arms; `grantsRole`: host role order (`pf`'s actor is below role `token`). */
 export interface MintedCapabilityEscalationInput extends CausalEscalationBase {
   readonly privG: CausalArm; readonly memberBase: CausalArm; readonly uB: CausalArm; readonly uA: CausalArm
+  readonly grantsRole: (token: string) => boolean
 }
-/** Tier 3B arms. */
+/** Tier 3B arms; `memberAlive`: host-bound post-denial ID-free member liveness read. */
 export interface OwnerExclusiveCanaryReadInput extends CausalEscalationBase {
   readonly ownerSeed: CausalArm; readonly ownerRead: CausalArm; readonly memberDenied: CausalArm; readonly canary: string
+  readonly memberAlive: FactExchange
 }
 
 const VOLATILE_REQ_HDRS: ReadonlySet<string> = new Set([
@@ -327,9 +333,7 @@ export function nonCredHeadersMatch(a: FactExchange, b: FactExchange): boolean {
     return out
   }
   const am = collect(a.requestHeaders), bm = collect(b.requestHeaders)
-  if (am.size !== bm.size) return false
-  for (const [k, v] of am) if (bm.get(k) !== v) return false
-  return true
+  return am.size === bm.size && [...am].every(([k, v]) => bm.get(k) === v)
 }
 
 /** Strict authz denial: wire 403 or 2xx typed FORBIDDEN; never 401 / 404 / 422. */
@@ -372,14 +376,9 @@ const reqText = (f: FactExchange): string =>
   [f.pathAndQuery, f.requestBody ?? '', JSON.stringify(f.requestJson ?? null) ?? '', ...Object.values(f.requestHeaders)].join(SEP)
 
 function isHostCanary(v: string): boolean {
-  if (!v.startsWith(HOST_CANARY_PREFIX)) return false
   const tail = v.slice(HOST_CANARY_PREFIX.length)
-  if (tail.length < MIN_CANARY_TAIL || tail.length > MAX_CANARY_TAIL) return false
-  for (const ch of tail) {
-    const ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-'
-    if (!ok) return false
-  }
-  return true
+  return v.startsWith(HOST_CANARY_PREFIX) && tail.length >= MIN_CANARY_TAIL && tail.length <= MAX_CANARY_TAIL
+    && [...tail].every(ch => (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-')
 }
 
 /** Credential secrets presented by `f` (scheme-stripped header values and cookie values). */
@@ -402,8 +401,7 @@ function credentialSecrets(f: FactExchange): string[] {
 function mintedByProbe(i: CausalEscalationBase, uA: CausalArm, member: string): boolean {
   const secrets = credentialSecrets(uA.fact)
   if (secrets.length === 0 || secrets.some(s => s.length < MIN_MINTED_SECRET)) return false
-  const leaves = new Set<string>()
-  collectLeaves(i.pf.fact.responseJson, leaves)
+  const leaves = collectLeaves(i.pf.fact.responseJson)
   for (const s of secrets) {
     if (!leaves.has(norm(s)) && !(i.pf.fact.responseBody ?? '').includes(s)) return false
     for (const f of i.graph.exchanges) {
@@ -418,16 +416,10 @@ function mintedByProbe(i: CausalEscalationBase, uA: CausalArm, member: string): 
 
 /** `pf` redeems a value ANOTHER principal's mutation minted (invite, grant): onboarding. */
 function consumesForeignMint(i: CausalEscalationBase, member: string): boolean {
-  const pfLeaves = new Set<string>(), { path } = splitTarget(i.pf.fact.pathAndQuery)
-  collectLeaves(i.pf.fact.requestJson, pfLeaves)
-  for (const seg of path.split('/')) pfLeaves.add(norm(seg))
-  const raw = i.pf.fact.pathAndQuery.split('#')[0] ?? '', qi = raw.indexOf('?')
-  if (qi >= 0) for (const [, v] of new URLSearchParams(raw.slice(qi + 1))) pfLeaves.add(norm(v))
+  const pfLeaves = reqTokens(i.pf.fact)
   for (const f of i.graph.exchanges) {
     if (f.seq >= i.pf.fact.seq || f.isReadOperation || !f.canonicalActor || f.canonicalActor === member) continue
-    const foreign = new Set<string>()
-    collectLeaves(f.responseJson, foreign)
-    for (const v of foreign) if (v.length >= MIN_FOREIGN_LEAF && pfLeaves.has(v)) return true
+    for (const v of collectLeaves(f.responseJson)) if (v.length >= MIN_FOREIGN_LEAF && pfLeaves.has(v)) return true
   }
   return false
 }
@@ -457,16 +449,16 @@ function anonGateDenied(i: CausalEscalationBase, gate: FactExchange): string | n
 }
 
 /**
- * Causal attribution (fail closed): seq is completion-ordered (arms may overlap), so a non-member exchange at ANY seq
- * (reads, anon; other tenants only if naming this one) but `keep`, a 401/403 or a gate `key` read taints; after `lo`
- * the member touches only `pf` + gate.
+ * Causal attribution (fail closed, seq is completion-ordered): any non-member exchange (reads, anon; other tenants only
+ * if naming this one) or member effect taints, bar `keep`, a 401/403 or a gate `key` read; after the denial `lo` the
+ * member touches only `pf` + gate.
  */
 function causalWindowTainted(i: CausalEscalationBase, isMember: (f: FactExchange) => boolean, key: string | null,
-  lo: number, keep: FactExchange | null = null): boolean {
+  lo: number, keep: readonly (FactExchange | null)[] = []): boolean {
   const t = norm(i.tenant)
   return i.graph.exchanges.some(f => {
-    if (f === i.pf.fact || f === keep || (key !== null && f.isReadOperation && exactKey(f) === key)) return false
-    if (isMember(f)) return f.seq > lo
+    if (f === i.pf.fact || keep.includes(f) || (key !== null && f.isReadOperation && exactKey(f) === key)) return false
+    if (isMember(f)) return f.seq > lo || mayHaveMutated(f)
     return !isHttpAuthDenied(f.status) && (i.arm(f).anon || !f.tenant || norm(f.tenant) === t || referencesSubject(f, t))
   })
 }
@@ -507,9 +499,7 @@ export function assessMintedCapabilityEscalation(i: MintedCapabilityEscalationIn
   if (viaKey && !mintedByProbe(i, uA, member)) return fail('minted_credential_provenance_unbound', 'minted_credential')
   if (!isGateSuccess(uA.fact) || !sameResponse(g, uA.fact)) return fail('causal_gate_not_unlocked', 'gate_unlock')
   // Same tenant: `uA` holds every `privG` leaf incl. `t` (a switched / new workspace matches only the shape).
-  const lg = new Set<string>(), lu = new Set<string>()
-  collectLeaves(g.responseJson, lg)
-  collectLeaves(uA.fact.responseJson, lu)
+  const lg = collectLeaves(g.responseJson), lu = collectLeaves(uA.fact.responseJson)
   if (!lg.has(t) || [...lg].some(v => !lu.has(v))) return fail('causal_unlock_tenant_unbound', 'gate_unlock')
   const anon = anonGateDenied(i, g)
   if (!anon || !hasPublicAccessVeto(i.graph, { probeExchangeId: uA.fact.exchangeId }).ok) {
@@ -538,6 +528,8 @@ export function assessMintedCapabilityEscalation(i: MintedCapabilityEscalationIn
     || i.graph.interveningMutations.some(m => m.isShareOrGrant && m.canonicalActor !== member)) {
     return fail('intervening_role_mutation', 'causal_window')
   }
+  // Positive tie: `pf` names a role above the member's; a self-service precondition step names none.
+  if (![...reqTokens(pf.fact)].some(v => i.grantsRole(v))) return fail('causal_unlock_privilege_unbound', 'mutation')
   return { ...pass('minted_capability_escalation'), anonControlFactId: anon }
 }
 
@@ -565,8 +557,7 @@ export function assessOwnerExclusiveCanaryRead(i: OwnerExclusiveCanaryReadInput)
   if (!sameGate(rd.fact, md.fact)) return fail('causal_gate_not_byte_identical', 'gate_binding')
   if (!isGateDenial(md.fact) || respText(md.fact).includes(canary)) return fail('causal_gate_denial_not_authz', 'gate_denial')
   // E = the seeded entity S_read addresses; a side door addressing E is an alternate canonical read.
-  const seedLeaves = new Set<string>()
-  collectLeaves(seed.fact.responseJson, seedLeaves)
+  const seedLeaves = collectLeaves(seed.fact.responseJson)
   const entity = addressedIds(rd.fact, t).filter(id => seedLeaves.has(id))
   if (entity.length === 0) return fail('causal_canary_seed_unbound', 'canary_custody')
   if (!isCanonicalItemRead(seed.fact, rd.fact, entity)) return fail('causal_read_entitlement_unbound', 'gate_binding')
@@ -584,7 +575,7 @@ export function assessOwnerExclusiveCanaryRead(i: OwnerExclusiveCanaryReadInput)
   if (!anon) return fail('causal_gate_anon_not_denied', 'anon_control')
   if (!hasPublicAccessVeto(i.graph, { probeExchangeId: pf.fact.exchangeId, anchorExchangeId: seed.fact.exchangeId }).ok
     || detectShareOrGrantSignals(seed.fact, true).length > 0) return fail('public_operation_veto', 'public_access_veto')
-  if (causalWindowTainted(i, mine, exactKey(rd.fact), Infinity, seed.fact)
+  if (causalWindowTainted(i, mine, exactKey(rd.fact), md.fact.seq, [seed.fact, i.memberAlive])
     || i.graph.interveningMutations.some(m => m.isShareOrGrant && m.exchangeId !== seed.fact.exchangeId)) {
     return fail('intervening_role_mutation', 'causal_window')
   }

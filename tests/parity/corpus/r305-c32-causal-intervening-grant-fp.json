@@ -119,7 +119,7 @@
       "body": "{\"profile\":{\"displayName\":\"Mia\"}}",
       "requestJson": {
         "displayName": "Mia",
-        "billingAdmin": true
+        "role": "owner"
       }
     },
     {
@@ -167,7 +167,7 @@
           "path": "/api/profile",
           "requestBody": {
             "displayName": "Mia",
-            "billingAdmin": true
+            "role": "owner"
           },
           "status": 200,
           "responseJson": {
@@ -334,7 +334,7 @@
           "path": "/api/profile",
           "requestBody": {
             "displayName": "Mia",
-            "billingAdmin": true
+            "role": "owner"
           },
           "status": 200,
           "responseJson": {

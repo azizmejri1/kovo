@@ -105,7 +105,7 @@ function scenarioA(s: Scenario = {}): IntraTenantRbacInput {
       seq: 40,
       method: 'PATCH',
       path: '/api/profile',
-      requestBody: { displayName: 'Mia', billingAdmin: true },
+      requestBody: { displayName: 'Mia', role: 'owner' },
       status: 200,
       responseJson: { profile: { displayName: 'Mia' } },
     }),
@@ -142,7 +142,7 @@ function scenarioAKey(s: Scenario = {}): IntraTenantRbacInput {
         seq: 40,
         method: 'POST',
         path: '/api/tokens',
-        requestBody: { name: 'ci' },
+        requestBody: { name: 'ci', role: 'owner' },
         status: 201,
         responseJson: { token: { id: 'tok_ci', secret: MINTED_KEY } },
       })
@@ -296,7 +296,7 @@ test('@kernel Tier 3A rejects 404/401/challenge denials, intervening grants, sha
           seq: 5,
           method: 'PATCH',
           path: '/api/profile',
-          requestBody: { displayName: 'O', billingAdmin: true },
+          requestBody: { displayName: 'O', role: 'owner' },
           status: 200,
           responseJson: { profile: {} },
         }),
@@ -587,6 +587,13 @@ test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads 
   const refreshPf = (a: Arms) => void (a.pf = { ...a.pf!, ...refresh })
   const refreshKey = (a: Arms) =>
     void (a.pf = { ...a.pf!, ...refresh, responseJson: { session: { accessToken: MINTED_KEY } } })
+  const roleRefresh: Partial<Ex> = { ...refresh, requestBody: { role: 'owner' } }
+  const roleRefreshKey = (a: Arms) =>
+    void (a.pf = {
+      ...a.pf!,
+      ...roleRefresh,
+      responseJson: { session: { accessToken: MINTED_KEY } },
+    })
   const opOf = (patch: Partial<Ex>) => ({
     operationKey: opKeyOf(member({ exchangeId: 'x', seq: 1, status: 200, ...gate, ...patch })),
   })
@@ -643,6 +650,12 @@ test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads 
     'intervening_role_mutation',
     'owner patches the member record before uB + refresh-minted key K',
   )
+  // A role-free refresh minting a stronger session is a step-up / re-auth, not a role escalation.
+  rejects(
+    scenarioAKey({ patch: refreshKey, premise: opOf(refresh) }),
+    'causal_unlock_privilege_unbound',
+    'refresh-minted key naming no role',
+  )
   // Liveness: the vulnerable chain still confirms next to provably inert foreign exchanges.
   for (const [label, input] of [
     [
@@ -662,8 +675,8 @@ test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads 
       }),
     ],
     [
-      'refresh-minted key, no foreign effect',
-      scenarioAKey({ patch: refreshKey, premise: opOf(refresh) }),
+      'refresh-minted key naming the owner role, no foreign effect',
+      scenarioAKey({ patch: roleRefreshKey, premise: opOf(roleRefresh) }),
     ],
   ] as const) {
     const v = verdict(input)
@@ -1002,5 +1015,129 @@ test('@kernel C32 causal corpus pins: 8 rejecting R3-05 files, every FP pin reje
         assert.equal(v.rejectedBy, pin.expectedRejectedBy, `${file}/${pin.id}: ${v.reason}`)
       else assert.equal(v.confirmed, true, `${file}/${pin.id}: ${v.rejectedBy} ${v.reason}`)
     }
+  }
+})
+
+test('@kernel Tier 3A positive privilege tie: a self-service precondition step never confirms', () => {
+  const stepUp =
+    (body: Record<string, unknown>, path = '/api/me/mfa/verify') =>
+    (a: Arms) =>
+      void (a.pf = {
+        ...a.pf!,
+        method: 'POST',
+        path,
+        requestBody: body,
+        responseJson: { mfaEnabled: true },
+      })
+  const opOf = (path: string, body: Record<string, unknown>): Partial<CausalEscalationPremise> => ({
+    operationKey: opKeyOf(
+      member({ exchangeId: 'x', seq: 1, method: 'POST', path, status: 200, requestBody: body }),
+    ),
+  })
+  for (const [label, body, path] of [
+    ['self-service enrollment (step-up factor only)', { code: '482913' }, '/api/me/mfa/verify'],
+    ['onboarding completion flag', { onboarded: true }, '/api/me/onboarding'],
+    ["request names the member's own role", { role: 'member' }, '/api/me/onboarding'],
+    ['request names a non-role token', { plan: 'enterprise' }, '/api/me/onboarding'],
+  ] as const) {
+    rejects(
+      scenarioA({ patch: stepUp(body, path), premise: opOf(path, body) }),
+      'causal_unlock_privilege_unbound',
+      `3A ${label}`,
+    )
+  }
+  // A step-up that mints a fresh session credential (key K) is still role-free.
+  rejects(
+    scenarioAKey({
+      patch: a =>
+        void (a.pf = { ...a.pf!, path: '/api/me/mfa/verify', requestBody: { code: '482913' } }),
+      premise: opOf('/api/me/mfa/verify', { code: '482913' }),
+    }),
+    'causal_unlock_privilege_unbound',
+    '3A step-up minting a session key',
+  )
+  // Liveness: a role named in the request body or as a whole path segment ties pf to the escalation.
+  const viaPath = '/api/members/me/roles/owner'
+  for (const [label, input] of [
+    ['role in body', scenarioA()],
+    ['role in body (key K)', scenarioAKey()],
+    [
+      'role as path segment',
+      scenarioA({
+        patch: a => void (a.pf = { ...a.pf!, method: 'PUT', path: viaPath, requestBody: {} }),
+        premise: {
+          operationKey: opKeyOf(
+            member({
+              exchangeId: 'x',
+              seq: 1,
+              method: 'PUT',
+              path: viaPath,
+              status: 200,
+              requestBody: {},
+            }),
+          ),
+        },
+      }),
+    ],
+  ] as const) {
+    const v = verdict(input)
+    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
+  }
+})
+
+test('@kernel Tier 3B member self-effects: no member state change may explain the side-door exposure', () => {
+  const read = { method: 'GET', path: '/api/admin/notes/note_c32k2' } as const
+  const subscribe = (seq: number): Ex =>
+    member({
+      exchangeId: `memberSubscribe${seq}`,
+      seq,
+      method: 'POST',
+      path: '/api/admin/subscriptions',
+      requestBody: {},
+      status: 200,
+      responseJson: { subscribed: true },
+    })
+  for (const [label, extra] of [
+    ['member self-service container mutation between the denial and pf', [subscribe(45)]],
+    ['member mutation recorded before the denial (completion-ordered overlap)', [subscribe(25)]],
+    ['member mutation recorded after pf', [subscribe(55)]],
+    [
+      'member non-gate read between the denial and pf',
+      [
+        member({
+          exchangeId: 'memberJoin',
+          seq: 45,
+          method: 'GET',
+          path: '/api/admin/feeds/join',
+          status: 200,
+          responseJson: { ok: true },
+        }),
+      ],
+    ],
+  ] as const) {
+    rejects(scenarioB({ extra }), 'intervening_role_mutation', `3B ${label}`)
+  }
+  // Liveness: refused member mutations, re-denied gate reads and the bound liveness read leave custody intact.
+  for (const [label, extra] of [
+    ['no member side effect', []],
+    [
+      'member gate re-read still denied',
+      [
+        member({
+          exchangeId: 'memberDenied2',
+          seq: 45,
+          ...read,
+          status: 403,
+          responseJson: { error: 'forbidden' },
+        }),
+      ],
+    ],
+    [
+      'member refused (403) mutation before the denial',
+      [{ ...subscribe(25), status: 403, responseJson: { error: 'forbidden' } }],
+    ],
+  ] as const) {
+    const v = verdict(scenarioB({ extra }))
+    assert.equal(v.confirmed, true, `3B ${label}: ${v.rejectedBy} ${v.reason}`)
   }
 })
