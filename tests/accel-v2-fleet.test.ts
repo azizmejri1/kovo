@@ -70,11 +70,11 @@ function fakePlacer(log: string[] = []) {
 const opts = (extra: Record<string, unknown> = {}) => ({ ...fleet.parseArgs([]), ...extra })
 
 describe('oss-fleet-split: partitioning + dry-run', () => {
-  it('routes the 8 default targets 4 + 4 to their topology home nodes', () => {
+  it('routes the 8 default targets 4 + 4 (+ 0 on app-less kovo-worker-3) to their topology home nodes', () => {
     const lanes = fleet.partitionTargets(fleet.DEFAULT_TARGETS, fleet.DEFAULT_WORKERS)
     assert.deepEqual(
       lanes.map((l: { targets: string[] }) => l.targets.length),
-      [4, 4],
+      [4, 4, 0],
     )
     assert.deepEqual(lanes[0].targets, ['formbricks', 'documenso', 'directus', 'twenty'])
     assert.deepEqual(lanes[1].targets, ['chatwoot', 'label-studio', 'xwiki', 'grafana'])
@@ -95,6 +95,7 @@ describe('oss-fleet-split: partitioning + dry-run', () => {
       [
         ['kovo-worker-1', 4],
         ['kovo-worker-2', 4],
+        ['kovo-worker-3', 0],
       ],
     )
     const twin = card.perTarget.find(
