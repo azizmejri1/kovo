@@ -93,6 +93,11 @@ export interface BrokerHttpRequest {
   authMutation?: BrokerAuthMutation
   /** Deliberate revocation testing only: lets a persona request reach a logout / signout path (default false). */
   allowSessionDestructive?: boolean
+  /**
+   * Opt out of session-expiry auto re-auth for this exchange (default false): an expired-session response is returned
+   * as-is instead of triggering a persona re-login + retry (blind seed probes against unknown mounts).
+   */
+  disableAutoReauth?: boolean
   probeClass?: string
   cacheVerify?: boolean
   traceId?: string
@@ -110,6 +115,23 @@ export interface BrokerHttpRequest {
   /** Host-only in-process hook delivering pre-redaction response body & headers strictly for host capability sealing. Never exposed on BrokerExchangeResult. */
   onRawResponse?: (raw: { body: string; headers: Record<string, string> }) => void
 }
+
+/** Caller bounds for one persona re-auth: the abort signal and the pool credential generation it observed. */
+export interface BrokerReauthOptions {
+  signal?: AbortSignal
+  observedGeneration?: number
+}
+
+/**
+ * Rate-limited persona re-authentication invoked by the broker on a persona-bound session expiry. `options` bounds it
+ * by the caller's abort signal and dedups by observed generation. Returning true retries the request once.
+ */
+export type BrokerReauthHandler = (
+  personaHandle: string,
+  runId?: string,
+  origin?: string,
+  options?: BrokerReauthOptions,
+) => Promise<boolean | void>
 
 export type WireCredentialSource =
   | 'none'

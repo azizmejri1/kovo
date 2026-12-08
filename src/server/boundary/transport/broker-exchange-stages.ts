@@ -83,6 +83,7 @@ export interface ExchangeHopState {
   ks: GlobalKillSwitch
   started: number
   deadline: AbortSignal
+  signal?: AbortSignal // caller-bound exchange signal (captured at slot lease); bounds persona re-auth
   effectivePersona: Awaited<ReturnType<RequestBroker['resolveEffectivePersonaHeaders']>>
   personaHeaders: PreparedHttp['resolvedPersonaHeaders']
   url: URL
@@ -489,6 +490,7 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
         },
       ),
     )
+    s.signal ??= lease.signal
     s.deadline = AbortSignal.any([lease.signal, AbortSignal.timeout(s.timeoutMs)]) // wire clock starts after admission
     return chosenAddress
   }
@@ -573,10 +575,9 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
   }
 
   /**
-   * Session-expiry auto-refresh: when the response shows an expired persona session (status / redirect / protocol
-   * envelope, or a request-context soft-200 RPC expiry the `PersonaSessionKeeper` judges unexpected), invoke the
-   * rate-limited re-auth (or isolated re-mint) callback once — single-flighted per persona. `null` when no refresh applies.
-   */
+   * Session-expiry auto-refresh (unless `req.disableAutoReauth`): on an expired persona session (status / redirect / protocol
+   * envelope, or a soft-200 RPC expiry the `PersonaSessionKeeper` judges unexpected), run the caller-signal-bounded
+   * re-auth (or isolated re-mint) once, single-flighted per persona. `null` when no refresh applies. */
   protected async refreshExchangePersona(
     s: ExchangeHopState,
     req: BrokerHttpRequest,
@@ -588,6 +589,7 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
       ? this.mintIsolatedSessionHandler
       : this.reauthHandler
     if (
+      req.disableAutoReauth === true ||
       !s.includePersona ||
       !personaHandle ||
       req.authMutation ||
@@ -630,6 +632,7 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
         personaHandle,
         isolatedKey: s.effectivePersona.isolatedKey,
         jar: s.jar,
+        callerSignal: s.signal,
       }),
     )
     // A joiner's jar was not cleared by the shared refresh: drop its stale refreshed cookies too.

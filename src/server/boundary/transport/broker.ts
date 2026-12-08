@@ -36,7 +36,7 @@ import { resolveJarKey } from './broker-jar.ts'
 import type { DnsRecordResolver, TlsInspector } from './broker-race.ts'
 import {
   type BrokerAuditMeta, BrokerCircuitOpen, BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest,
-  type BrokerLoadEvent, BrokerThrottled, defaultMaxBodyBytes, hardMaxBodyBytes, maxRedirects,
+  type BrokerLoadEvent, type BrokerReauthHandler, BrokerThrottled, defaultMaxBodyBytes, hardMaxBodyBytes, maxRedirects,
   normalizeRunKey, type PublicAddress, type PublicObservation, type RawHttpResponse, type Resolver, type RouteScope,
 } from './broker-types.ts'
 import { defaultWsTransport, type WebsocketTransport } from './broker-ws.ts'
@@ -192,7 +192,7 @@ export type BrokerOptions = {
    * Rate-limited persona re-authentication invoked by the broker on a persona-bound 401.
    * Returning true retries the request once with freshly resolved persona headers.
    */
-  reauth?: (personaHandle: string, runId?: string, origin?: string) => Promise<boolean | void>
+  reauth?: BrokerReauthHandler
   /** Mint an isolated, non-persisted persona session for control / isolated session requests. */
   mintIsolatedSession?: MintIsolatedSessionHandler
   /** v7 M4: optional kill-switch instance (defaults to process-wide `globalKillSwitch`). */
