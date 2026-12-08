@@ -37,6 +37,10 @@ import {
 } from './next-action-on-demand.ts'
 import { routeModuleOf, type SwarmBlackboard } from './swarm-blackboard.ts'
 import { admitBlueprintGateA, type BlueprintGateLedger } from './swarm-blueprint-gate.ts'
+import {
+  LIVE_ACTION_PREMISE_REBOUND_EVENT,
+  rebindLiveServerAction,
+} from './tools/verify-finding-premises.ts'
 import { swarmModuleIsDead } from './swarm-unit-planning.ts'
 import type { SwarmWorkerAction } from './swarm-worker.ts'
 
@@ -186,6 +190,27 @@ function locationsOf(raw: unknown): SkepticLocation[] {
 }
 
 /**
+ * C32: write a paired Server Action back onto the run's live policy surface, so its static role premises bind the live
+ * `POST <page>#next-action:<id>` key a hunter replays (idempotent: an already-bound export re-binds nothing).
+ */
+function rebindPaired(
+  host: BlueprintEmitHost,
+  admission: BlueprintAdmission,
+  pair: { readonly actionId?: string; readonly exportName?: string; readonly page?: string },
+): { readonly actionId?: string } {
+  const { actionId, exportName, page } = pair
+  if (actionId && exportName && page) {
+    const rebound = rebindLiveServerAction(admission.repoDir, {
+      actionId,
+      exportName,
+      pageRoute: page,
+    })
+    if (rebound > 0) host.onEvent(LIVE_ACTION_PREMISE_REBOUND_EVENT, { rebound })
+  }
+  return actionId ? { actionId } : {}
+}
+
+/**
  * Bind the entrypoint: `actionId` must be a paired live Next-Action id (exact case restored from the surface); a
  * source-only export (`exportName` + `page`) is paired on demand (one page GET + chunk lookup). Unpairable exports
  * stay source-only leads (the hunter's brief names the export).
@@ -200,7 +225,7 @@ async function resolveActionId(
   const actions = host.knowledge.surface.serverActions
   if (rawId) {
     const paired = actions.find(a => a.actionId && a.actionId.toLowerCase() === rawId)
-    if (paired) return { actionId: paired.actionId }
+    if (paired) return rebindPaired(host, admission, paired)
     return {
       error: fail(
         'UNKNOWN_ACTION_ID',
@@ -212,7 +237,7 @@ async function resolveActionId(
   const page = text(action.page)
   if (!exportName || !page || !admission.fetchText) return {}
   const known = actions.find(a => a.actionId && a.exportName === exportName && a.page === page)
-  if (known) return { actionId: known.actionId }
+  if (known) return rebindPaired(host, admission, known)
   const res = await pairNextActionOnDemand(
     { origin, page, exportName },
     {
@@ -233,7 +258,9 @@ async function resolveActionId(
     ...(res.cacheRefused ? { cacheRefused: res.cacheRefused } : {}),
     ...(res.truncatedBytes ? { truncatedBytes: true } : {}),
   })
-  return res.paired ? { actionId: res.actionId } : {}
+  return res.paired
+    ? rebindPaired(host, admission, { actionId: res.actionId, exportName, page })
+    : {}
 }
 
 /** Request shape + oracle text of a blueprint (`proofPath` must be a staged `ctx.prove.*` method). */

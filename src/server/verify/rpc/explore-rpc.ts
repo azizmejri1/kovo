@@ -59,6 +59,10 @@ import {
   type ObservedScan,
 } from './explore-rpc-observed.ts'
 import { asRecord } from '../../verify-claims.ts'
+import {
+  LIVE_ACTION_PREMISE_REBOUND_EVENT,
+  rebindLiveServerAction,
+} from '../inline/role-premise-projection.ts'
 import { isGrantorPrivilege, markTenantPairTainted } from '../compiler/trace-witness-replayer.ts'
 import type { VerifyTranscriptRecord } from '../../verify-claims.ts'
 import {
@@ -156,6 +160,12 @@ export type ExploreSeamEvent =
       readonly grantorTenant: string
       readonly granteeHandle: string
       readonly granteeTenant: string
+    }
+  | {
+      /** C32: a catalog Server Action export re-bound `count` static role premises onto its live key. */
+      readonly name: typeof LIVE_ACTION_PREMISE_REBOUND_EVENT
+      readonly count: number
+      readonly op: ExploreRpcOp
     }
   | {
       /** One captured template replayed host-side (`count` = 1 replay request). */
@@ -325,11 +335,19 @@ export class ExploreRpcServer extends VerifyRpcServer {
       case 'ctx.actions':
         return this.listActions()
       case 'ctx.nextAction': {
-        const resolved = resolveNextActionArgs(
-          args,
-          this.explore.surface?.serverActions ?? [],
-          this.observedServerActions(),
-        )
+        const actions = this.explore.surface?.serverActions ?? []
+        const resolved = resolveNextActionArgs(args, actions, this.observedServerActions())
+        // C32 live write-back: the export's static role premises bind its paired `#next-action:` key from now on.
+        const paired = actions.find(a => a.exportName && a.actionId === resolved.actionId)
+        const count = paired?.exportName
+          ? rebindLiveServerAction(this.explore.reposDir, {
+              actionId: paired.actionId,
+              exportName: paired.exportName,
+              pageRoute: paired.page || nonEmpty(resolved.path) || '/',
+            })
+          : 0
+        if (count > 0)
+          this.explore.onSeamEvent?.({ name: LIVE_ACTION_PREMISE_REBOUND_EVENT, count, op })
         const shaped = shapeNextAction(resolved, this.shapeContext(resolved))
         return this.handleHttp(this.guarded(shaped, args, op), nonce, 'http')
       }

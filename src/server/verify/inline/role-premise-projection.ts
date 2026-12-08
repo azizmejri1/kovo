@@ -16,6 +16,12 @@ export interface PolicyRolePremiseInput {
   readonly file: string
   readonly line: number
   readonly evidenceSummary: string
+  /**
+   * Sibling premise attested by `resolveVerifiedRolePremise` (a verified white-box guard on a different handler of the
+   * same resource): the sibling group's guard is the resource-level policy, so it binds as the target's own guard even
+   * when no role-defining effect is inferred (structural provenance, never resource-name vocabulary).
+   */
+  readonly siblingAttested?: boolean
 }
 
 export const DYNAMIC_PARAM_SEG_RE = /^(?::[A-Za-z_]\w*|\{[^}]+\}|\[\[?(?:\.\.\.)?[^\]]+\]\]?)$/
@@ -176,7 +182,8 @@ export function buildHostRolePremisesFromPolicy(
         effectKind,
         changedField: DEFAULT_EFFECT_FIELD[effectKind],
       })
-    if (sib && rp.line > 0 && rp.file.trim() && rp.resource.trim() && namesRole) {
+    const sited = rp.line > 0 && rp.file.trim() !== '' && rp.resource.trim() !== '' && namesRole
+    if (sib && sited) {
       out.push({
         kind: 'whitebox_guard',
         ...base,
@@ -186,6 +193,17 @@ export function buildHostRolePremisesFromPolicy(
         guardPattern,
         scope: 'sibling',
         effectKind: sib,
+      })
+    } else if (!effectKind && rp.siblingAttested === true && sited) {
+      // Attested sibling group on a resource with no role-defining effect: its guard binds at the target's own handler.
+      out.push({
+        kind: 'whitebox_guard',
+        ...base,
+        file: rp.file,
+        line: rp.line,
+        symbol: rp.resource,
+        guardPattern,
+        scope: 'target',
       })
     }
   }
@@ -231,3 +249,49 @@ export const bindsThroughCandidate = (
   kind: PolicyRolePremiseInput['kind'],
   isRead: boolean,
 ): boolean => !isRead || kind !== 'sibling_handler_premise'
+
+/** Telemetry counter: a mid-run Server Action pairing re-bound static role premises onto its live `#next-action:` key. */
+export const LIVE_ACTION_PREMISE_REBOUND_EVENT = 'swarm.verify_finding.live_action_premise_rebound'
+
+/** One live Server Action pairing (`'use server'` export -> Next-Action id on a page) made after T=0. */
+export interface LiveServerActionPairing {
+  readonly actionId: string
+  readonly exportName: string
+  readonly pageRoute: string
+  /** Repo-relative declaring file, when the pairing site knows it (disambiguates a shared export name). */
+  readonly filePath?: string
+}
+/** Re-binds one pairing onto a live session's policy surface; returns the number of premises / leads re-bound. */
+export type LiveActionRebinder = (pairing: LiveServerActionPairing) => number
+
+/** Live run sessions' rebinders per repo root (registered on session attach, removed on its release). */
+const liveActionRebinders = new Map<string, Set<LiveActionRebinder>>()
+
+/** Register a session's rebinder for `repoRoot`; the returned unregister is idempotent (called by the session's release). */
+export function registerLiveActionRebinder(
+  repoRoot: string,
+  rebind: LiveActionRebinder,
+): () => void {
+  const set = liveActionRebinders.get(repoRoot) ?? new Set<LiveActionRebinder>()
+  liveActionRebinders.set(repoRoot, set.add(rebind))
+  return () => {
+    const cur = liveActionRebinders.get(repoRoot)
+    if (cur?.delete(rebind) && cur.size === 0) liveActionRebinders.delete(repoRoot)
+  }
+}
+
+/**
+ * C32: the ONE live write-back of a mid-run Server Action pairing (CAM `pairNextActionOnDemand`, REPL `ctx.nextAction`)
+ * into every live session policy surface of `repoRoot`, so `resolveHostRolePremises` binds the session's static premises
+ * for that export onto `POST <pageRoute>#next-action:<id>` instead of staying frozen at T=0. Returns the number of
+ * premises / leads re-bound (0 when no session is attached, the pairing is malformed, or the export is ambiguous).
+ */
+export function rebindLiveServerAction(
+  repoRoot: string | null | undefined,
+  pairing: LiveServerActionPairing,
+): number {
+  let rebound = 0
+  for (const rebind of repoRoot ? (liveActionRebinders.get(repoRoot) ?? []) : [])
+    rebound += rebind(pairing)
+  return rebound
+}
