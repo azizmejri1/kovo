@@ -321,7 +321,8 @@ export abstract class VerifyRpcExchangeBase extends VerifyRpcSessionBase {
     const prov = this.getOrCreateProvenance(exchangeId, startedAt)
     prov.timestampMs = startedAt
     prov.cleanSession = cleanSession
-    prov.rawRequestBody = brokerRequest.body
+    if (brokerRequest.body !== undefined) prov.rawRequestBody = brokerRequest.body
+    else delete prov.rawRequestBody
     prov.rawRequestOrigin = brokerRequest.origin
     prov.rawRequestParts = [
       brokerRequest.pathAndQuery,
@@ -335,7 +336,8 @@ export abstract class VerifyRpcExchangeBase extends VerifyRpcSessionBase {
       brokerRequest.body !== undefined ? this.scrubKernel(brokerRequest.body) : undefined
     prov.kernelPathAndQuery = kernelPath
     prov.kernelRequestHeaders = kernelReqHeaders
-    prov.kernelRequestBody = kernelReqBody
+    if (kernelReqBody !== undefined) prov.kernelRequestBody = kernelReqBody
+    else delete prov.kernelRequestBody
     if (authCapabilityActor) prov.authCapabilityActor = authCapabilityActor
     if (wireCredentialProvenance) prov.wireCredentialProvenance = wireCredentialProvenance
     if (authPlacement) prov.authPlacement = authPlacement
@@ -418,7 +420,7 @@ export abstract class VerifyRpcExchangeBase extends VerifyRpcSessionBase {
     wireProvenance?: WireCredentialProvenance,
   ): { authPlacement: HostAuthPlacement; stampedReqMeta: VerifyTranscriptRequest } {
     const authPlacement = buildHostAuthPlacement({
-      wireProvenance,
+      ...(wireProvenance !== undefined ? { wireProvenance } : {}),
       injectedAuthHeaders: applied.injectedAuthHeaders,
       capabilityTargets: applied.capabilityTargets,
       basePersonaAuthKind: applied.basePersonaAuthKind,

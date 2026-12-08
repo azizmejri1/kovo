@@ -312,8 +312,8 @@ function resolveFindingAttribution(
   const { cwe, category } = outcome.finding
   const fingerprintHash = computeFindingFingerprint({
     origin: outcome.origin,
-    cwe,
-    category,
+    ...(cwe !== undefined ? { cwe } : {}),
+    ...(category !== undefined ? { category } : {}),
     endpoint,
     method: resolved.method,
     ...(opId ? { opId } : {}),
