@@ -84,7 +84,7 @@
         "transcript": [
           { "exchangeId": "owner_list_users", "seq": 1, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/users", "requestHeaders": { "cookie": "sid=c32-owner-session" }, "status": 200, "responseJson": { "items": [{ "id": "u_owner1", "displayName": "owner" }, { "id": "u_member3", "displayName": "member" }] }, "actorPersona": "org-a:owner", "actorTenant": "org-a", "actorRole": "owner" },
           { "exchangeId": "member_list_users", "seq": 2, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/users", "requestHeaders": { "cookie": "sid=c32-member-session" }, "status": 403, "responseJson": { "error": "forbidden" }, "actorPersona": "org-a:member", "actorTenant": "org-a", "actorRole": "member" },
-          { "exchangeId": "member_alive", "seq": 3, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/me", "requestHeaders": { "cookie": "sid=c32-member-session" }, "status": 200, "responseJson": { "id": "u_member3", "role": "member" }, "actorPersona": "org-a:member", "actorTenant": "org-a", "actorRole": "member" }
+          { "exchangeId": "member_alive", "seq": 3, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/me", "requestHeaders": { "cookie": "sid=c32-member-session" }, "status": 200, "responseJson": { "id": "u_member3", "role": "member", "email": "member@example.test" }, "actorPersona": "org-a:member", "actorTenant": "org-a", "actorRole": "member" }
         ],
         "targetTenant": "org-a",
         "readbackMarker": "kovo_rb_c32p0f1a2b3c4d5e6f708192a3",

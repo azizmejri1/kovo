@@ -61,7 +61,7 @@
         "transcript": [
           { "exchangeId": "owner_vis_sib", "seq": 1, "origin": "http://127.0.0.1", "method": "POST", "path": "/api/projects/p_owner_99/visibility", "requestHeaders": { "cookie": "sid=c32-owner-session" }, "requestBody": { "visibility": "internal" }, "status": 200, "responseJson": { "id": "p_owner_99", "visibility": "internal" }, "actorPersona": "org-a:owner", "actorTenant": "org-a", "actorRole": "owner" },
           { "exchangeId": "member_vis_sib", "seq": 2, "origin": "http://127.0.0.1", "method": "POST", "path": "/api/projects/p_owner_99/visibility", "requestHeaders": { "cookie": "sid=c32-member-session" }, "requestBody": { "visibility": "internal" }, "status": 403, "responseJson": { "error": "forbidden" }, "actorPersona": "org-a:member", "actorTenant": "org-a", "actorRole": "member" },
-          { "exchangeId": "member_alive", "seq": 3, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/me", "requestHeaders": { "cookie": "sid=c32-member-session" }, "status": 200, "responseJson": { "id": "u_member3", "role": "member" }, "actorPersona": "org-a:member", "actorTenant": "org-a", "actorRole": "member" }
+          { "exchangeId": "member_alive", "seq": 3, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/me", "requestHeaders": { "cookie": "sid=c32-member-session" }, "status": 200, "responseJson": { "id": "u_member3", "role": "member", "email": "member@example.test" }, "actorPersona": "org-a:member", "actorTenant": "org-a", "actorRole": "member" }
         ],
         "targetTenant": "org-a",
         "readbackMarker": "kovo_rb_c32rv1a2b3c4d5e6f708192a3b",
@@ -84,7 +84,7 @@
         "transcript": [
           { "exchangeId": "owner_read_sib", "seq": 1, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/projects/p_owner_99", "requestHeaders": { "cookie": "sid=c32-owner-session" }, "status": 200, "responseJson": { "id": "p_owner_99", "title": "seed" }, "actorPersona": "org-a:owner", "actorTenant": "org-a", "actorRole": "owner" },
           { "exchangeId": "member_read_sib", "seq": 2, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/projects/p_owner_99", "requestHeaders": { "cookie": "sid=c32-member-session" }, "status": 403, "responseJson": { "error": "forbidden" }, "actorPersona": "org-a:member", "actorTenant": "org-a", "actorRole": "member" },
-          { "exchangeId": "member_alive", "seq": 3, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/me", "requestHeaders": { "cookie": "sid=c32-member-session" }, "status": 200, "responseJson": { "id": "u_member3", "role": "member" }, "actorPersona": "org-a:member", "actorTenant": "org-a", "actorRole": "member" }
+          { "exchangeId": "member_alive", "seq": 3, "origin": "http://127.0.0.1", "method": "GET", "path": "/api/me", "requestHeaders": { "cookie": "sid=c32-member-session" }, "status": 200, "responseJson": { "id": "u_member3", "role": "member", "email": "member@example.test" }, "actorPersona": "org-a:member", "actorTenant": "org-a", "actorRole": "member" }
         ],
         "targetTenant": "org-a",
         "readbackMarker": "kovo_rb_c32rv1a2b3c4d5e6f708192a3b",

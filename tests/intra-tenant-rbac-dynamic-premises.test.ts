@@ -123,7 +123,7 @@ function makePageGateInput(
           method: 'GET',
           path: '/api/me',
           status: 200,
-          responseJson: { id: 'u_member3', role: 'member' },
+          responseJson: { id: 'u_member3', role: 'member', email: 'member@example.test' },
         }))
   const priv = ownerEx({
     exchangeId: 'priv',
@@ -262,7 +262,7 @@ function makeSiblingEntityInput(
           method: 'GET',
           path: '/api/me',
           status: 200,
-          responseJson: { id: 'u_member3', role: 'member' },
+          responseJson: { id: 'u_member3', role: 'member', email: 'member@example.test' },
         }))
   const priv = ownerEx({
     exchangeId: 'priv',
@@ -393,6 +393,14 @@ test('@kernel c32 corpus pins: all 7 FP files + R3-05 review pins exist and ever
   assert.ok(
     reviewFiles.includes('r305-c32-review-foreign-id-alive-forged-subject-fp.json'),
     'missing final P0 foreign-id memberAlive FP pin',
+  )
+  assert.ok(
+    reviewFiles.includes('r305-c32-review-membership-wrapper-forged-subject-fp.json'),
+    'missing final P0 membership wrapper FP pin',
+  )
+  assert.ok(
+    reviewFiles.includes('r305-c32-review-membership-role-only-forged-subject-fp.json'),
+    'missing final P1 membership role-only/orgId FP pin',
   )
 
   for (const file of [...fpFiles, ...reviewFiles]) {
@@ -1061,7 +1069,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2)
         method: 'GET',
         path: '/api/me',
         status: 200,
-        responseJson: { id: 'u_member3', role: 'member' },
+        responseJson: { id: 'u_member3', role: 'member', email: 'member@example.test' },
       }),
     ],
     targetTenant: 'org-a',
@@ -1192,7 +1200,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2)
         method: 'GET',
         path: '/api/me',
         status: 200,
-        responseJson: { id: 'u_member3', role: 'member' },
+        responseJson: { id: 'u_member3', role: 'member', email: 'member@example.test' },
       }),
     ],
     targetTenant: 'org-a',
@@ -1270,7 +1278,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2)
         method: 'GET',
         path: '/api/me',
         status: 200,
-        responseJson: { id: 'u_member3', role: 'member' },
+        responseJson: { id: 'u_member3', role: 'member', email: 'member@example.test' },
       }),
     ],
   })
@@ -1361,7 +1369,7 @@ test('@kernel Tier 2 dynamic_sibling_denial Scope B: rejects pure creates (P0-2)
         method: 'GET',
         path: '/api/me',
         status: 200,
-        responseJson: { id: 'u_member3', role: 'member' },
+        responseJson: { id: 'u_member3', role: 'member', email: 'member@example.test' },
       }),
     ],
     targetTenant: 'org-a',
@@ -1430,7 +1438,7 @@ test('@kernel re-review #2 P0/P1: fail-closed memberAlive identity, multi-key pr
         method: 'GET',
         path: '/api/session',
         status: 200,
-        responseJson: { user: { id: 'u_member3', role: 'member' } },
+        responseJson: { user: { id: 'u_member3', role: 'member', email: 'member@example.test' } },
       }),
     }),
   )
@@ -1463,7 +1471,7 @@ test('@kernel re-review #2 P0/P1: fail-closed memberAlive identity, multi-key pr
         method: 'GET',
         path: '/api/session',
         status: 200,
-        responseJson: { data: { id: 'u_member3', role: 'member' } },
+        responseJson: { data: { id: 'u_member3', role: 'member', email: 'member@example.test' } },
       }),
     }),
   )
@@ -1630,7 +1638,7 @@ test('@kernel re-review #2 P0/P1: fail-closed memberAlive identity, multi-key pr
           method: 'GET',
           path: '/api/me',
           status: 200,
-          responseJson: { id: 'u_member3', role: 'member' },
+          responseJson: { id: 'u_member3', role: 'member', email: 'member@example.test' },
         }),
       ],
       targetTenant: 'org-a',

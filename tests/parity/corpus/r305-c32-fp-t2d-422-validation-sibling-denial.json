@@ -258,7 +258,7 @@
             "path": "/api/me",
             "requestHeaders": { "cookie": "sid=c32-member-session" },
             "status": 200,
-            "responseJson": { "id": "u_member3", "role": "member" },
+            "responseJson": { "id": "u_member3", "role": "member", "email": "member@example.test" },
             "actorPersona": "org-a:member",
             "actorTenant": "org-a",
             "actorRole": "member"
@@ -392,7 +392,7 @@
             "path": "/api/me",
             "requestHeaders": { "cookie": "sid=c32-member-session" },
             "status": 200,
-            "responseJson": { "id": "u_member3", "role": "member" },
+            "responseJson": { "id": "u_member3", "role": "member", "email": "member@example.test" },
             "actorPersona": "org-a:member",
             "actorTenant": "org-a",
             "actorRole": "member"

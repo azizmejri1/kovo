@@ -39,8 +39,11 @@ const no = (code: string, reason: string): DynamicCheckResult => ({ ok: false, c
 const BASE_URL = 'http://kernel.invalid'
 const PRIMARY_ID_KEYS: readonly string[] = Object.freeze(['id', '_id', 'uuid'])
 const EXPLICIT_SUB_KEYS: readonly string[] = Object.freeze(['userId', 'memberId'])
-const PRINCIPAL_ATTR_KEYS: readonly string[] = Object.freeze(['role', 'email', 'username'])
+const PRINCIPAL_ATTR_KEYS: readonly string[] = Object.freeze(['email', 'username'])
 const ALIVE_WRAP_KEYS: readonly string[] = Object.freeze(['user', 'data'])
+const isForeignIdKey = (k: string): boolean =>
+  k !== 'id' && k !== '_id' && k !== 'uuid' && k !== 'userId' && k !== 'memberId'
+  && ((k.length > 2 && k.endsWith('Id')) || (k.length > 3 && k.toLowerCase().endsWith('_id')))
 const VOLATILE_REQ_HDRS: ReadonlySet<string> = new Set([
   'x-request-id', 'x-correlation-id', 'x-trace-id', 'x-kovo-trace-id', 'traceparent', 'tracestate',
   'date', 'content-length', 'connection', 'accept-encoding', 'user-agent',
@@ -170,23 +173,29 @@ function readPrincipalRecIds(rec: Record<string, unknown>, out: Set<string>): vo
     const s = normStr(String(v))
     if (s.length >= 2 && s.length <= 128) out.add(s)
   }
-  for (const k of EXPLICIT_SUB_KEYS) addId(rec[k])
-  if (PRINCIPAL_ATTR_KEYS.some(k => typeof rec[k] === 'string' && normStr(rec[k] as string).length > 0)) addId(rec.id)
+  let hasExplicit = false
+  for (const k of EXPLICIT_SUB_KEYS) {
+    const before = out.size
+    addId(rec[k])
+    if (out.size > before) hasExplicit = true
+  }
+  const hasAttr = PRINCIPAL_ATTR_KEYS.some(k => typeof rec[k] === 'string' && normStr(rec[k] as string).length > 0)
+  const hasOtherFk = Object.entries(rec).some(([k, v]) => isForeignIdKey(k)
+    && (typeof v === 'string' || typeof v === 'number') && normStr(String(v)).length > 0)
+  if (hasAttr && (hasExplicit || !hasOtherFk)) addId(rec.id)
 }
 function extractPrincipalSelfIds(raw: unknown): Set<string> {
   const out = new Set<string>()
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
   const rec = raw as Record<string, unknown>
   readPrincipalRecIds(rec, out)
-  if (out.size === 0) {
-    for (const wk of ALIVE_WRAP_KEYS) {
-      const inner = rec[wk]
-      if (!inner || typeof inner !== 'object' || Array.isArray(inner)) continue
-      const ir = inner as Record<string, unknown>
-      readPrincipalRecIds(ir, out)
-      if (wk === 'data' && ir.user && typeof ir.user === 'object' && !Array.isArray(ir.user)) {
-        readPrincipalRecIds(ir.user as Record<string, unknown>, out)
-      }
+  for (const wk of ALIVE_WRAP_KEYS) {
+    const inner = rec[wk]
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) continue
+    const ir = inner as Record<string, unknown>
+    readPrincipalRecIds(ir, out)
+    if (wk === 'data' && ir.user && typeof ir.user === 'object' && !Array.isArray(ir.user)) {
+      readPrincipalRecIds(ir.user as Record<string, unknown>, out)
     }
   }
   return out
