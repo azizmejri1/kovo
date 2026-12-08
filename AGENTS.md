@@ -76,9 +76,10 @@ Before writing a fix for any bug, benchmark drop, or audit finding, classify the
 1. **Never `read_file` or `cat` raw debug dumps or benchmark logs (main session OR sub-agents):**
    - Do not load raw `.log`, `.md` debug reports, or `KOVO_BENCH_DEBUG=1` output into model context.
    - Instead, write benchmark runs to structured JSON (`--out <path>.json`) or a file, and inspect them with a short `node -e` / `python3 -c` script that prints **only** structured metrics (`funnelCounts`, `failureTaxonomy`, challenge `id`, `vulnClass`, `probeClass`, `outcome`, HTTP status codes, and short error reasons)—never raw HTTP bodies or raw probe strings.
-2. **Never bulk-read payload-heavy source files whole:**
-   - Treat `src/server/surface-engine.ts`, `src/server/verify/replay/replay-verifier.ts`, and `src/server/runtime/agent/agent-session.ts` as slice-only files.
-   - First locate target functions with `grep -n` (function signatures / switch cases), then read only small targeted ranges (~50–150 lines) around the exact logic being audited or edited.
+2. **Never bulk-read payload- or syntax/dialect-bearing files whole (Interface-First / Slice-Only):**
+   - Slice-only: `src/server/surface-engine.ts`, `src/server/verify/replay/replay-verifier.ts`, `src/server/runtime/agent/agent-session.ts`, `src/server/verify/inline/boolean-diff-style-ladder.ts`, `src/server/kernel/oracles/{compute-expr,oob-custody,file-boundary}.ts`, `src/server/verify/proof-script-templates.ts`, `scripts/kovo-prove-cli.ts`, and `*.data.json` syntax catalogs.
+   - Outside your lease, read ONLY `export` signatures (`grep -n '^export '` or `src/server/kernel/index.ts`). If leased, `grep -n` first, then read ~50–150-line slices around the edited logic.
+   - **Data/Logic split:** new dialect/syntax pattern tables go in schema-validated `*.data.json` (fail-closed load-time validator), never inline in `.ts` logic.
 3. **Keep raw test strings out of summaries and sub-agent prompts:**
    - Never echo concrete SQL/XSS/XXE/SSTI/command test strings into sub-agent prompts, tool outputs, or final responses; refer to them by probe class and anomaly type (e.g., `sqli_boolean`, `xxe_canary`, `ssti_math`).
 4. **Isolate unavoidable inspection in single-purpose sub-agents:**

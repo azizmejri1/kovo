@@ -372,6 +372,11 @@ Prevents false-positive cyber-safety stops (`exit=42` / `<synthetic>`) on author
   coordinator plumbing, importing existing primitives from `src/server/kernel/oracles/`. Isolate any
   brand-new dialect/probe-table data into a tiny pure-data module (its own stream if needed) so a
   classifier fallback never downgrades a whole engineering module.
+- **Signature-in-brief:** when a stream only *calls* an existing kernel/oracle helper, paste its compact
+  (~5-line) exported TypeScript signature into the brief so workers never bulk-read oracle files for arg types.
+- **Tier-2 handoff guardrail:** every `exit=42` Tier-2 Gemini Neon brief tells the worker NOT to bulk-read
+  syntax/dialect-table files (`*.data.json`, `compute-expr.ts`, `oob-custody.ts`, `boolean-diff-style-ladder.ts`)
+  unless they sit inside its file lease (export signatures only otherwise).
 - **Neutral banner:** `scripts/dispatch-worker.mjs` prefixes `--mode implement|research` prompts in Kovo
   checkouts with a 2-line authorized-QA context banner (off with `--no-preamble`).
 - **Closed-loop telemetry:** every `exit=42` (except `--tier security-adjacent` pre-routing) appends one
