@@ -52,7 +52,10 @@
 #   --remote-gate <mode>     auto | local | <host> (default: auto for default gate outside CI, else local).
 #                            auto asks scripts/pool-scheduler.mjs pick --job merge-gate; remote hosts run
 #                            worker-gate.sh via git bundle + scp in an isolated remote worktree, fail-closed
-#                            on non-zero exit, and auto-fallback to local if SSH is unreachable.
+#                            on non-zero exit, and auto-fallback to local if SSH is unreachable. A transient
+#                            capacity wait (pool_saturated|insufficient_cores|insufficient_ram) re-picks every
+#                            KOVO_MERGE_GATE_PLACE_POLL_SEC up to KOVO_MERGE_GATE_PLACE_WAIT_SEC, then gates locally;
+#                            a remote gate renews its merge-gate lease every KOVO_MERGE_GATE_LEASE_RENEW_SEC.
 #   --full                   Force full gate (disables narrow-diff scoping via KOVO_GATE_FULL=1)
 #   --integration            Integration promotion: an engine/budgets diff (as for `agents/c*-cutover*` refs) runs
 #                            verify-flip-gates.sh --layer1 in parallel with the gate (scripts/lib/merge-early-layer1.sh)
@@ -69,6 +72,9 @@
 #   KOVO_MERGE_GATE_CMD      Override default gate command
 #   KOVO_MERGE_REMOTE_GATE   Override --remote-gate default (auto | local | <host>)
 #   KOVO_REMOTE_REPO_DIR     Remote repo directory for remote-gate (default: ~/guardian-lab/repo)
+#   KOVO_MERGE_GATE_PLACE_WAIT_SEC  Bounded wait for a remote placement on transient capacity waits (default: 120)
+#   KOVO_MERGE_GATE_PLACE_POLL_SEC  Re-pick interval during that wait (default: 15)
+#   KOVO_MERGE_GATE_LEASE_RENEW_SEC Merge-gate lease heartbeat while a remote gate runs (default: 60; TTL is 5 min)
 #   KOVO_MERGE_SKIP_CI_CHECK Set to 1 to skip GitHub Actions verify.yml check
 #   KOVO_MERGE_SKIP_KERNEL_REVIEW Set to 1 to skip kernel review lane check (unit tests only)
 #   KOVO_MERGE_WARM_SLOTS    1 = always use warm slots, 0 = never; default auto (on when the gate
@@ -147,6 +153,7 @@ release_merge_lock() {
 # (the $(...) subshell cannot set globals, so the leaseId round-trips via MERGE_GATE_LEASE_FILE).
 # Idempotent; a missed release is still pruned by pool-leases once this PID ($$) exits.
 release_merge_gate_lease() {
+  stop_merge_gate_heartbeat
   [[ -n "${MERGE_GATE_LEASE_FILE:-}" && -f "$MERGE_GATE_LEASE_FILE" ]] || return 0
   local id=""
   id="$(head -n1 "$MERGE_GATE_LEASE_FILE" 2>/dev/null || true)"
@@ -154,6 +161,45 @@ release_merge_gate_lease() {
   if [[ -n "$id" && -f "${POOL_SCHEDULER:-}" ]] && command -v node >/dev/null 2>&1; then
     node "$POOL_SCHEDULER" release --lease-id "$id" >/dev/null 2>&1 || true
   fi
+  return 0
+}
+# start_merge_gate_heartbeat: while a remote gate runs, renew the merge-gate lease every
+# KOVO_MERGE_GATE_LEASE_RENEW_SEC (default 60s; the lease TTL is 5 min, a remote gate 10-20 min) in a
+# background loop. A lease that is gone (renew exit 3 / not_found) is logged once and the loop stops; the
+# gate itself is never failed. stop_merge_gate_heartbeat (also run by release_merge_gate_lease, so every
+# EXIT trap path) kills the loop and its sleep, so no loop outlives the gate.
+MERGE_GATE_HEARTBEAT_PID=""
+start_merge_gate_heartbeat() {
+  stop_merge_gate_heartbeat
+  local id="" every="${KOVO_MERGE_GATE_LEASE_RENEW_SEC:-60}"
+  [[ "$every" =~ ^[1-9][0-9]*$ ]] || every=60
+  [[ -n "${MERGE_GATE_LEASE_FILE:-}" && -f "$MERGE_GATE_LEASE_FILE" ]] && id="$(head -n1 "$MERGE_GATE_LEASE_FILE" 2>/dev/null || true)"
+  [[ -n "$id" && -f "${POOL_SCHEDULER:-}" ]] || return 0
+  (
+    trap - EXIT
+    set +e
+    sp=""
+    trap '[[ -n "$sp" ]] && kill "$sp" 2>/dev/null; exit 0' TERM INT HUP
+    while kill -0 "$$" 2>/dev/null; do
+      sleep "$every" & sp=$!
+      wait "$sp"; sp=""
+      out="$(node "$POOL_SCHEDULER" renew --lease-id "$id" 2>/dev/null)"; rc=$?
+      if (( rc == 3 )) || [[ "$out" == *not_found* ]]; then
+        echo "merge-stream: lease heartbeat stopped: lease ${id} not_found (expired or pruned); gate continues" >&2
+        exit 0
+      elif (( rc != 0 )); then
+        echo "merge-stream: lease heartbeat renew failed lease=${id} rc=${rc}; retrying in ${every}s" >&2
+      fi
+    done
+  ) >/dev/null &
+  MERGE_GATE_HEARTBEAT_PID=$!
+  return 0
+}
+stop_merge_gate_heartbeat() {
+  [[ -n "${MERGE_GATE_HEARTBEAT_PID:-}" ]] || return 0
+  kill "$MERGE_GATE_HEARTBEAT_PID" >/dev/null 2>&1 || true
+  wait "$MERGE_GATE_HEARTBEAT_PID" >/dev/null 2>&1 || true
+  MERGE_GATE_HEARTBEAT_PID=""
   return 0
 }
 # merge-gate placement lease handoff (see resolve_remote_gate_host); fixed before TMPDIR is rebound.
@@ -908,31 +954,47 @@ resolve_remote_gate_host() {
     echo "local"
     return 0
   fi
-  local pick_json="" host="" lease_id=""
+  local pick_json="" fields="" action="" host="" lease_id="" reason="" best="" elapsed=0 t0="$SECONDS"
+  local max_wait="${KOVO_MERGE_GATE_PLACE_WAIT_SEC:-120}" poll="${KOVO_MERGE_GATE_PLACE_POLL_SEC:-15}"
+  [[ "$max_wait" =~ ^[0-9]+$ ]] || max_wait=120
+  [[ "$poll" =~ ^[1-9][0-9]*$ ]] || poll=15
   # Callers run this inside $(...): bind the merge-gate lease to THIS script's PID ($$ is the main shell
   # even in a subshell), never pool-scheduler's default process.ppid (the transient $(...) subshell,
   # which exits on echo and lets pool-leases prune the lease before the gate even starts).
   release_merge_gate_lease
-  set +e
-  pick_json="$(node "$POOL_SCHEDULER" pick --job merge-gate --lease-pid "$$" --json 2>/dev/null)"
-  set -e
-  if [[ -n "$pick_json" ]]; then
-    lease_id="$(PICK_JSON="$pick_json" node -e '
-      try {
-        const d = JSON.parse(process.env.PICK_JSON || "")
-        if (d && typeof d.leaseId === "string" && /^[\w.-]{1,80}$/.test(d.leaseId)) process.stdout.write(d.leaseId)
-      } catch {}
+  # Bounded placement wait: transient capacity waits re-pick every $poll s up to $max_wait s (a wait
+  # records no lease); a non-transient wait (no_eligible_node, unparsable output) gates locally at once.
+  while :; do
+    set +e
+    pick_json="$(node "$POOL_SCHEDULER" pick --job merge-gate --lease-pid "$$" --json 2>/dev/null)"
+    set -e
+    # One parse -> action, leaseId, remote host, wait reason, best=<node>:<pct> (\x1f keeps empty fields).
+    fields="$(PICK_JSON="$pick_json" node -e '
+      let d = null
+      try { d = JSON.parse(process.env.PICK_JSON || "") } catch (e) { d = { reason: "unparsable_pick_output" } }
+      if (!d || typeof d !== "object") d = { reason: "unparsable_pick_output" }
+      const s = (v, re) => (typeof v === "string" && re.test(v) ? v : "")
+      const placed = d.action === "place"
+      const pct = typeof d.bestHeadroom === "number" ? `${Math.round(d.bestHeadroom * 100)}%` : "-"
+      process.stdout.write([placed ? "place" : "wait", s(d.leaseId, /^[\w.-]{1,80}$/),
+        placed && d.local === false ? s(d.host, /^[^\s\x1f]{1,255}$/) : "", s(d.reason, /^[\w.:-]{1,64}$/) || "unknown",
+        `${s(d.bestNode, /^[\w.-]{1,64}$/) || "-"}:${pct}`].join("\x1f"))
     ' 2>/dev/null || true)"
+    IFS=$'\x1f' read -r action lease_id host reason best <<<"$fields" || true
     [[ -n "$lease_id" ]] && printf '%s\n' "$lease_id" >"$MERGE_GATE_LEASE_FILE" 2>/dev/null || true
-    host="$(PICK_JSON="$pick_json" node -e '
-      try {
-        const d = JSON.parse(process.env.PICK_JSON || "")
-        if (d && d.action === "place" && d.local === false && typeof d.host === "string" && d.host) {
-          process.stdout.write(d.host)
-        }
-      } catch {}
-    ' 2>/dev/null || true)"
-  fi
+    [[ "$action" == "place" ]] && break
+    host=""
+    elapsed=$(( SECONDS - t0 ))
+    if [[ "$reason" =~ ^(pool_saturated|insufficient_cores|insufficient_ram)$ ]] && (( elapsed + poll <= max_wait )); then
+      echo "merge-stream: gate placement wait reason=${reason:-unknown} best=${best:--:-}" \
+        "(${elapsed}s/${max_wait}s); re-polling in ${poll}s" >&2
+      sleep "$poll"
+      continue
+    fi
+    echo "merge-stream: gate placement wait reason=${reason:-unknown} best=${best:--:-}" \
+        "(${elapsed}s/${max_wait}s); gate runs locally" >&2
+    break
+  done
   echo "${host:-local}"
 }
 
@@ -962,6 +1024,7 @@ run_remote_gate() {
   if [[ "$FORCE_FULL_GATE" == "1" ]]; then
     args+=(--full)
   fi
+  start_merge_gate_heartbeat
   set +e
   if (( JSON_OUT == 1 )); then
     node "${args[@]}" >&2
@@ -971,6 +1034,7 @@ run_remote_gate() {
     rc=$?
   fi
   set -e
+  stop_merge_gate_heartbeat
   return "$rc"
 }
 

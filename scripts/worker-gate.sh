@@ -62,6 +62,10 @@
 # gate prints `worker-gate: FAILED_PHASES=<label>; ...` plus the last lines of each failing phase's
 # log right before the final `worker-gate: PASS|FAIL (Ns)` line.
 #
+# Gate slice: outside CI (and not --preflight/--print-*), the gate re-execs ONCE inside a systemd user scope in
+# `kovo-gates.slice` (node-role caps from scripts/lib/worker-memcap.mjs; sentinel KOVO_GATE_SLICED=1 opts out).
+# No usable `systemd-run --user` -> one `gate slice unavailable (<reason>); running unsliced` stderr line.
+#
 # A branch must not be handed off unless this exits 0.
 set -uo pipefail
 
@@ -84,6 +88,7 @@ SLICE_ARGS=()
 GATE_SHARD=""
 SHARD_NODES="${KOVO_GATE_SHARD_NODES:-0}"
 ORIG_ARGS=("$@")
+GATE_SELF="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || echo "$0")"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --full) FULL=1; FORCE_FULL_SCOPE=1; shift;;
@@ -327,6 +332,13 @@ if (( PRINT_PARALLELISM == 1 )); then
     "$([[ "$GATE_FAST_JOBS" =~ ^[0-9]+$ ]] && echo "$GATE_FAST_JOBS" || echo null)" "$GATE_FAST_JOBS_SOURCE" \
     "${GATE_TSC_HEAP_MB:-null}" "$GATE_TSC_HEAP_SOURCE"
   exit 0
+fi
+# Re-exec once in kovo-gates.slice (scope mode exec()s, so the gate's exit code propagates unchanged).
+if (( PRINT_PLAN == 0 && PREFLIGHT == 0 && PRINT_STATIC_CHECKS == 0 )) && [[ "${KOVO_GATE_SLICED:-0}" != "1" && -z "${CI:-}" ]]; then
+  GATE_SLICE_OUT="$(node scripts/lib/worker-memcap.mjs gate-slice-argv)" && mapfile -t GATE_SLICE_ARGV <<<"$GATE_SLICE_OUT" \
+    && exec systemd-run --user --scope --quiet --collect "${GATE_SLICE_ARGV[@]}" -- \
+      env KOVO_GATE_SLICED=1 bash "$GATE_SELF" "${ORIG_ARGS[@]}"
+  echo "worker-gate: gate slice unavailable (${GATE_SLICE_OUT:-probe failed}); running unsliced" >&2
 fi
 [[ "$GATE_FAST_JOBS_SOURCE" =~ ^(low-cpu-guard|headless-pool-node)$ ]] && export KOVO_FAST_TEST_JOBS="$GATE_FAST_JOBS"
 

@@ -30,7 +30,11 @@
  *        KOVO_SYNC_WARM_FARM_BIN      override the --sync-warm-farm script (default scripts/sync-warm-farm.sh)
  *        KOVO_REVIEW_QUEUE_FILE       Opus review audit queue (default <state dir>/review-queue.json)
  *        KOVO_MERGE_BATCH_GATE_CMD   custom gate command (runs locally in the tip worktree)
- *        KOVO_MERGE_BATCH_REMOTE_HOST remote pool node for bisect left halves (default kovo-worker-1)
+ *        KOVO_MERGE_BATCH_REMOTE_HOST explicit remote-gate host override (bisect left halves / --remote-gate force);
+ *                                     default: a leased pool-scheduler pick of the best headless node, else local
+ *        KOVO_MERGE_GATE_PLACE_WAIT_SEC / _POLL_SEC  bounded re-pick on transient capacity waits (default 120 / 15)
+ *        KOVO_MERGE_GATE_LEASE_RENEW_SEC  merge-gate lease heartbeat while a remote gate runs (default 60)
+ *                                     (scripts/lib/merge-gate-placement.mjs; tunables, not feature flags)
  *        KOVO_GATE_STATE_DIR          dir holding main-red.lock + merge-logs (default ~/.config/kovo)
  *        KOVO_GATE_CACHE_BYPASS=1     ignore the tree-SHA refs/notes/gate-cache PASS cache (forced fresh gate run)
  * Exit:  0 all candidates landed (or already in base), 1 anything left behind, 2 usage error.
@@ -50,6 +54,7 @@ import { loadPoolConfig, probePool, selectNode } from './pool-scheduler.mjs'
 import { applyBatchResults, dequeueReadyBatch, describeRedLock, releaseClaims, verifyPremergeReview } from './lib/merge-train-queue.mjs'
 import { attributeFindings, planOpusEjection } from './lib/merge-batch-blame.mjs'
 import { gateCacheKey, lookupGateCache, recordGatePass } from './lib/gate-tree-cache.mjs'
+import { parsePickDecision, pickWithBoundedWait, startLeaseHeartbeat } from './lib/merge-gate-placement.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 export const DEFAULT_GATE_CMD = 'bash scripts/worker-gate.sh'
@@ -162,19 +167,16 @@ export function buildReusable(repo, baseSha, tipSha) {
 }
 
 /**
- * Pick a merge-gate pool node. Returns `{ host, leaseId }`: `host` is '' unless a remote node was placed;
- * `leaseId` is the placement lease pool-scheduler recorded (the caller MUST releasePoolLease it).
+ * Pick a merge-gate pool node: a parsePickDecision() decision `{ action, host, leaseId, reason, bestNode, ... }`.
+ * `host` is '' unless a remote node was placed; `leaseId` is the placement lease pool-scheduler recorded
+ * (the caller MUST releasePoolLease it). A missing scheduler is a non-transient wait.
  */
 export function pickPoolHost(repo, run = spawnSync) {
   const sched = join(SCRIPT_DIR, 'pool-scheduler.mjs')
-  if (!existsSync(sched)) return { host: '', leaseId: '' }
+  if (!existsSync(sched)) return { ...parsePickDecision('{}'), reason: 'pool_scheduler_missing' }
   const argv = [sched, 'pick', '--job', 'merge-gate', '--json']
   const r = run(process.execPath, argv, { cwd: repo, env: ensureKovoTmpEnv(), encoding: 'utf8', timeout: 20_000 })
-  let d = null
-  try { d = JSON.parse(String(r?.stdout || '').trim().split('\n').pop() || '') } catch { return { host: '', leaseId: '' } }
-  const leaseId = typeof d?.leaseId === 'string' ? d.leaseId : ''
-  const host = d?.action === 'place' && d.local === false && typeof d.host === 'string' ? d.host : ''
-  return { host, leaseId }
+  return parsePickDecision(r?.stdout)
 }
 
 /** Release a pool-scheduler placement lease (best-effort: a failed release only warns; leases also expire). */
@@ -229,14 +231,19 @@ export async function defaultBisectHosts() {
  * Default gate: remote via pool-scheduler remote-gate (exit 75 => unreachable), else local worktree gate.
  * A PASS already recorded in refs/notes/gate-cache for the identical tip tree + base tree + gate fingerprint
  * skips the run (scripts/lib/gate-tree-cache.mjs); every fresh PASS is recorded there (never on --dry-run).
- * io (tests): { spawnSync, runLogged } replace the pool-scheduler pick/release and gate process runners.
+ * Unpinned remote placement is a leased pool-scheduler pick (bounded re-pick on transient capacity waits); the
+ * lease is renewed every 60s while the remote gate runs and always released (scripts/lib/merge-gate-placement.mjs).
+ * KOVO_MERGE_BATCH_REMOTE_HOST is only an explicit override for `remote`-hinted halves / --remote-gate force.
+ * io (tests): { spawnSync, runLogged } replace the pool-scheduler pick/release and gate process runners;
+ * { sleep, now, renewLease } replace the placement-wait clock and the in-process lease renewal.
  */
 export function makeDefaultGate(opts, io = {}) {
   const runSync = io.spawnSync || spawnSync
   const runGate = io.runLogged || runLogged
   const customCmd = process.env.KOVO_MERGE_BATCH_GATE_CMD || ''
   const gateCmd = customCmd || DEFAULT_GATE_CMD
-  const remoteHost = process.env.KOVO_MERGE_BATCH_REMOTE_HOST || 'kovo-worker-1'
+  const remoteHost = process.env.KOVO_MERGE_BATCH_REMOTE_HOST || '' // explicit override only
+  const say = (m) => process.stderr.write(`${m}\n`)
   const logDir = join(opts.stateDir, 'merge-logs')
   async function local({ baseSha, tipSha, logPath }) {
     const wt = mkdtempSync(join(resolveKovoTmpDir(), 'kovo-merge-batch-gate-'))
@@ -279,19 +286,27 @@ export function makeDefaultGate(opts, io = {}) {
     let leaseId = ''
     if (mode !== 'off' && pinned && pinned !== 'local') host = pinned // bisect placement (top-2 pool nodes)
     else if (mode !== 'off' && pinned === 'local' && mode !== 'force') host = ''
-    else if (mode !== 'off' && (hint === 'remote' || mode === 'force')) host = remoteHost
-    else if (mode !== 'off' && hint === 'any') {
-      const pick = pickPoolHost(opts.repo, runSync)
+    else if (mode !== 'off' && remoteHost && (hint === 'remote' || mode === 'force')) host = remoteHost
+    else if (mode !== 'off' && (hint !== 'local' || mode === 'force')) {
+      // Wait decisions record no lease, so re-polling never leaks one.
+      const pick = await pickWithBoundedWait(() => pickPoolHost(opts.repo, runSync), { sleep: io.sleep, now: io.now, tag: 'merge-batch' })
       leaseId = pick.leaseId
-      host = pick.host || (mode === 'force' ? remoteHost : '')
+      host = pick.host
+      const why = pick.action === 'place' ? `placed ${pick.node || 'local'}` : pick.reason || 'wait'
+      const then = mode === 'force' ? 'remote gate unavailable (--remote-gate force)' : 'gate runs locally'
+      if (!host) say(`merge-batch: no headless pool node placeable for ${label} (${why}); ${then}`)
     }
     // The placement lease covers the whole gate (remote, or local fallback) and is always released.
     try {
+      if (!host && mode === 'force') return { ok: false, unavailable: true, host: 'no-headless-node', rc: REMOTE_UNREACHABLE, logPath }
       if (host) {
         const args = [join(SCRIPT_DIR, 'pool-scheduler.mjs'), 'remote-gate', '--host', host, '--repo', opts.repo, '--sha', tipSha,
           '--base-sha', baseSha, '--base-ref', opts.base, '--gate-cmd', gateCmd]
         if (LABEL_RE.test(label)) args.push('--branch', label)
-        const rc = await runGate(process.execPath, args, { cwd: opts.repo, logPath, env: {} })
+        // runLogged is an async child, so the in-process heartbeat timer fires while the remote gate runs.
+        const stopHeartbeat = startLeaseHeartbeat(leaseId, { renew: io.renewLease, tag: 'merge-batch', log: say })
+        let rc
+        try { rc = await runGate(process.execPath, args, { cwd: opts.repo, logPath, env: {} }) } finally { stopHeartbeat() }
         if (rc !== REMOTE_UNREACHABLE) return { ok: rc === 0, host, rc, logPath }
         if (mode === 'force') return { ok: false, unavailable: true, host, rc, logPath }
       }

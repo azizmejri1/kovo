@@ -11,12 +11,24 @@
  *  - PSI: `/proc/pressure/{cpu,memory}` `some avg60` (local + remote) caps the ratios: cpu <= 1 - cpu%, ram <=
  *    1 - MEM_PSI_WEIGHT * mem% (memory stalls hurt more than run-queue waits). Unknown PSI never caps.
  *
+ * SCHEDULER-TURBO (real-utilization headroom, all placement paths share it through `billedProfile`/`selectNode`):
+ *  - I/O-bound billing: `requiresClaude` kinds (coding / research workers) spend ~85% of wall clock waiting on API
+ *    tokens, so they are billed IO_BOUND_JOB_COST (0.5 core / 2 GiB) for fit checks AND recorded leases, and a
+ *    probed `claude` group never reserves more than that either. CPU-heavy kinds (tsc, node --test, docker, gates)
+ *    keep their profile cost.
+ *  - Decay-only launch reservation (`leaseInflight`): a lease's predicted CPU counts 100% at placement and decays
+ *    linearly to 0% at LAUNCH_CPU_DECAY_MS (45s): by then load1 / the heavy census carry the job, so nothing is
+ *    deducted twice. RAM keeps the INFLIGHT_RAMP_MS -> INFLIGHT_RESIDUAL curve (working sets grow after launch).
+ *  - Headless gate floor: GATE_JOB_KINDS on headless nodes are admitted down to HEADLESS_GATE_FLOOR (15% actual
+ *    headroom, 8 free cores, 8 GiB free RAM) and prefer any headless node at that floor over `local`.
+ *
  * Admission (`admissionRefusal`): online -> capabilities -> `headlessOnly` kinds never land on interactive nodes
  * (`headless_only`) -> disk floor (pool-disk-quota.mjs `diskAdmission`) -> Docker container ceiling (active ephemeral
  * containers only; resting warm-farm containers do not count).
  *
  * Selection (`selectNodeForProfile`): highest effectiveFreeRatio among nodes where the job fits; headless-first
- * while a headless node keeps >= HEADLESS_FIRST_MIN_RATIO; near-ties -> fewest slots, LRP, fewest in-flight cores,
+ * while a headless node keeps >= HEADLESS_FIRST_MIN_RATIO (the gate floor ratio for gates); near-ties -> fewest slots,
+ * LRP, fewest in-flight cores,
  * pool order. Wait reasons: `no_eligible_node` (nothing capable), `pool_saturated` (best capable node below the
  * healthy bar), `insufficient_cores` / `insufficient_ram` (a healthy node exists but the job does not fit it now).
  */
@@ -30,7 +42,9 @@ export const MIN_HEADROOM = 0.15
 export const INFLIGHT_RAMP_MS = 60_000
 /** ... then fades to this share, which stays reserved for its bursts (no double counting). */
 export const INFLIGHT_RESIDUAL = 0.5
-/** Flat per-group reserve for a legacy total-only heavy census (a settled coding worker's residual). */
+/** Billed cost of an I/O-bound (`requiresClaude`) worker: it waits on API tokens, not cores. */
+export const IO_BOUND_JOB_COST = Object.freeze({ cores: 0.5, ramGb: 2 })
+/** Flat per-group reserve for a legacy total-only heavy census (unknown kind: the pre-turbo coding-worker residual). */
 export const HEAVY_PROC_BURST_CORES = JOB_PROFILES['coding-worker'].cores * INFLIGHT_RESIDUAL
 /** Headless nodes at or above this headroom are preferred over interactive nodes (desktop protection). */
 export const HEADLESS_FIRST_MIN_RATIO = 0.3
@@ -40,6 +54,15 @@ export const HEALTHY_HEADROOM_RATIO = HEADLESS_FIRST_MIN_RATIO
 export const NEAR_TIE_RATIO = 0.05
 /** Memory PSI multiplier: 10% `some avg60` memory stall caps RAM headroom at 60%. */
 export const MEM_PSI_WEIGHT = 4
+/** A fresh lease's predicted CPU decays linearly from 100% to 0% over this window (load1 absorbs it). */
+export const LAUNCH_CPU_DECAY_MS = 45_000
+/** Merged-tree / worker gates and KVM certs: admitted on headless nodes down to HEADLESS_GATE_FLOOR. */
+export const GATE_JOB_KINDS = Object.freeze(['merge-gate', 'worker-gate', 'kvm-cert'])
+/**
+ * Headless gate admission floor: actual headroom ratio and free cores (CPU is elastic: the need is min(profile, floor)),
+ * plus a free-RAM minimum (RAM is not elastic: the need is max(profile, floor), so a 16 GiB KVM cert still needs 16).
+ */
+export const HEADLESS_GATE_FLOOR = Object.freeze({ ratio: 0.15, cores: 8, ramGb: 8 })
 /** Transient capacity waits: callers wait / apply their progress floor instead of failing the job. */
 export const CAPACITY_WAIT_REASONS = Object.freeze([
   'pool_saturated',
@@ -109,6 +132,9 @@ function reserveFor(node) {
   }
 }
 
+/** Per-group reserve of a probed heavy kind: `claude` groups are I/O-bound (capped at IO_BOUND_JOB_COST). */
+const groupCores = (kind, avg) => (kind === 'claude' ? Math.min(avg, IO_BOUND_JOB_COST.cores) : avg)
+
 /**
  * Untracked heavy reserve (cores): per-kind ramped weights with the `trackedJobs` lightest groups removed, or the
  * flat legacy burst when the census has no per-kind breakdown.
@@ -118,7 +144,10 @@ export function untrackedHeavyCores(heavyProcs, trackedJobs = 0) {
   const kindCores = heavyProcs?.kindCores
   if (!kindCores) return Math.max(0, total - trackedJobs) * HEAVY_PROC_BURST_CORES
   const groups = HEAVY_KINDS.filter(k => heavyProcs[k] > 0)
-    .map(k => ({ n: heavyProcs[k], avg: (finite(kindCores[k]) ?? 0) / heavyProcs[k] }))
+    .map(k => ({
+      n: heavyProcs[k],
+      avg: groupCores(k, (finite(kindCores[k]) ?? 0) / heavyProcs[k]),
+    }))
     .sort((a, b) => a.avg - b.avg)
   let skip = trackedJobs
   let cores = 0
@@ -187,6 +216,58 @@ export function inflightWeight(
   return Math.max(residual, 1 - (ageMs / rampMs) * (1 - residual))
 }
 
+/** Weight of a lease's predicted CPU at `ageMs`: 1 at placement, linearly 0 at `decayMs` (no load1 double count). */
+export function launchCpuWeight(ageMs, decayMs = LAUNCH_CPU_DECAY_MS) {
+  if (!(ageMs > 0)) return 1
+  return Math.max(0, 1 - ageMs / decayMs)
+}
+
+/**
+ * The placement cost model of one job profile (`kind` = its JOB_PROFILES name, when known): I/O-bound billing for
+ * `requiresClaude` kinds and the headless gate floor for GATE_JOB_KINDS. Every placement path resolves profiles
+ * through this (pool-scheduler `resolveProfile`), so fit checks and recorded leases agree.
+ */
+export function billedProfile(prof, kind) {
+  const io = prof.requiresClaude
+    ? {
+        cores: Math.min(prof.cores, IO_BOUND_JOB_COST.cores),
+        ramGb: Math.min(prof.ramGb, IO_BOUND_JOB_COST.ramGb),
+        billing: 'io-bound',
+      }
+    : {}
+  const gate = GATE_JOB_KINDS.includes(kind) ? { headlessFloor: HEADLESS_GATE_FLOOR } : {}
+  return Object.freeze({ ...prof, ...io, ...gate })
+}
+
+/** Billed { cores, ramGb } of one recorded lease (pre-turbo Claude leases recorded the full profile cost). */
+function leaseCost(lease) {
+  const prof = JOB_PROFILES[lease.jobKind]
+  const cost = { cores: Number(lease.cores) || 0, ramGb: Number(lease.ramGb) || 0 }
+  if (!prof?.requiresClaude) return cost
+  return {
+    cores: Math.min(cost.cores, IO_BOUND_JOB_COST.cores),
+    ramGb: Math.min(cost.ramGb, IO_BOUND_JOB_COST.ramGb),
+  }
+}
+
+/**
+ * Fold live pool-leases into `inflightByNode` ({ [node]: { cores, ramGb, jobs } }) with the turbo model: CPU decays
+ * to 0 over LAUNCH_CPU_DECAY_MS, RAM follows `inflightWeight`, Claude leases are billed I/O-bound.
+ */
+export function leaseInflight(leases, now = Date.now()) {
+  const out = {}
+  for (const l of leases ?? []) {
+    if (!l?.node) continue
+    const age = l.startedAt ? now - Number(l.startedAt) : 0
+    const cost = leaseCost(l)
+    const acc = (out[l.node] ??= { cores: 0, ramGb: 0, jobs: 0 })
+    acc.cores += cost.cores * launchCpuWeight(age)
+    acc.ramGb += cost.ramGb * inflightWeight(age)
+    acc.jobs++
+  }
+  return out
+}
+
 // ---------------------------------------------------------------------------------------------
 // Admission + selection
 // ---------------------------------------------------------------------------------------------
@@ -221,11 +302,16 @@ export function selectNodeForProfile(
       return
     }
     const h = computeHeadroom(node, inflightByNode?.[node.name])
-    const coresFit = h.freeCores >= Math.min(prof.cores, h.usableCores)
-    const ramFit = h.freeRamGb >= Math.min(prof.ramGb, h.usableRamGb)
+    const floor = node.interactive ? null : (prof.headlessFloor ?? null)
+    const needCores = floor ? Math.min(prof.cores, floor.cores) : prof.cores
+    const needRamGb = floor ? Math.max(prof.ramGb, floor.ramGb) : prof.ramGb
+    const coresFit = h.freeCores >= Math.min(needCores, h.usableCores)
+    const ramFit = h.freeRamGb >= Math.min(needRamGb, h.usableRamGb)
     const placedAt = Number(lastPlacedAt?.[node.name]) || 0
-    const eligible = coresFit && ramFit && h.effectiveFreeRatio >= minHeadroom
-    rows.push({ node, order, h, placedAt, coresFit, eligible })
+    const minRatio = floor ? Math.min(minHeadroom, floor.ratio) : minHeadroom
+    const eligible = coresFit && ramFit && h.effectiveFreeRatio >= minRatio
+    const headlessFirstRatio = floor ? floor.ratio : HEADLESS_FIRST_MIN_RATIO
+    rows.push({ node, order, h, placedAt, coresFit, eligible, headlessFirstRatio })
   })
   if (rows.length === 0)
     return {
@@ -259,7 +345,7 @@ export function selectNodeForProfile(
     }
   }
   const headlessFirst = pool.filter(
-    r => !r.node.interactive && r.h.effectiveFreeRatio >= HEADLESS_FIRST_MIN_RATIO,
+    r => !r.node.interactive && r.h.effectiveFreeRatio >= r.headlessFirstRatio,
   )
   if (headlessFirst.length > 0) pool = headlessFirst
   const top = pool[0].h.effectiveFreeRatio
