@@ -5,13 +5,15 @@
  * sibling-handler table.
  *
  * Graph source: a per-call polyglot `CodeGraphPort` over the anchor file's bounded import closure (forward imports,
- * importers, same-directory siblings) from the `policy-source-walk` index. Every `CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS` /
- * closure-walk cut is counted on the pack as `packTruncated` (never a silently partial graph or pack). Every included file is re-read through the `repoDir` jail
+ * importers, same-directory siblings) from the `policy-source-walk` index, cached per `repoDir` (`repoClosureIndex`),
+ * with `tsconfig` `paths` + workspace-package specifiers resolved through the RouteIR `ImportGraph`. Every
+ * `CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS` / closure-walk cut is counted on the pack as `packTruncated` (never a silently partial graph or pack). Every included file is re-read through the `repoDir` jail
  * (`loadJailedSourceLines` / `readJailedSourceWindow`: no traversal, absolute paths or symlink escapes) and secret
  * paths are never included. `filesRead` lists every returned file so the caller records them as read anchors.
  */
 import type { Tool } from '@earendil-works/pi-ai'
 import { int, obj, oneOf, opt, str } from '@earendil-works/pi-schema'
+import { statSync } from 'node:fs'
 import { posix } from 'node:path'
 import { blockEnd } from '../discovery/audit/policy-callee-guards.ts'
 import {
@@ -19,8 +21,18 @@ import {
   CODE_AUDITOR_CALLCHAIN_PACK_BOUNDS as B,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { buildPolicySourceIndex } from '../discovery/audit/policy-source-walk.ts'
-import { createPolyglotCodeGraph, type CodeGraphPort } from '../discovery/graph/code-graph-port.ts'
-import type { RouteGuardIRRecord } from '../discovery/route-ir/types.ts'
+import {
+  createPolyglotCodeGraph,
+  signatureAt,
+  type CodeGraphPort,
+  type CodeSymbolDef,
+} from '../discovery/graph/code-graph-port.ts'
+import { buildImportGraph, type ImportGraph } from '../discovery/route-ir/import-graph.ts'
+import type { RouteGuardIRRecord, RouteIRSourceFile } from '../discovery/route-ir/types.ts'
+import {
+  ancestorDirs,
+  readWorkspaceManifests,
+} from '../discovery/route-ir/workspace-package-resolver.ts'
 import { isSecretWorkspacePath } from '../static-workspace-snapshot.ts'
 import * as src from './source-tools.ts'
 
@@ -62,9 +74,13 @@ type PackItem = { readonly section: Section; readonly entry: object; readonly fi
 type Read = (rel: string) => readonly string[] | undefined
 type Step = (n: HopNode) => HopNode[]
 
-/** Items each pack bound dropped in one call (`packTruncated`; `closureWalk` = 1 when the repo walk was cut). */
+/**
+ * Items each pack bound dropped in one call (`packTruncated`; `closureWalk` = 1 when the repo walk was cut,
+ * `workspaceManifests` = package manifests a byte budget skipped, so their packages never resolve).
+ */
 type CutKey =
   | 'closureWalk'
+  | 'workspaceManifests'
   | 'closureFiles'
   | 'calleeFanout'
   | 'callerFanout'
@@ -74,6 +90,7 @@ type CutKey =
 type Cuts = Record<CutKey, number>
 const noCuts = (): Cuts => ({
   closureWalk: 0,
+  workspaceManifests: 0,
   closureFiles: 0,
   calleeFanout: 0,
   callerFanout: 0,
@@ -94,8 +111,15 @@ const NOT_CALLS: ReadonlySet<string> = new Set(NOT_CALL_WORDS.split(' '))
 const CALL_RE = /([A-Za-z_$][\w$]*)\s*\(/g
 const IDENT_RE = /[A-Za-z_$][\w$]*/g
 const IMPORT_HEADS: ReadonlySet<string> = new Set(
-  'import from use require require_relative include require_once'.split(' '),
+  'import export from use require require_relative include require_once'.split(' '),
 )
+/** Language constructors: never a guard class's entry method. */
+const CONSTRUCTORS: ReadonlySet<string> = new Set(['constructor', '__init__', '__construct'])
+/** TS parameter properties / class fields (`private readonly svc: Svc`): field name -> declared type. */
+const TYPED_FIELD_RE =
+  /(?:^|[\s,(])(?:(?:private|protected|public|readonly)\s+)+([\w$]+)\s*[?!]?\s*:\s*([A-Za-z_$][\w$]*)/g
+const TS_LIKE_RE = /\.[cm]?[jt]sx?$/
+const ALIAS_CONFIG_NAMES = ['tsconfig.json', 'jsconfig.json'] as const
 
 const fail = (errorCode: string, message: string, hint: string): string =>
   JSON.stringify({ ok: false, tool: 'read_call_chain', errorCode, message, hint })
@@ -119,10 +143,15 @@ function jailedLines(repoDir: string): Read {
   }
 }
 
-/** Body span opening at `line`: brace balance, or indentation for Python / Ruby (`blockEnd`). */
+/**
+ * Body span opening at `line`: brace balance, or indentation for Python / Ruby (`blockEnd`), measured from the end of a
+ * multi-line header (`def f(\n    a,\n):`) so its parameter lines never close the block.
+ */
 function bodySpan(file: string, lines: readonly string[], line: number): Span {
   const start = Math.max(1, Math.min(lines.length, line))
-  let end = blockEnd(lines, start - 1, !/\.(?:py|rb)$/.test(file)) + 1
+  const brace = !/\.(?:py|rb)$/.test(file)
+  const head = brace ? start - 1 : (signatureAt(file, lines, start - 1)?.end ?? start - 1)
+  let end = blockEnd(lines, head, brace) + 1
   while (end > start && !(lines[end - 1] ?? '').trim()) end -= 1 // indentation blocks stop before blank lines
   return { file, startLine: start, endLine: Math.max(start, end) }
 }
@@ -139,12 +168,28 @@ function definitionsOf(graph: CodeGraphPort, cuts: Cuts, name: string, preferFil
   return found
 }
 
+/** First class (`cls`) or non-class definition readable through the jail, preferring `preferFile`. */
+function pickDef(found: readonly CodeSymbolDef[], read: Read, preferFile: string, cls: boolean) {
+  const defs = found.filter(d => (d.kind === 'class') === cls && read(d.file))
+  return defs.find(d => d.file === preferFile) ?? defs[0]
+}
+
 /** First non-class definition of `name` readable through the jail, preferring `preferFile`. */
 function defSpan(graph: CodeGraphPort, read: Read, cuts: Cuts, name: string, preferFile: string) {
-  const found = definitionsOf(graph, cuts, name, preferFile)
-  const defs = found.filter(d => d.kind !== 'class' && read(d.file))
-  const def = defs.find(d => d.file === preferFile) ?? defs[0]
+  const def = pickDef(definitionsOf(graph, cuts, name, preferFile), read, preferFile, false)
   return def ? { def, span: bodySpan(def.file, read(def.file)!, def.line) } : undefined
+}
+
+/** Field name -> declared type of one file's TS parameter properties / typed fields (names typed twice never bind). */
+function typedFields(lines: readonly string[]): ReadonlyMap<string, string> {
+  const out = new Map<string, string>()
+  const ambiguous = new Set<string>()
+  for (const l of lines)
+    for (const [, name, type] of l.matchAll(TYPED_FIELD_RE))
+      if (out.has(name!) && out.get(name!) !== type) ambiguous.add(name!)
+      else out.set(name!, type!)
+  for (const name of ambiguous) out.delete(name)
+  return out
 }
 
 /** Repo-relative import specifiers of one file (quoted module paths + dotted / namespaced imports). */
@@ -154,7 +199,9 @@ function importSpecs(file: string, text: string): string[] {
   for (const t of text.split('\n').map(l => l.trim())) {
     if (t.startsWith('import (')) goBlock = true
     else if (goBlock && t.startsWith(')')) goBlock = false
-    if (!goBlock && !IMPORT_HEADS.has(t.match(IDENT_RE)?.[0] ?? '')) continue
+    const head = t.match(IDENT_RE)?.[0] ?? ''
+    if (!goBlock && !IMPORT_HEADS.has(head)) continue
+    if (head === 'export' && !/\bfrom\s*['"]/.test(t)) continue // only re-exports (`export * from './x'`) are edges
     for (const m of t.matchAll(/['"]([^'"]+)['"]/g)) specs.push(m[1]!)
     const bare = /^(?:from|import|use)\s+([\w.\\]+)/.exec(t)?.[1]
     if (bare && !/['"]/.test(t)) specs.push(bare.replace(/[.\\]/g, '/'))
@@ -167,23 +214,83 @@ function importSpecs(file: string, text: string): string[] {
     .filter(s => s && s !== '..' && !s.startsWith('../'))
 }
 
+/** One repo's walked source index + memoized forward import edges, shared by every `read_call_chain` call. */
+interface RepoClosureIndex {
+  readonly stamp: string
+  readonly weight: number
+  readonly truncated: boolean
+  readonly manifestsSkipped: number
+  readonly text: ReadonlyMap<string, string>
+  readonly all: readonly string[]
+  readonly modules: ImportGraph
+  readonly forward: Map<string, string[]>
+}
+
 /**
- * Import-closure fallback graph: forward imports (plus same-directory package siblings) of the anchor file and the
- * files importing it, `depth` levels each way, over the bounded server-first `policy-source-walk` index.
+ * Repo closure indexes keyed by `repoDir` (LRU): an entry is rebuilt when the repo root's inode / mtime stamp changes,
+ * and the least recently used entries are evicted once the cached text exceeds one closure walk's byte budget (each
+ * entry weighs at least `maxFileBytes`, so the entry count stays bounded too).
  */
-function closureGraph(repoDir: string, rel: string, depth: number, cuts: Cuts): CodeGraphPort {
+const repoIndexCache = new Map<string, RepoClosureIndex>()
+
+/** Alias configs (`tsconfig.json` / `jsconfig.json`, read through the jail) in the walked TS / JS files' ancestor dirs. */
+function aliasConfigs(repoDir: string, tsFiles: readonly string[]): RouteIRSourceFile[] {
+  return [...ancestorDirs(tsFiles)].sort().flatMap(d =>
+    ALIAS_CONFIG_NAMES.flatMap(name => {
+      const path = d ? `${d}/${name}` : name
+      const r = src.loadJailedSourceLines(repoDir, path)
+      return r.ok ? [{ path, content: r.lines.join('\n') }] : []
+    }),
+  )
+}
+
+/** The cached (or freshly walked) closure index of `repoDir`. */
+function repoClosureIndex(repoDir: string): RepoClosureIndex {
+  const st = statSync(repoDir, { throwIfNoEntry: false })
+  const stamp = st ? `${st.ino}:${st.mtimeMs}` : 'missing'
+  const cached = repoIndexCache.get(repoDir)
+  repoIndexCache.delete(repoDir)
+  if (cached?.stamp === stamp) return repoIndexCache.set(repoDir, cached).get(repoDir)!
   const index = buildPolicySourceIndex(repoDir, CLOSURE_BUDGETS)
   const text = new Map(index.files.map(f => [f.rel, f.text] as const))
   const all = [...text.keys()]
-  const forward = new Map<string, string[]>()
+  const tsFiles = all.filter(f => TS_LIKE_RE.test(f))
+  const ws = readWorkspaceManifests(repoDir, ancestorDirs(tsFiles))
+  const modules = buildImportGraph([], aliasConfigs(repoDir, tsFiles), {
+    packageManifests: ws.manifests,
+    moduleFiles: tsFiles,
+  })
+  const weight = Math.max(index.bytesRead, CLOSURE_BUDGETS.maxFileBytes)
+  const entry: RepoClosureIndex = {
+    ...{ stamp, weight, truncated: index.truncated, manifestsSkipped: ws.truncated },
+    ...{ text, all, modules, forward: new Map() },
+  }
+  let total = weight
+  for (const [key, e] of [...repoIndexCache].reverse())
+    if ((total += e.weight) > CLOSURE_BUDGETS.maxTotalBytes) repoIndexCache.delete(key)
+  return repoIndexCache.set(repoDir, entry).get(repoDir)!
+}
+
+/**
+ * Import-closure fallback graph: forward imports (plus same-directory package siblings) of the anchor file and the
+ * files importing it, `depth` levels each way, over the cached bounded server-first `policy-source-walk` index. TS / JS
+ * specifiers resolve exactly through the RouteIR `ImportGraph` (`tsconfig` `paths`, workspace packages); every spec
+ * also binds by path-suffix (polyglot dotted / namespaced imports).
+ */
+function closureGraph(repoDir: string, rel: string, depth: number, cuts: Cuts): CodeGraphPort {
+  const { text, all, forward, modules, ...index } = repoClosureIndex(repoDir)
   const edges = (f: string): string[] => {
     if (forward.has(f)) return forward.get(f)!
     const specs = importSpecs(f, text.get(f) ?? '')
     const hit = (c: string, s: string): boolean =>
       segEndsWith(stemOf(c), s) || segEndsWith(s, stemOf(c)) || segEndsWith(s, dirOf(c))
-    const out = all.filter(c => c !== f && specs.some(s => hit(c, s)))
-    forward.set(f, out)
-    return out
+    const exact = TS_LIKE_RE.test(f) ? specs.flatMap(s => modules.resolveModule(f, s) ?? []) : []
+    const out = [...new Set([...exact, ...all.filter(c => specs.some(s => hit(c, s)))])]
+    forward.set(
+      f,
+      out.filter(c => c !== f),
+    )
+    return forward.get(f)!
   }
   const picked = new Set([rel])
   const pick = (fs: readonly string[]): void => {
@@ -201,6 +308,7 @@ function closureGraph(repoDir: string, rel: string, depth: number, cuts: Cuts): 
     frontier = frontier.filter(f => picked.has(f))
   }
   if (index.truncated) cuts.closureWalk = 1
+  cuts.workspaceManifests = index.manifestsSkipped
   const files = [...picked].flatMap(p => (text.has(p) ? [{ path: p, content: text.get(p)! }] : []))
   return createPolyglotCodeGraph('', { files })
 }
@@ -227,24 +335,34 @@ function callArgs(line: string, col: number, callerParams: ReadonlySet<string>):
 }
 
 /** One hop of callees resolved through the polyglot graph (same-file definitions first). */
+/**
+ * One hop of callees resolved through the polyglot graph (same-file definitions first). A `this.<field>.m()` call on a
+ * typed field / constructor parameter property resolves to `<FieldType>#m` first; the bare name is the fallback.
+ * Caller-parameter taint reads the full (multi-line) parameter list of the hop's header.
+ */
 function polyCallees(graph: CodeGraphPort, read: Read, cuts: Cuts, from: HopNode): HopNode[] {
   const lines = read(from.file) ?? []
-  const sig = /\(([^)]*)\)/.exec(lines[from.startLine - 1] ?? '')?.[1] ?? ''
+  const sig = signatureAt(from.file, lines, from.startLine - 1)?.params ?? ''
   const params = new Set(sig.match(IDENT_RE) ?? [])
+  const fields = typedFields(lines)
   const [out, seen] = [[] as HopNode[], new Set<string>([from.name])]
   for (let ln = from.startLine + 1; ln <= from.endLine; ln += 1) {
     for (const m of (lines[ln - 1] ?? '').matchAll(CALL_RE)) {
-      const name = m[1]!
-      if (NOT_CALLS.has(name) || seen.has(name)) continue
+      const field = /\bthis\.([\w$]+)\s*\.\s*$/.exec((lines[ln - 1] ?? '').slice(0, m.index))?.[1]
+      const owner = field === undefined ? undefined : fields.get(field)
+      const name = owner ? `${owner}#${m[1]!}` : m[1]!
+      if (NOT_CALLS.has(m[1]!) || seen.has(name)) continue
       seen.add(name)
-      const hit = defSpan(graph, read, cuts, name, from.file)
+      const typed = owner ? defSpan(graph, read, cuts, name, from.file) : undefined
+      const hit = typed ?? defSpan(graph, read, cuts, m[1]!, from.file)
       if (!hit) continue
       if (out.length >= B.maxHopFanout) {
         cuts.calleeFanout += 1
         continue
       }
       const args = callArgs(lines[ln - 1]!, m.index, params)
-      out.push({ ...hit.span, name, hop: from.hop + 1, via: `${from.file}:${ln}`, args })
+      const hopName = typed ? name : m[1]!
+      out.push({ ...hit.span, name: hopName, hop: from.hop + 1, via: `${from.file}:${ln}`, args })
     }
   }
   return out
@@ -290,12 +408,25 @@ function guardSpans(
   const chain = graph.traceMiddlewareChain(h.file, h.name).map(s => ({ ...s, label: s.name }))
   const out: Array<{ label: string; span: Span }> = [] // label + resolved body span
   for (const g of [...bound.flatMap(r => r.guardOrigins ?? []), ...chain]) {
-    const at = read(g.file),
-      hit = defSpan(graph, read, cuts, lastIdent(g.label), g.file)
-    const span = hit?.span ?? (at && bodySpan(g.file, at, g.line))
-    if (span && !out.some(o => spanKey(o.span) === spanKey(span))) out.push({ ...g, span })
+    const found = definitionsOf(graph, cuts, lastIdent(g.label), g.file)
+    const fn = pickDef(found, read, g.file, false)
+    const cls = fn ? undefined : pickDef(found, read, g.file, true)
+    const entry = cls && classEntry(graph, cls)
+    const def = fn ?? entry ?? cls
+    const at = def ? read(def.file) : read(g.file)
+    const span = at && (def ? bodySpan(def.file, at, def.line) : bodySpan(g.file, at, g.line))
+    const label = cls && entry ? `${cls.symbol}#${entry.symbol}` : g.label
+    if (span && !out.some(o => spanKey(o.span) === spanKey(span))) out.push({ ...g, label, span })
   }
   return out
+}
+
+/** A guard class's entry: its only non-constructor method (`canActivate`, `has_permission`, ...); else its body. */
+function classEntry(graph: CodeGraphPort, cls: CodeSymbolDef): CodeSymbolDef | undefined {
+  const methods = (graph.membersOf?.(cls.symbol, cls.file) ?? []).filter(
+    m => !CONSTRUCTORS.has(m.symbol),
+  )
+  return methods.length === 1 ? methods[0] : undefined
 }
 
 /** Sibling handlers: RouteGuardIR records declared in the same declaration file(s) as the target. */
