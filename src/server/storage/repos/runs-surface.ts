@@ -427,9 +427,9 @@ export abstract class RunsSurfaceRepository extends RunsExchangesRepository {
       mode: 'route' | 'prefix'
       prefixPattern?: string
       allowAlreadyApproved?: boolean
-      expiresInMs?: number
-      maxUses?: number
-      crossPersona?: boolean
+      expiresInMs?: number | undefined
+      maxUses?: number | undefined
+      crossPersona?: boolean | undefined
       now: number
     },
   ): ApprovalRequest {

@@ -214,7 +214,11 @@ export class RunsRepository extends RunsScopeRepository {
     // A caller that just recorded an exchange must see it in the detail view.
     this.session.flushNow()
     const run = this.run(runId)
-    const pageFor = (s?: PaginationOptions): PaginationOptions => ({ limit: s?.limit ?? options?.limit, offset: s?.offset ?? options?.offset })
+    const pageFor = (s?: PaginationOptions): PaginationOptions => {
+      const limit = s?.limit ?? options?.limit
+      const offset = s?.offset ?? options?.offset
+      return { ...(limit !== undefined ? { limit } : {}), ...(offset !== undefined ? { offset } : {}) }
+    }
     const isPaged = (p: PaginationOptions) => p.limit !== undefined || p.offset !== undefined
     const [evidencePage, factsPage, exchangePage, endpointPage, messagePage, boardPage] = [
       pageFor(options?.evidence), pageFor(options?.facts), pageFor(options?.exchanges),
@@ -466,7 +470,11 @@ export class RunsRepository extends RunsScopeRepository {
     approvalId: string,
     decision: 'approved' | 'denied',
     scope?: ApprovalScope,
-    leaseOptions?: { expiresInMs?: number; maxUses?: number; crossPersona?: boolean },
+    leaseOptions?: {
+      expiresInMs?: number | undefined
+      maxUses?: number | undefined
+      crossPersona?: boolean | undefined
+    },
   ): ApprovalRequest {
     return decideApprovalRequest(this.host, run, approvalId, decision, scope, leaseOptions)
   }

@@ -286,9 +286,10 @@ export abstract class OobRelayIngest extends OobRelayState {
       return reject('source_not_allowlisted', { sourceIp })
     }
     const artifactSubscriptions = subscriptions.filter(sub => sub.artifact)
-    if (artifactSubscriptions.length > 0) {
+    const firstArtifactSubscription = artifactSubscriptions[0]
+    if (firstArtifactSubscription) {
       if (!artifact)
-        return reject('artifact_missing', { subscriptionId: artifactSubscriptions[0].id })
+        return reject('artifact_missing', { subscriptionId: firstArtifactSubscription.id })
       if (!artifactSubscriptions.some(sub => sub.artifact === artifact)) {
         return reject('artifact_mismatch', {
           expected: artifactSubscriptions.map(sub => sub.artifact),

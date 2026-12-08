@@ -167,7 +167,7 @@ function safeUnlinkFile(path: string): { deleted: boolean; bytes: number; skippe
 export class StorageMaintenanceController {
   private readonly store: Store
   private readonly dataDir: string
-  private readonly getActiveRunIdsFn?: () => readonly string[]
+  private readonly getActiveRunIdsFn: (() => readonly string[]) | undefined
   private readonly walCheckpointIntervalMs: number
   private readonly maintenanceIntervalMs: number
   private readonly ttlPolicy: ArtifactTtlPolicy | false
@@ -176,7 +176,7 @@ export class StorageMaintenanceController {
   private readonly incrementalVacuumPages: number
   private readonly scratchDirs: readonly string[]
   private readonly nowFn: () => number
-  private readonly onError?: (stage: string, error: unknown) => void
+  private readonly onError: ((stage: string, error: unknown) => void) | undefined
 
   private walTimer: ReturnType<typeof setInterval> | null = null
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null
@@ -363,7 +363,7 @@ export class StorageMaintenanceController {
    * liveness snapshot cannot be taken. Pass `liveness` to reuse a snapshot taken earlier in the cycle.
    */
   sweepOrphansStage(
-    options: { graceMs?: number; now?: number; liveness?: GcLivenessSnapshot } = {},
+    options: { graceMs?: number | undefined; now?: number; liveness?: GcLivenessSnapshot } = {},
   ): StageResult<OrphanSweepReport> {
     const now = options.now ?? this.nowFn()
     let snapshot = options.liveness

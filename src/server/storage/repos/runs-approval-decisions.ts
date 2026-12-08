@@ -117,7 +117,11 @@ export function recordAutoApprovalAudit(
   return { ...row, ...audit }
 }
 
-type ApprovalLeaseOptions = { expiresInMs?: number; maxUses?: number; crossPersona?: boolean }
+type ApprovalLeaseOptions = {
+  expiresInMs?: number | undefined
+  maxUses?: number | undefined
+  crossPersona?: boolean | undefined
+}
 
 export function decideApprovalRequest(
   host: RunsFacadeHost,

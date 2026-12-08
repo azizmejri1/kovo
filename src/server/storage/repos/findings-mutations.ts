@@ -25,6 +25,18 @@ import {
 } from '../store-session.ts'
 import { FindingsRetentionRepository } from './findings-retention.ts'
 
+/** Persisted-evidence lookup input; optional fields accept explicit `undefined` from row/finding reads. */
+type ConfirmationEvidenceInput = {
+  findingId: string
+  replaySpecId?: string | null | undefined
+  verification?: string | undefined
+  findingKind?: Finding['findingKind'] | undefined
+  verificationTier?: VerificationTier | null | undefined
+  provenance?: FindingProvenance | null | undefined
+  status?: Finding['status'] | null | undefined
+  requireReceiptOnly?: boolean | undefined
+}
+
 export interface SecondaryReceiptSource {
   finding: Finding
   replaySpecId?: string | null
@@ -245,16 +257,7 @@ export abstract class FindingsMutationsRepository extends FindingsRetentionRepos
    */
   private confirmationEvidenceFor(
     runId: string,
-    input: {
-      findingId: string
-      replaySpecId?: string | null
-      verification?: string
-      findingKind?: Finding['findingKind']
-      verificationTier?: VerificationTier | null
-      provenance?: FindingProvenance | null
-      status?: Finding['status'] | null
-      requireReceiptOnly?: boolean
-    },
+    input: ConfirmationEvidenceInput,
   ): ConfirmationEvidence {
     const replaySpecId = input.replaySpecId ?? null
     if (input.findingKind === 'baseline_check' || input.verificationTier === 'baseline_confirmed') {
@@ -374,16 +377,7 @@ export abstract class FindingsMutationsRepository extends FindingsRetentionRepos
    */
   assertConfirmationEvidence(
     runId: string,
-    input: {
-      findingId: string
-      replaySpecId?: string | null
-      verification?: string
-      findingKind?: Finding['findingKind']
-      verificationTier?: VerificationTier | null
-      provenance?: FindingProvenance | null
-      status?: Finding['status'] | null
-      requireReceiptOnly?: boolean
-    },
+    input: ConfirmationEvidenceInput,
   ): ConfirmationEvidence {
     const evidence = this.confirmationEvidenceFor(runId, input)
     if (!evidence.backed) {
@@ -427,10 +421,10 @@ export abstract class FindingsMutationsRepository extends FindingsRetentionRepos
         })
         if (evidence.backed || !evidence.contradicted) return false
         const conflicts = this.confirmationConflictCount(runId) + 1
+        const { verificationTier: _demotedTier, ...demotedBase } = row.finding
         const demoted: Finding = {
-          ...row.finding,
+          ...demotedBase,
           status: 'inconclusive',
-          verificationTier: undefined,
           confidence: 'low',
           reason:
             `Confirmation conflict: ${cause}; the persisted evidence no longer satisfies the ` +

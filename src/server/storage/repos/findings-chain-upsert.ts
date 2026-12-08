@@ -30,6 +30,12 @@ import type { FindingsFacadeHost } from './findings-host.ts'
  *  - `chain_from_floor` requires >=1 confirmed floor parent AND a distinct dedupe key,
  *  - everything else is `agent_only`.
  */
+/** Drops `cwe`/`category` so a merge can take them wholly from the canonical row. */
+function withoutIdentityKeys(finding: Finding): Omit<Finding, 'cwe' | 'category'> {
+  const { cwe: _cwe, category: _category, ...rest } = finding
+  return rest
+}
+
 function resolveFindingProvenance(
   host: FindingsFacadeHost,
   runId: string,
@@ -109,17 +115,18 @@ export function upsertChainFindingWith(
 
       // When a finding updates by ID and a separate duplicate row already exists for the same (origin, cwe),
       // merge into the canonical duplicate row (especially if confirmed) and remove the redundant row.
+      // A4: keep resolveProofChainShape single-hop proofs kind-less; legacy callers default to chain
+      const incomingKind: Finding['findingKind'] =
+        finding.findingKind ??
+        (((ev?: { multiStepChain?: unknown; hopCount?: unknown }) =>
+          ev?.multiStepChain === false || (typeof ev?.hopCount === 'number' && ev.hopCount < 2))(
+          (finding as { evidence?: { multiStepChain?: unknown; hopCount?: unknown } }).evidence,
+        )
+          ? undefined
+          : 'multi_step_chain')
       const incoming: Finding = {
         ...finding,
-        // A4: keep resolveProofChainShape single-hop proofs kind-less; legacy callers default to chain
-        findingKind:
-          finding.findingKind ??
-          (((ev?: { multiStepChain?: unknown; hopCount?: unknown }) =>
-            ev?.multiStepChain === false || (typeof ev?.hopCount === 'number' && ev.hopCount < 2))(
-            (finding as { evidence?: { multiStepChain?: unknown; hopCount?: unknown } }).evidence,
-          )
-            ? undefined
-            : 'multi_step_chain'),
+        ...(incomingKind !== undefined ? { findingKind: incomingKind } : {}),
         replaySpecId,
       }
 
@@ -178,11 +185,14 @@ export function upsertChainFindingWith(
       const storedFinding: Finding =
         preservesConfirmedIdentity && targetRow
           ? {
-              ...rawStoredFinding,
-              cwe: targetRow.finding.cwe,
+              // Confirmed identity (cwe/category) comes wholly from the target row, absent keys included.
+              ...withoutIdentityKeys(rawStoredFinding),
+              ...(targetRow.finding.cwe !== undefined ? { cwe: targetRow.finding.cwe } : {}),
               origin: targetRow.finding.origin,
               title: targetRow.finding.title,
-              category: targetRow.finding.category,
+              ...(targetRow.finding.category !== undefined
+                ? { category: targetRow.finding.category }
+                : {}),
               severity: targetRow.finding.severity,
               ...(targetRow.finding.fingerprintHash !== undefined
                 ? { fingerprintHash: targetRow.finding.fingerprintHash }

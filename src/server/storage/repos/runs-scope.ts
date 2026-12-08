@@ -188,6 +188,7 @@ export abstract class RunsScopeRepository extends RunsArtifactsRepository {
 
     for (const key of taintedNodes) {
       const [kind, itemId] = key.split(':')
+      if (itemId === undefined) continue
       if (kind === 'fact') taintedFactIds.push(itemId)
       else if (kind === 'step') taintedStepIds.push(itemId)
       else if (kind === 'assignment') canceledAssignmentIds.push(itemId)

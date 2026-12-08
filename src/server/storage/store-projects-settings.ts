@@ -46,7 +46,14 @@ export abstract class ProjectsRepositorySettings extends ProjectsRepositoryCore 
           seeds: validatedSeeds,
           defaultScope: validatedSeeds,
           labConfig,
-          sandboxWriteAllowlist: input.sandboxWriteAllowlist ?? [],
+          sandboxWriteAllowlist: (input.sandboxWriteAllowlist ?? []).map(
+            ({ source, scopeRevision, createdAt, ...pattern }): ApprovedEndpointPattern => ({
+              ...pattern,
+              ...(source !== undefined ? { source } : {}),
+              ...(scopeRevision !== undefined ? { scopeRevision } : {}),
+              ...(createdAt !== undefined ? { createdAt } : {}),
+            }),
+          ),
           createdAt: Date.now(),
         })
         .returning()

@@ -22,7 +22,13 @@ export abstract class ProjectsRepositoryAssets extends ProjectsRepositorySetting
       const origin = assetOriginForEnvironment(project.environment).parse(input.origin)
       const includeSubdomains =
         project.environment === 'public' && !input.thirdParty && Boolean(input.includeSubdomains)
-      const candidate = this.saveCandidate(project.id, { ...input, origin, includeSubdomains })
+      const { prepared, ...candidateInput } = input
+      const candidate = this.saveCandidate(project.id, {
+        ...candidateInput,
+        origin,
+        includeSubdomains,
+        prepared: prepared ?? null,
+      })
       // `addProjectAsset` is the operator's explicit Inventory → Add host action (discovery and
       // DNS import go through `saveCandidate` directly), so a first-party host the operator typed
       // in is approved into the project default scope — matching project seeds (createProject /

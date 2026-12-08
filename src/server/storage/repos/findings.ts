@@ -220,7 +220,14 @@ export class FindingsRepository extends FindingsInventoryRepository {
         .map(row => row.id)
     }
     for (const runId of runIds) {
-      const pruned = this.pruneExchangeRows({ runId, olderThanMs: retentionDays * 24 * 60 * 60_000, keepLatest, batchSize: options.batchSize, now, emitEvent: false })
+      const pruned = this.pruneExchangeRows({
+        runId,
+        olderThanMs: retentionDays * 24 * 60 * 60_000,
+        keepLatest,
+        ...(options.batchSize !== undefined ? { batchSize: options.batchSize } : {}),
+        now,
+        emitEvent: false,
+      })
       if (pruned.exchanges === 0) continue
       result.runs += 1
       result.exchanges += pruned.exchanges

@@ -28,7 +28,11 @@ export function addCandidateCommand(
   if (run.candidates.some(candidate => candidate.origin === input.candidate.origin)) {
     throw new Error('This host is already in the inventory.')
   }
-  const asset = host.projects.saveCandidate(run.projectId, input.candidate, false)
+  const asset = host.projects.saveCandidate(
+    run.projectId,
+    { ...input.candidate, includeSubdomains: input.candidate.includeSubdomains ?? false },
+    false,
+  )
   const discovery = host
     .workerList(run.id)
     .find(worker => worker.phase === 'discovery' && worker.assetId === null)
