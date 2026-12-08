@@ -98,6 +98,8 @@ export function parseLabEnv(raw: string): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined
 }
 
+export const reconcileEditingIndexAfterRemove = (e: number | null, r: number) => (e === null || e === r ? null : r < e ? e - 1 : e)
+
 export function ProjectGuardrailsTab({ data }: Props) {
   const { project, localLabEnvEnabled } = data
   const labAllowed = project.environment === 'local-lab' && localLabEnvEnabled
@@ -731,7 +733,7 @@ export function ProjectGuardrailsTab({ data }: Props) {
                             sandboxWriteAllowlist: updated,
                           },
                         }), () => {
-                          if (editingRuleIdx === idx) setEditingRuleIdx(null)
+                          setEditingRuleIdx((prev) => reconcileEditingIndexAfterRemove(prev, idx))
                           setAllowNotice('Removed write rule.')
                         })
                       }}
