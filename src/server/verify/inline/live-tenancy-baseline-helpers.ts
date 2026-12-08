@@ -199,20 +199,40 @@ type HostMintPurpose = 'victim_seed' | 'attacker_mutation'
 const HOST_MINT_PURPOSES: readonly HostMintPurpose[] = ['victim_seed', 'attacker_mutation']
 const HOST_TC_TOKEN_RE = /kovo_tc_[0-9a-f]{32}(?![0-9A-Za-z_-])/g
 const HOST_SEAL_KEY = randomBytes(32)
+const LEDGER_CUSTODY_PRINCIPAL = '\u0000ledger-custody'
 const REDIRECT_CREATE_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308])
 const sealTag = (scope: string, owner: string, purpose: HostMintPurpose, nonce: string): string =>
   createHmac('sha256', HOST_SEAL_KEY).update(`${scope}\u0000${norm(owner)}\u0000${purpose}\u0000${nonce}`).digest('hex').slice(0, 16) // 64-bit tag (token format)
 
-/** Mint a 128-bit `kovo_tc_<32hex>` host canary sealing its intended owning principal/purpose (and optional `runId` scope). */
-export function mintHostTenancyCanary(ownerPrincipal: string, purpose: HostMintPurpose = 'victim_seed', runId?: string): string {
-  const owner = ownerPrincipal.trim()
+/** One sealed `kovo_tc_<16hex nonce><16hex tag>` token (re-drawn up to 8x past low-entropy / periodic bodies). */
+function sealHostToken(owner: string, purpose: HostMintPurpose, runId: string | undefined): string {
   let hex = ''
   for (let i = 0; i < 8; i += 1) {
     const nonce = randomBytes(8).toString('hex')
-    hex = owner ? `${nonce}${sealTag(runId?.trim() ?? '', owner, purpose, nonce)}` : randomBytes(16).toString('hex') // no owner => unsealed (fail closed)
+    hex = `${nonce}${sealTag(runId?.trim() ?? '', owner, purpose, nonce)}`
     if (new Set(hex).size >= 8 && !hasPeriodicBody(hex)) break
   }
   return `kovo_tc_${hex}`
+}
+/**
+ * Mint a 128-bit `kovo_tc_<32hex>` host canary sealing its intended owning principal/purpose (and optional `runId` scope).
+ * Strict non-empty owner: a `''` literal is a type error and a blank runtime owner throws (fail closed). There is no
+ * unsealed fallback; an ownerless ledger record mints through {@link mintLedgerCustodyCanary}.
+ */
+export function mintHostTenancyCanary<T extends string>(
+  ownerPrincipal: T & (T extends '' ? never : unknown), purpose: HostMintPurpose = 'victim_seed', runId?: string,
+): string {
+  const owner = typeof ownerPrincipal === 'string' ? ownerPrincipal.trim() : ''
+  if (!owner) throw new TypeError('mintHostTenancyCanary: owner principal must be a non-empty persona handle')
+  return sealHostToken(owner, purpose, runId)
+}
+/**
+ * Ownerless ledger-custody mint (`mint_tenancy_canary` without a resolvable principal): sealed under a reserved
+ * principal no persona handle can carry (handles are trimmed, NUL-free), so `unsealHostIntent` never binds it and custody
+ * comes ONLY from its host ledger record (consistent-unbound attribution / `attributeOwnerlessMutationMint`).
+ */
+export function mintLedgerCustodyCanary(purpose: HostMintPurpose): string {
+  return sealHostToken(LEDGER_CUSTODY_PRINCIPAL, purpose, undefined)
 }
 /** Re-derive the sealed host intent of `token` for `persona` under `runId` scope; `null` = unsealed / foreign principal / other run. */
 function unsealHostIntent(token: string, persona: string, runId: string | undefined): HostMintPurpose | null {

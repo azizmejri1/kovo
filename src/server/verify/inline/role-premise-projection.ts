@@ -6,6 +6,7 @@
  */
 import type { IntraTenantRolePremise, RoleDefiningEffectKind } from '../../kernel/index.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
+import { mintOperationKey } from '../../protocol/operation-key.ts'
 
 export interface PolicyRolePremiseInput {
   readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise' | 'schema_role_annotation'
@@ -92,16 +93,17 @@ export function normalizeTemplatePath(rawPath: string): string {
   return segs.length > 0 ? `/${segs.join('/')}` : '/'
 }
 
-/** Canonical operation key of one policy hint (REST path templates normalized; multiplexed `#opId` suffix kept). */
+/** `METHOD /path[#opId]` policy hint (Socket.IO `socketio:` hints and free text stay verbatim). */
+const PREMISE_HINT_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(\/[^\s]*)$/i
+
+/**
+ * Canonical operation key of one policy hint, minted by the ONE `mintOperationKey` primitive: REST path templates
+ * normalized, a multiplexed protocol opId (`#gql:` / `#next-action:` / `#ns:`) kept, any other `#fragment` dropped.
+ */
 export function canonicalizePremiseOpKey(rawHint: string): string {
-  const m = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(\/[^\s]*)$/i.exec(rawHint.trim())
+  const m = PREMISE_HINT_RE.exec(rawHint.trim())
   if (!m) return rawHint.trim()
-  const method = m[1]!.toUpperCase(),
-    rest = m[2]!,
-    hashIdx = rest.indexOf('#')
-  return hashIdx >= 0
-    ? `${method} ${normalizeTemplatePath(rest.slice(0, hashIdx))}#${rest.slice(hashIdx + 1)}`
-    : `${method} ${normalizeTemplatePath(rest)}`
+  return mintOperationKey({ method: m[1]!, endpoint: m[2]! }, { normalizePath: normalizeTemplatePath })
 }
 
 function inferEffectKindFromText(text: string): RoleDefiningEffectKind | null {

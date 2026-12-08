@@ -7,7 +7,6 @@
  * NEVER trusting LLM-supplied statuses, tenants, roles, or canary tokens — and evaluates them synchronously
  * and fail-closed through `createKernel().evaluateTenancyCanary` / `createKernel().evaluateIntraTenantRbac`.
  */
-import { randomBytes } from 'node:crypto'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import {
   createKernel, type HostCanaryMintRecord, type IntraTenantRbacExchange, type IntraTenantRbacInput, type IntraTenantRolePremise,
@@ -34,8 +33,9 @@ import { structuredResponseField } from './xml-response-projection.ts'
 import {
   attributeOwnerlessMutationMint, buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
   findMarkerField, isBenignFieldOnlyPatchExchange, isBindableCreateResponse, isCleanEmptyQueryGet, isValidBaselineId,
+  mintHostTenancyCanary, mintLedgerCustodyCanary,
   parsePathAndQuery, registerBaselineIdsFromExchange, responseHasRoleField,
-  sameConcretePathAndQuery, walkJsonBfs, type BaselineOwnScopeOf,
+  sameConcretePathAndQuery, TENANCY_MUT_CANARY_RE as TENANCY_CANARY_RE, walkJsonBfs, type BaselineOwnScopeOf,
 } from './live-tenancy-baseline-helpers.ts'
 import { hasSecondaryFkWriteSignal, resolveSecondaryFkWritePlan } from './live-tenancy-secondary-fk-plan.ts'
 
@@ -86,7 +86,6 @@ const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({
 })
 const ROLE_ORDER: readonly string[] = ['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'member', 'user', 'viewer', 'readonly', 'guest']
 const PUBLIC_TENANTS: ReadonlySet<string> = new Set(['', 'anon', 'anonymous', 'public', 'unresolved', 'unknown', 'none', 'null'])
-const TENANCY_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
 const HOST_MARKER_RE = /^(?:kovo_rb_|kovo_tc_)[A-Za-z0-9_-]{16,128}$/
 const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
 const isNamedTenant = (t: string | null | undefined): t is string => { const v = norm(t); return v.length > 0 && !PUBLIC_TENANTS.has(v) }
@@ -103,10 +102,10 @@ export function mintTenancyCanaryIntoLedger(
 ): { token: string; httpUrl: string; url: string; dnsHost: string; listenerActive: boolean; dnsListenerActive: boolean; synthetic: boolean } | null {
   const purpose = norm(args.purpose)
   if (purpose !== 'victim_seed' && purpose !== 'attacker_mutation') return null
-  let hex = ''
-  for (let i = 0; i < 8 && new Set(hex).size < 8; i += 1) hex = randomBytes(16).toString('hex')
-  const token = `kovo_tc_${hex}`, ident = buildPersonaDirectory(personas ?? new Map()).get(norm(args.principalId ?? args.persona))
-  ledger.push({ canary: token, ownerPersona: ident?.tenant ? ident.handle : '', ownerTenant: ident?.tenant ?? '', purpose })
+  const ident = buildPersonaDirectory(personas ?? new Map()).get(norm(args.principalId ?? args.persona))
+  const owner = ident?.tenant ? ident.handle.trim() : '' // sealed to the resolved owner; ownerless => ledger custody only
+  const token = owner ? mintHostTenancyCanary(owner, purpose) : mintLedgerCustodyCanary(purpose)
+  ledger.push({ canary: token, ownerPersona: owner, ownerTenant: owner ? ident?.tenant ?? '' : '', purpose })
   return { token, httpUrl: '', url: '', dnsHost: '', listenerActive: false, dnsListenerActive: false, synthetic: false }
 }
 function inferHostRole(p: ResolvedPersona): { role: string | null; roleRank: number } {
