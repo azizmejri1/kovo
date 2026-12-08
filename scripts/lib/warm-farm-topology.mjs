@@ -38,6 +38,9 @@ const FALLBACK_NODES = Object.freeze({
   'kovo-worker-3': [],
 })
 
+/** Standing warm-container cap per headless node when no operator topology file sets one. */
+const DEFAULT_MAX_STANDING_CONTAINERS = 25
+
 const deepFreeze = obj => {
   for (const v of Object.values(obj)) if (v && typeof v === 'object') deepFreeze(v)
   return Object.freeze(obj)
@@ -48,7 +51,10 @@ export const DEFAULT_TOPOLOGY = deepFreeze(
   parseTopology({
     schema: TOPOLOGY_SCHEMA,
     nodes: Object.fromEntries(
-      Object.entries(FALLBACK_NODES).map(([n, apps]) => [n, { apps, role: 'headless' }]),
+      Object.entries(FALLBACK_NODES).map(([n, apps]) => [
+        n,
+        { apps, role: 'headless', maxStandingContainers: DEFAULT_MAX_STANDING_CONTAINERS },
+      ]),
     ),
   }),
 )
