@@ -46,7 +46,8 @@ const OAUTH_STATE_PLACEHOLDER = '{{oauthState}}'
 
 const mintHex = (): string => randomBytes(NONCE_BYTES).toString('hex')
 /** The actor's identity-leaf canary: sealed to the (preflight-validated, authenticated) actor via the ONE host mint helper. */
-const mintActorCanary = (actorPrincipal: string): string => mintHostTenancyCanary(actorPrincipal, 'attacker_mutation')
+const mintActorCanary = (actorPrincipal: string): string =>
+  mintHostTenancyCanary(actorPrincipal, 'attacker_mutation')
 
 function substSpec(node: unknown, map: Readonly<Record<string, string>>): unknown {
   if (typeof node === 'string') {
@@ -194,7 +195,9 @@ async function runInviteHijackRound(
       ? `kovo_rcp_${mintHex()}`
       : str(args.recipientLeaf)
   const redeemJson = JSON.stringify(args.redeem ?? null)
-  const mintedActorCanary = redeemJson.includes(ACTOR_CANARY_TOKEN) ? mintActorCanary(actor.principal) : ''
+  const mintedActorCanary = redeemJson.includes(ACTOR_CANARY_TOKEN)
+    ? mintActorCanary(actor.principal)
+    : ''
   const actorIdentityLeaf = mintedActorCanary || str(args.actorIdentityLeaf)
   const readSpec = args.readback ?? args.beforeRead ?? args.readRoute
 
@@ -269,7 +272,9 @@ async function runOauthStateSwapRound(
 ): Promise<RoundOutcome> {
   const readSpec = args.readback ?? args.beforeRead ?? args.readRoute
   const cbJson = JSON.stringify(args.callback ?? null)
-  const mintedActorCanary = cbJson.includes(ACTOR_CANARY_TOKEN) ? mintActorCanary(actor.principal) : ''
+  const mintedActorCanary = cbJson.includes(ACTOR_CANARY_TOKEN)
+    ? mintActorCanary(actor.principal)
+    : ''
   const actorIdentityLeaf = mintedActorCanary || str(args.actorIdentityLeaf)
 
   const beforeId = await dispatchArm(host, readSpec, 'GET', grantor.args, 'control', nonce)

@@ -32,7 +32,15 @@ const OP_B = 'gql:mutation:renameWidget'
 function gqlTap() {
   const seen: LeadCandidate[] = []
   const recorded: RecordedRequestExchange[] = [
-    { exchangeId: 'prb', origin: ORIGIN, method: 'POST', pathAndQuery: '/graphql', persona: 'member', status: 403, timestampMs: 1 },
+    {
+      exchangeId: 'prb',
+      origin: ORIGIN,
+      method: 'POST',
+      pathAndQuery: '/graphql',
+      persona: 'member',
+      status: 403,
+      timestampMs: 1,
+    },
   ]
   const tap = createLeadRejectionTap({
     escrow: { observeRejection: (c: LeadCandidate) => void seen.push(c) },
@@ -75,9 +83,17 @@ test('rejection tap: distinct GraphQL mutations keep distinct identities and nev
     [`POST /graphql#${OP_A}`],
     'the #gql: hint binds its own mutation',
   )
-  assert.deepEqual(b.staticGuards ?? [], [], 'a sibling mutation on the same transport never inherits the hint')
+  assert.deepEqual(
+    b.staticGuards ?? [],
+    [],
+    'a sibling mutation on the same transport never inherits the hint',
+  )
   assert.deepEqual(a.hostEffect, { effectKind: 'api_key_rotation', changedField: 'keys' })
-  assert.equal(b.hostEffect, undefined, 'a role-defining premise on #A never attributes an effect to #B')
+  assert.equal(
+    b.hostEffect,
+    undefined,
+    'a role-defining premise on #A never attributes an effect to #B',
+  )
 })
 
 test('role-premise projection: premise keys are minted by the canonical operation-key primitive', () => {
@@ -86,9 +102,19 @@ test('role-premise projection: premise keys are minted by the canonical operatio
     canonicalizePremiseOpKey(`POST /graphql#${OP_A}`),
     mintOperationKey({ method: 'POST', endpoint: '/graphql', opId: OP_A }),
   )
-  assert.equal(canonicalizePremiseOpKey('PATCH /orgs/{orgId}/members/:mid'), 'PATCH /orgs/:id/members/:id')
-  assert.equal(canonicalizePremiseOpKey('POST /settings#next-action:abc123'), 'POST /settings#next-action:abc123')
-  assert.equal(canonicalizePremiseOpKey('GET /orgs/:id#section'), 'GET /orgs/:id', 'non-protocol fragments drop')
+  assert.equal(
+    canonicalizePremiseOpKey('PATCH /orgs/{orgId}/members/:mid'),
+    'PATCH /orgs/:id/members/:id',
+  )
+  assert.equal(
+    canonicalizePremiseOpKey('POST /settings#next-action:abc123'),
+    'POST /settings#next-action:abc123',
+  )
+  assert.equal(
+    canonicalizePremiseOpKey('GET /orgs/:id#section'),
+    'GET /orgs/:id',
+    'non-protocol fragments drop',
+  )
   assert.equal(
     canonicalizePremiseOpKey('POST /socket.io#ns:/admin|event:kick'),
     mintOperationKey({ method: 'POST', endpoint: '/socket.io', opId: 'ns:/admin|event:kick' }),
@@ -131,17 +157,33 @@ test('mintHostTenancyCanary: a valid owner yields a sealed host canary only its 
 
 test('mint_tenancy_canary ledger mints: resolved owners are host-sealed; ownerless records stay ledger-custodied', () => {
   const persona = {
-    id: 'org_a_owner', handle: 'org_a_owner', roleLabel: 'owner', tenantRef: 'org-a',
-    privilege: 'owner', authKind: 'bearer', canaryMarkers: [],
+    id: 'org_a_owner',
+    handle: 'org_a_owner',
+    roleLabel: 'owner',
+    tenantRef: 'org-a',
+    privilege: 'owner',
+    authKind: 'bearer',
+    canaryMarkers: [],
   }
   const personas = new Map([['org_a_owner', persona as unknown as ResolvedPersona]])
   const ledger: HostCanaryMintRecord[] = []
-  const owned = mintTenancyCanaryIntoLedger({ purpose: 'victim_seed', principalId: 'org_a_owner' }, personas, ledger)!.token
-  const ownerless = mintTenancyCanaryIntoLedger({ purpose: 'attacker_mutation' }, personas, ledger)!.token
+  const owned = mintTenancyCanaryIntoLedger(
+    { purpose: 'victim_seed', principalId: 'org_a_owner' },
+    personas,
+    ledger,
+  )!.token
+  const ownerless = mintTenancyCanaryIntoLedger(
+    { purpose: 'attacker_mutation' },
+    personas,
+    ledger,
+  )!.token
   for (const t of [owned, ownerless]) assert.match(t, /^kovo_tc_[0-9a-f]{32}$/)
   assert.deepEqual(
     ledger.map(m => [m.ownerPersona, m.ownerTenant, m.purpose]),
-    [['org_a_owner', 'org-a', 'victim_seed'], ['', '', 'attacker_mutation']],
+    [
+      ['org_a_owner', 'org-a', 'victim_seed'],
+      ['', '', 'attacker_mutation'],
+    ],
   )
   // The owned token carries a host seal: it binds for its owner even on a ledger that never recorded it.
   const fresh: HostCanaryMintRecord[] = []
@@ -161,7 +203,12 @@ test('verify layer: every kovo_tc_ canary is minted by the host mint helper (no 
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const p = join(dir, e.name)
       if (e.isDirectory()) walk(p)
-      else if (p.endsWith('.ts') && !p.endsWith(MINT_HELPER) && /`kovo_tc_\$\{/.test(readFileSync(p, 'utf8'))) offenders.push(p)
+      else if (
+        p.endsWith('.ts') &&
+        !p.endsWith(MINT_HELPER) &&
+        /`kovo_tc_\$\{/.test(readFileSync(p, 'utf8'))
+      )
+        offenders.push(p)
     }
   }
   walk(root)

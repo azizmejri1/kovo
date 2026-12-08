@@ -103,7 +103,10 @@ const PREMISE_HINT_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(\/[^\s
 export function canonicalizePremiseOpKey(rawHint: string): string {
   const m = PREMISE_HINT_RE.exec(rawHint.trim())
   if (!m) return rawHint.trim()
-  return mintOperationKey({ method: m[1]!, endpoint: m[2]! }, { normalizePath: normalizeTemplatePath })
+  return mintOperationKey(
+    { method: m[1]!, endpoint: m[2]! },
+    { normalizePath: normalizeTemplatePath },
+  )
 }
 
 function inferEffectKindFromText(text: string): RoleDefiningEffectKind | null {
