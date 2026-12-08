@@ -402,6 +402,9 @@ describe('quarantine + arena wiring', () => {
         'bad-app,good-app',
         '--local',
         '--no-llm',
+        // The dead target is deliberately first; the First-Contact Liveness preflight would (correctly)
+        // gate the whole engine on it. This case exercises per-target error isolation, not the preflight.
+        '--skip-smoke',
         '--personas-json',
         personasPath,
         '--templates-json',
