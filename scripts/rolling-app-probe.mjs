@@ -24,10 +24,15 @@
  * exists. Otherwise the verdict comes from the structured `replay-delta.json` / `scan/scorecard.json` (and
  * `summary.json`). In every case the table holds counts and short reason codes only.
  *
- * `--host <ssh-host>` runs the same command on a warm-farm box:
+ * `--host <ssh-host>` runs the same command on a warm-farm box (`--host auto`: the app's home node from the
+ * warm-farm topology, scripts/lib/warm-farm-topology.mjs):
  *   `ssh -o BatchMode=yes -o ConnectTimeout=5 <host> 'cd <remote-repo> && <tmpdir prelude>; node
  *   scripts/rolling-app-probe.mjs <same flags> --json'`. Paths are remote paths; the remote repo is
  *   `--remote-repo`, else `$KOVO_REMOTE_REPO_DIR`, else `~/guardian-lab/repo`; `KOVO_SSH_BIN` overrides ssh.
+ *
+ * Placement: the probe holds a renewable `warm-farm` slot lease on its topology node (the `--host` node, else
+ * this machine when it is a pool node; scripts/lib/warm-farm-placement.mjs) and live scans carry
+ * `--env KOVO_DOCKER_VERIFY_CONCURRENCY=<n <= 4>`. No open slot within the scan wall clock is infra (3).
  *
  * `--dry-run` prints the resolved JSON plan (no child process, no copy, no mkdir). Output never holds HTTP
  * bodies, cookies, headers, keys, or finding titles/endpoints. Paths are shown `~`-relative. Scratch lives under
@@ -54,6 +59,8 @@ import {
   resolveFarmScript,
 } from './warm-farm-cassette-replay.mjs'
 import { FARM_SCRIPT_REL, SCAN_TIMEOUT_MS } from './warm-farm-cassette-replay.mjs'
+import { homeNodeFor, loadWarmFarmTopology } from './lib/warm-farm-topology.mjs'
+import { holdFarmNodeSlot, scanEnvPairs } from './lib/warm-farm-placement.mjs'
 
 export const SELF = fileURLToPath(import.meta.url)
 export const REPO_ROOT = resolve(dirname(SELF), '..')
@@ -81,7 +88,7 @@ export const MAX_TOP_REJECTIONS = 3 // kovo-cap: render:lane=verdict-table
 export const USAGE = `usage:
   node ${SELF_REL} --app <name> --mode cassette (--cassette <file> | --runs-dir <dir>) [common]
   node ${SELF_REL} --app <name> --mode live [--wall-clock-sec ${DEFAULT_WALL_CLOCK_SEC}] [--budget-usd ${DEFAULT_BUDGET_USD.toFixed(2)}] [common]
-  common: [--farm-dir <dir>] [--foundry-dir <dir>] [--kovo-repo <dir>] [--host <ssh-host>] [--remote-repo <dir>]
+  common: [--farm-dir <dir>] [--foundry-dir <dir>] [--kovo-repo <dir>] [--host <ssh-host>|auto] [--remote-repo <dir>]
           [--out-dir <dir>] [--dry-run] [--json]`
 
 export class UsageError extends Error {}
@@ -134,8 +141,11 @@ export function parseCli(argv, env = process.env) {
   if (!APP_RE.test(app)) throw new UsageError(`invalid --app: ${sanitizeCode(app)}`)
   const mode = values.mode
   if (mode !== 'cassette' && mode !== 'live') throw new UsageError('--mode must be cassette | live')
-  const host = values.host ?? null
+  let host = values.host ?? null
   if (host !== null && !HOST_RE.test(host)) throw new UsageError('invalid --host')
+  if (host === 'auto') host = homeNodeFor(loadWarmFarmTopology({ env }), app)
+  if (host === null && values.host === 'auto')
+    throw new UsageError(`--host auto: ${sanitizeCode(app)} has no warm-farm home node`)
   if (values['remote-repo'] !== undefined && host === null)
     throw new UsageError('--remote-repo only applies with --host')
   if (mode === 'cassette') {
@@ -369,6 +379,7 @@ export function planProbe(opts, deps = {}) {
         '--record-cassettes',
         '--out-dir',
         join(outDir, 'scan'),
+        ...scanEnvPairs(env).flatMap(kv => ['--env', kv]),
       ],
       timeoutMs: opts.wallClockSec * 1000 + LIVE_GRACE_MS,
       farmScriptFound: farm.found,
@@ -600,12 +611,24 @@ export async function runProbe(opts, deps = {}) {
     )
     return EXIT.PASS
   }
-  if (opts.host) return runRemote(plan, opts, exec, env, write)
   // Both lanes need the warm-farm script (live scans with it; replay re-runs it): missing is infra (3).
-  if (plan.steps.some(s => s.farmScriptFound === false))
+  if (!opts.host && plan.steps.some(s => s.farmScriptFound === false))
     throw new InfraError(
       'warm_farm_script_missing: pass --foundry-dir <dir> containing scripts/warm-oss-farm.sh',
     )
+  const topology = deps.topology ?? loadWarmFarmTopology({ env })
+  const waitMs = SCAN_TIMEOUT_MS
+  const hold = await holdFarmNodeSlot({ topology, node: opts.host, env, waitMs, ...deps.lease })
+  if (!hold.held) throw new InfraError(`warm_farm_slot_unavailable: ${hold.reason}`)
+  try {
+    if (opts.host) return await runRemote(plan, opts, exec, env, write)
+    return await runLocal(plan, opts, exec, env, write, deps)
+  } finally {
+    hold.release()
+  }
+}
+
+async function runLocal(plan, opts, exec, env, write, deps) {
   mkdirSync(plan.outDir, { recursive: true, mode: 0o700 })
   const failures = []
   const steps = []

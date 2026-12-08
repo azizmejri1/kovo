@@ -323,6 +323,8 @@ describe('warm-farm cassette replay', () => {
             join(outDir, 'scans', target),
             '--env',
             'KOVO_ALLOW_LOCAL_MODEL=1',
+            '--env',
+            'KOVO_DOCKER_VERIFY_CONCURRENCY=4',
           ]
         })
         .map(home),
