@@ -645,12 +645,6 @@ test('enforces --network none intent container, NDJSON staging, all offline anal
   assert.equal(gqlOut.introspectionEnabled, true)
   assert.ok((gqlOut.queries as string[]).includes('adminSecrets'))
 
-  const diffOut = await session.analyze('diff-response', {
-    control: { status: 200, mediaType: 'text/html', body: '<!doctype html><html><body><div id="root">My SPA App Shell</div></body></html>' },
-    probe: { status: 200, mediaType: 'text/html', body: '<!doctype html><html><body><div id="root">My SPA App Shell</div></body></html>' },
-  }, AbortSignal.timeout(10_000))
-  assert.equal(diffOut.likelySpaCatchall, true)
-
   const dnsOut = await session.analyze('dns-takeover', {
     hostname: 'dangling.northstar.example',
     cnames: ['ghost-app.github.io'],

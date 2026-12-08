@@ -11,7 +11,8 @@ import {
 } from '../scripts/check-strict-scope.ts'
 import { diffResponse as hostDiffResponse } from '../src/server/core/text/response-diff.ts'
 import { RESPONSE_DIFF_MAX_TOKENS } from '../src/server/run-safety-budgets.ts'
-import { diffResponse as workerDiffResponse } from '../worker/analyzers/inspectors.ts'
+import * as workerAnalyzers from '../worker/analyzers.ts'
+import * as workerInspectors from '../worker/analyzers/inspectors.ts'
 
 function withFixtureRepo(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-strict-scope-'))
@@ -125,7 +126,13 @@ describe('strict scope down-only ratchet', () => {
   })
 })
 
-describe('host response-diff parity with the worker diff-response analyzer', () => {
+describe('host response-diff is the single control-vs-variant diff primitive', () => {
+  test('the worker image does not regrow a diff-response analyzer copy', () => {
+    assert.equal('diffResponse' in workerAnalyzers, false)
+    assert.equal('diffResponse' in workerInspectors, false)
+    assert.equal(Object.hasOwn(workerAnalyzers.ANALYZERS, 'diff-response'), false)
+  })
+
   const cases: Array<
     [string, Parameters<typeof hostDiffResponse>[0], Parameters<typeof hostDiffResponse>[1]]
   > = [
@@ -154,10 +161,31 @@ describe('host response-diff parity with the worker diff-response analyzer', () 
       { status: 200, body: 'alpha beta epsilon zeta theta', mediaType: 'text/html' },
     ],
   ]
+  const expected: Record<string, Partial<ReturnType<typeof hostDiffResponse>>> = {
+    'empty sides': {
+      statusChanged: false,
+      tokenSimilarity: 1,
+      likelySpaCatchall: false,
+      lengthDelta: 0,
+    },
+    'spa shell twins': {
+      statusChanged: false,
+      mediaTypeChanged: true,
+      tokenSimilarity: 1,
+      likelySpaCatchall: true,
+    },
+    'status + media change': {
+      statusChanged: true,
+      controlStatus: 404,
+      probeStatus: 200,
+      likelySpaCatchall: false,
+    },
+    'partial overlap': { tokenSimilarity: 0.2857, likelySpaCatchall: false },
+  }
   for (const [name, control, probe] of cases) {
     test(name, () => {
       const host = hostDiffResponse(control, probe)
-      assert.deepEqual(host, workerDiffResponse(control, probe))
+      assert.deepEqual({ ...host, ...expected[name] }, host)
       assert.equal(host.truncated, false)
     })
   }
@@ -175,8 +203,6 @@ describe('host response-diff parity with the worker diff-response analyzer', () 
       body: `${atCeiling.body} ${words(50, 'tail')}`,
       mediaType: 'text/html',
     }
-    // Both sides share one contract: identical summaries (incl. `truncated`) at and beyond the ceiling,
-    // which also pins the worker's mirrored ceiling equal to the registered host budget.
     for (const [control, probe, truncated] of [
       [atCeiling, atCeiling, false],
       [atCeiling, overCeiling, true],
@@ -184,7 +210,6 @@ describe('host response-diff parity with the worker diff-response analyzer', () 
     ] as const) {
       const host = hostDiffResponse(control, probe)
       assert.equal(host.truncated, truncated)
-      assert.deepEqual(workerDiffResponse(control, probe), host)
     }
     assert.equal(hostDiffResponse(atCeiling, overCeiling).tokenSimilarity, 1)
   })

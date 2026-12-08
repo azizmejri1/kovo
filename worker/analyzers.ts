@@ -9,7 +9,6 @@ import { jsHarvest } from './analyzers/js-harvest.ts'
 import { buildCallGraphFromFiles } from './analyzers/call-graph.ts'
 import type { CallGraphBuildOptions, CallGraphFileInput } from './analyzers/call-graph-model.ts'
 import {
-  diffResponse,
   dnsTakeoverAnalyze,
   graphqlParse,
   jwtInspect,
@@ -32,7 +31,6 @@ export type {
   CallGraphTaintPathOut,
 } from './analyzers/call-graph-model.ts'
 export {
-  diffResponse,
   dnsTakeoverAnalyze,
   graphqlParse,
   jwtInspect,
@@ -46,7 +44,6 @@ export type AnalyzerName =
   | 'jwt-inspect'
   | 'graphql-parse'
   | 'openapi-parse'
-  | 'diff-response'
   | 'dns-takeover'
   | 'secret-scan'
   | 'tech-fingerprint'
@@ -73,10 +70,9 @@ export interface AnalyzerContext {
  * Input shape an analyzer consumes:
  * - `text`: evidence text (`file` | `text`);
  * - `json-payload`: JSON evidence `file`, else the `args` object itself is the payload;
- * - `response-pair`: control/probe response snapshots (inline or staged JSON files);
  * - `file-list`: inline `files` array plus call-graph build options read from `args`.
  */
-export type AnalyzerInputKind = 'text' | 'json-payload' | 'response-pair' | 'file-list'
+export type AnalyzerInputKind = 'text' | 'json-payload' | 'file-list'
 
 export interface AnalyzerSpec {
   readonly id: AnalyzerName
@@ -86,8 +82,6 @@ export interface AnalyzerSpec {
   readonly args: readonly string[]
   readonly run: (ctx: AnalyzerContext) => Record<string, unknown>
 }
-
-type ResponseSnapshot = { status?: number; body?: string; mediaType?: string }
 
 function resolveJsHarvestSourceMap(ctx: AnalyzerContext): string | undefined {
   const { args, content, readEvidence } = ctx
@@ -113,17 +107,6 @@ function resolveJsHarvestSourceMap(ctx: AnalyzerContext): string | undefined {
     }
   }
   return sourceMapContent
-}
-
-function resolveResponseSnapshot(
-  ctx: AnalyzerContext,
-  fileKey: 'controlFile' | 'probeFile',
-  inlineKey: 'control' | 'probe',
-): ResponseSnapshot {
-  const staged = ctx.args[fileKey]
-  return typeof staged === 'string'
-    ? (JSON.parse(ctx.readEvidence(staged)) as ResponseSnapshot)
-    : ((ctx.args[inlineKey] as ResponseSnapshot) ?? {})
 }
 
 function jsonPayload<T>(ctx: AnalyzerContext): T {
@@ -173,17 +156,6 @@ export const ANALYZERS: Readonly<Record<AnalyzerName, AnalyzerSpec>> = Object.fr
     input: 'text',
     args: TEXT_ARGS,
     run: ctx => openapiParse(ctx.content),
-  }),
-  'diff-response': analyzerSpec({
-    id: 'diff-response',
-    description: 'Differential comparison of a control vs. variant HTTP response snapshot.',
-    input: 'response-pair',
-    args: ['controlFile', 'control', 'probeFile', 'probe'],
-    run: ctx =>
-      diffResponse(
-        resolveResponseSnapshot(ctx, 'controlFile', 'control'),
-        resolveResponseSnapshot(ctx, 'probeFile', 'probe'),
-      ),
   }),
   'dns-takeover': analyzerSpec({
     id: 'dns-takeover',

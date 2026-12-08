@@ -110,7 +110,6 @@ import { store as defaultStore, Store } from '../src/server/store.ts'
 import {
   ANALYZER_NAMES,
   ANALYZERS,
-  diffResponse,
   isAnalyzerName,
   jwtInspect,
   runAnalyzer,
@@ -1877,7 +1876,7 @@ describe('W1-C runtime/llm, runtime/sandbox and retry-governor split', () => {
 
   /** Literal mirror of `AnalyzerName` (worker/protocol.ts) — keep in sync by hand, never import src. */
   const W1C_EXPECTED_ANALYZERS: readonly AnalyzerName[] = [
-    'js-harvest', 'jwt-inspect', 'graphql-parse', 'openapi-parse', 'diff-response',
+    'js-harvest', 'jwt-inspect', 'graphql-parse', 'openapi-parse',
     'dns-takeover', 'secret-scan', 'tech-fingerprint', 'call-graph',
   ]
   /** Literal mirror of `sastEngineSchema` in src/server/**\/worker-backend.ts (same order). */
@@ -1901,7 +1900,7 @@ describe('W1-C runtime/llm, runtime/sandbox and retry-governor split', () => {
       assert.equal(spec.id, key, `${key}: id matches its table key`)
       assert.ok(Object.isFrozen(spec), `${key}: spec frozen`)
       assert.ok(spec.description.trim().length > 0, `${key}: has a description`)
-      assert.ok(['text', 'json-payload', 'response-pair', 'file-list'].includes(spec.input), `${key}: known input kind`)
+      assert.ok(['text', 'json-payload', 'file-list'].includes(spec.input), `${key}: known input kind`)
       assert.ok(Array.isArray(spec.args) && spec.args.length > 0, `${key}: declares the args it reads`)
       assert.equal(typeof spec.run, 'function')
     }
@@ -1933,13 +1932,6 @@ describe('W1-C runtime/llm, runtime/sandbox and retry-governor split', () => {
     assert.deepEqual(runAnalyzer('secret-scan', { text: 'benign text' }, w1cNoEvidence), secretScan('benign text', 'inline'))
     assert.equal(runAnalyzer('secret-scan', { text: 'benign text', sourceName: 'n.txt' }, w1cNoEvidence).sourceName, 'n.txt')
 
-    const control = { status: 200, body: 'hello world page', mediaType: 'text/html' }
-    const variant = { status: 404, body: 'not found page', mediaType: 'text/html' }
-    staged.set('ctl.json', JSON.stringify(control))
-    staged.set('var.json', JSON.stringify(variant))
-    assert.deepEqual(runAnalyzer('diff-response', { controlFile: 'ctl.json', probeFile: 'var.json' }, read), diffResponse(control, variant))
-    assert.deepEqual(runAnalyzer('diff-response', { control }, w1cNoEvidence), diffResponse(control, {}))
-
     const fpArgs = { url: 'http://app.test', headers: { server: 'nginx/1.25.3' } }
     assert.deepEqual(runAnalyzer('tech-fingerprint', fpArgs, w1cNoEvidence), techFingerprint(fpArgs))
     staged.set('fp.json', JSON.stringify(fpArgs))
@@ -1957,7 +1949,7 @@ describe('W1-C runtime/llm, runtime/sandbox and retry-governor split', () => {
     assert.throws(() => runAnalyzer('no-such-tool' as AnalyzerName, { file: 'missing.txt' }, w1cNoEvidence), {
       message: 'Staged evidence file not found: missing.txt',
     })
-    assert.throws(() => runAnalyzer('diff-response', { file: 'missing.txt' }, w1cNoEvidence), {
+    assert.throws(() => runAnalyzer('jwt-inspect', { file: 'missing.txt' }, w1cNoEvidence), {
       message: 'Staged evidence file not found: missing.txt',
     })
   })

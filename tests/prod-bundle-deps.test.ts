@@ -336,8 +336,8 @@ test('Dockerfile COPY guard: fails closed on a dockerignored runtime file and on
 test('real repo Dockerfile: the runtime stage carries every repo-local runtime file (and the guard catches a dropped COPY like worker/analyzers.ts)', () => {
   const scan = realRepoScanSources()
   assert.ok(scan.sources.some(s => s.rel === 'scripts/cli.ts'), 'scan set must include scripts/cli.ts')
-  // worker/analyzers.ts is reached only via parser-worker-entry.ts's lazy `import()` (verify/floor imports the
-  // core/text/response-diff.ts twin instead), so it is a recorded local import rather than a traversed source.
+  // worker/analyzers.ts is reached only via parser-worker-entry.ts's lazy `import()` (the control-vs-variant
+  // diff lives host-side in core/text/response-diff.ts), so it is a recorded local import rather than a traversed source.
   assert.ok(
     scan.localImports.some(i => i.target === 'worker/analyzers.ts' && i.from === 'src/server/parser-worker-entry.ts'),
     'scan must record the src/server/** import of worker/analyzers.ts',

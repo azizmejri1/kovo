@@ -1,12 +1,9 @@
 /**
  * Pure control-vs-variant response diff (core layer; Council #31 Wave 0).
  *
- * Host half of the single control-vs-variant diff contract; the worker's `diff-response` offline analyzer
- * (`worker/analyzers/inspectors.ts`) implements the identical contract — same `ResponseDiffSummary` shape
- * including `truncated`, same `RESPONSE_DIFF_MAX_TOKENS` ceiling. `worker/**` is isolated from `src/**` in
- * both directions (only the type-only `worker/protocol.ts` may be imported by the host), so no single
- * physical module can serve both images; full output parity (every field, in- and over-ceiling) and ceiling
- * equality are pinned by `tests/check-strict-scope.test.ts`. Change both sides together.
+ * The single control-vs-variant diff primitive. The worker image's former `diff-response` offline analyzer
+ * was retired in favor of this module (it had no host caller), so there is exactly one implementation;
+ * `tests/check-strict-scope.test.ts` pins that the worker does not regrow a copy.
  *
  * Synchronous and deterministic: no I/O, no clocks, no module-level mutable state.
  */
