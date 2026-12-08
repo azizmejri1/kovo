@@ -776,6 +776,6 @@ describe('pool-scheduler: remote PATH probe and remote-gate execution', () => {
     const src = readFileSync(MERGE_STREAM_SH, 'utf8')
     assert.match(src, /pick --job merge-gate --lease-pid "\$\$" --json/)
     assert.match(src, /release --lease-id "\$id"/)
-    assert.match(src, /trap 'cleanup; release_merge_gate_lease; release_merge_lock' EXIT/)
+    assert.match(src, /trap 'early_layer1_abort; cleanup; release_merge_gate_lease; release_merge_lock' EXIT/)
   })
 })
