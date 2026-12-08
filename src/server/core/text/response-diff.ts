@@ -10,6 +10,7 @@
  *
  * Synchronous and deterministic: no I/O, no clocks, no module-level mutable state.
  */
+import { RESPONSE_DIFF_MAX_TOKENS } from '../../run-safety-budgets.ts'
 
 /** One side of a differential comparison (status, body text, response media type). */
 type ResponseDiffSide = {
@@ -27,20 +28,24 @@ type ResponseDiffSummary = {
   lengthDelta: number
   tokenSimilarity: number
   likelySpaCatchall: boolean
+  /** Either side exceeded `RESPONSE_DIFF_MAX_TOKENS`; `tokenSimilarity` then covers only each side's leading tokens. */
+  truncated: boolean
 }
 
-/** Token cap per side so the Jaccard comparison stays bounded on large HTML shells. */
-const RESPONSE_DIFF_MAX_TOKENS = 1500
 /** Jaccard similarity at/above which two 200 HTML responses are treated as the same SPA shell. */
 const SPA_CATCHALL_SIMILARITY = 0.85
 
-function bodyTokenSet(body: string): Set<string> {
+function bodyTokenSet(body: string): { tokens: Set<string>; truncated: boolean } {
   const words = body
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
     .split(/\s+/)
-  return new Set(words.filter(word => word.length > 2).slice(0, RESPONSE_DIFF_MAX_TOKENS))
+    .filter(word => word.length > 2)
+  return {
+    tokens: new Set(words.slice(0, RESPONSE_DIFF_MAX_TOKENS)),
+    truncated: words.length > RESPONSE_DIFF_MAX_TOKENS,
+  }
 }
 
 function jaccardSimilarity(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
@@ -61,7 +66,9 @@ export function diffResponse(
 ): ResponseDiffSummary {
   const controlBody = control.body ?? ''
   const probeBody = probe.body ?? ''
-  const tokenSimilarity = jaccardSimilarity(bodyTokenSet(controlBody), bodyTokenSet(probeBody))
+  const controlTokens = bodyTokenSet(controlBody)
+  const probeTokens = bodyTokenSet(probeBody)
+  const tokenSimilarity = jaccardSimilarity(controlTokens.tokens, probeTokens.tokens)
   return {
     statusChanged: control.status !== probe.status,
     controlStatus: control.status,
@@ -71,5 +78,6 @@ export function diffResponse(
     tokenSimilarity,
     likelySpaCatchall:
       isHtml200(control) && isHtml200(probe) && tokenSimilarity >= SPA_CATCHALL_SIMILARITY,
+    truncated: controlTokens.truncated || probeTokens.truncated,
   }
 }

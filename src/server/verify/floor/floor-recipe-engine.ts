@@ -272,16 +272,19 @@ async function runRunnerSpaCatchall(input: {
   input.recordExchange(catchallEx)
   const comparisons: Record<string, Record<string, unknown>> = {}
   let allProbesMatchedCatchall = input.targets.length > 0
+  let tokenDiffTruncated = false
   for (const target of input.targets) {
     const diff = diffResponse(
       { status: catchallEx.status, body: catchallEx.body, mediaType: catchallEx.mediaType },
       { status: target.exchange.status, body: target.exchange.body, mediaType: target.exchange.mediaType },
     )
     comparisons[target.id] = diff
+    if (diff.truncated) tokenDiffTruncated = true
     if (!diff.likelySpaCatchall) allProbesMatchedCatchall = false
   }
   return {
-    summary: { path: catchallPath, ...summarizeExchange(catchallEx), comparisons, allProbesMatchedCatchall },
+    // `tokenDiffTruncated`: some comparison hit `RESPONSE_DIFF_MAX_TOKENS` (prefix-only similarity), surfaced in the payload.
+    summary: { path: catchallPath, ...summarizeExchange(catchallEx), comparisons, allProbesMatchedCatchall, tokenDiffTruncated },
     allProbesMatchedCatchall,
   }
 }

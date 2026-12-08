@@ -10,6 +10,7 @@ import {
   runStrictScope,
 } from '../scripts/check-strict-scope.ts'
 import { diffResponse as hostDiffResponse } from '../src/server/core/text/response-diff.ts'
+import { RESPONSE_DIFF_MAX_TOKENS } from '../src/server/run-safety-budgets.ts'
 import { diffResponse as workerDiffResponse } from '../worker/analyzers/inspectors.ts'
 
 function withFixtureRepo(fn: (dir: string) => void): void {
@@ -155,7 +156,32 @@ describe('host response-diff parity with the worker diff-response analyzer', () 
   ]
   for (const [name, control, probe] of cases) {
     test(name, () => {
-      assert.deepEqual({ ...hostDiffResponse(control, probe) }, workerDiffResponse(control, probe))
+      const { truncated, ...shared } = hostDiffResponse(control, probe)
+      assert.deepEqual(shared, workerDiffResponse(control, probe))
+      assert.equal(truncated, false)
     })
   }
+
+  test('token ceiling is registered and over-ceiling sides report truncated (never silent)', () => {
+    const words = (count: number, prefix: string) =>
+      Array.from({ length: count }, (_, index) => `${prefix}${index}`).join(' ')
+    const atCeiling = {
+      status: 200,
+      body: words(RESPONSE_DIFF_MAX_TOKENS, 'tok'),
+      mediaType: 'text/html',
+    }
+    const overCeiling = {
+      status: 200,
+      body: `${atCeiling.body} ${words(50, 'tail')}`,
+      mediaType: 'text/html',
+    }
+    assert.equal(hostDiffResponse(atCeiling, atCeiling).truncated, false)
+    const over = hostDiffResponse(atCeiling, overCeiling)
+    assert.equal(over.truncated, true)
+    assert.equal(hostDiffResponse(overCeiling, atCeiling).truncated, true)
+    // Prefix-only similarity stays in parity with the worker analyzer beyond the ceiling.
+    const { truncated: _truncated, ...shared } = over
+    assert.deepEqual(shared, workerDiffResponse(atCeiling, overCeiling))
+    assert.equal(over.tokenSimilarity, 1)
+  })
 })
