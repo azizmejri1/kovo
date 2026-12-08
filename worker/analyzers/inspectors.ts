@@ -252,7 +252,10 @@ function isHtml200(side: ResponseDiffSide): boolean {
 }
 
 /** Compare a control response against a variant; flags a likely SPA catch-all shell. */
-export function diffResponse(control: ResponseDiffSide, probe: ResponseDiffSide): ResponseDiffSummary {
+export function diffResponse(
+  control: ResponseDiffSide,
+  probe: ResponseDiffSide,
+): ResponseDiffSummary {
   const controlBody = control.body ?? ''
   const probeBody = probe.body ?? ''
   const controlTokens = bodyTokenSet(controlBody)
