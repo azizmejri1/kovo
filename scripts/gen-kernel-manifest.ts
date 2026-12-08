@@ -176,6 +176,8 @@ export const NON_KERNEL_INFRA_BOUNDARY_FILES: ReadonlySet<string> = new Set([
   'src/server/verify-prove-handlers.ts',
   'src/server/composite-autodag.ts',
   'src/server/causal-proof-compiler.ts',
+  // Council #31 zero-runtime nominal brand leaf (types + pure `definedProps`); never a verdict-path module.
+  'src/shared/brands.ts',
 ])
 
 const TEST_FILE_RE = /(?:\.test|\.spec)\.[^./\\]+$/i

@@ -164,6 +164,13 @@ static_checks_declare() {
   if [[ -f scripts/check-no-arbitrary-caps.ts ]]; then
     static_check "no-arbitrary-caps AST guard (monotone per-file ratchet)" node scripts/check-no-arbitrary-caps.ts
   fi
+  # Council #31 nominal-brand anti-cast AST gate (parser-only, shared parse cache): brands from src/shared/brands.ts
+  # are produced only in their scripts/brand-registry.json ownerFile (7 cast-escape vectors + down-only as-any /
+  # as-unknown-as ratchet in scripts/brand-casts-baseline.json). Exports main(). Registered only when the tree
+  # ships the registry (synthetic fixture mini-repos copy worker-gate.sh without it).
+  if [[ -f scripts/check-brand-casts.ts && -f scripts/brand-registry.json ]]; then
+    static_check "nominal brand anti-cast AST gate (7 vectors + escape-cast ratchet)" node scripts/check-brand-casts.ts
+  fi
   static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
   # Bug-museum test-signal canary (~2s): injects each escaped-class fault into a scratch tree and
   # requires the finding ledger to flag its expected row (kill rate must stay N/N; baseline green).

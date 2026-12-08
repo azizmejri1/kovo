@@ -65,6 +65,17 @@
     "src/server/core/dedup/origin-policy.ts::originPolicyFromVerifyTranscript",
     "src/server/core/dedup/origin-policy.ts::originsEquivalentForAgentProofDedupe",
     "src/server/core/dedup/root-violation-edge.ts::withCallerDenials",
+    "src/server/core/fs/scoped-path.ts::mintScopedArtifactPath",
+    "src/server/core/fs/scoped-path.ts::mintScopedRepoPath",
+    "src/server/core/fs/scoped-path.ts::mintScopedScratchPath",
+    "src/server/core/ids/custody-ids.ts::mintExchangeId",
+    "src/server/core/ids/custody-ids.ts::parseArtifactId",
+    "src/server/core/ids/custody-ids.ts::parseBlobRef",
+    "src/server/core/ids/custody-ids.ts::parseExchangeId",
+    "src/server/core/ids/custody-ids.ts::parseRunId",
+    "src/server/core/ids/custody-ids.ts::parseSessionId",
+    "src/server/core/ids/tenant-ref.ts::PUBLIC_TENANTS",
+    "src/server/core/ids/tenant-ref.ts::parseTenantRef",
     "src/server/core/redact/redact-heuristic.ts::redactJsonValueForExport",
     "src/server/core/scope/policy.ts::isBenignInfrastructureOrigin",
     "src/server/core/scope/policy.ts::resolveEffectiveHttpMethod",
@@ -288,6 +299,72 @@
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
       "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/core/fs/scoped-path.ts::mintScopedArtifactPath",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/fs/scoped-path.ts::mintScopedRepoPath",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/fs/scoped-path.ts::mintScopedScratchPath",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/ids/custody-ids.ts::mintExchangeId",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/ids/custody-ids.ts::parseArtifactId",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/ids/custody-ids.ts::parseBlobRef",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/ids/custody-ids.ts::parseExchangeId",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/ids/custody-ids.ts::parseRunId",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/ids/custody-ids.ts::parseSessionId",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/ids/tenant-ref.ts::parseTenantRef",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
+    },
+    {
+      "key": "src/server/core/ids/tenant-ref.ts::PUBLIC_TENANTS",
+      "owner": "c31-w0-brands-gate",
+      "ticket": "C31-W1-NOMINAL-BRAND-CUTOVER",
+      "expires": "2026-12-21"
     },
     {
       "key": "src/server/core/redact/redact-heuristic.ts::redactJsonValueForExport",

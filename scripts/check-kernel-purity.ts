@@ -60,7 +60,7 @@ export const KERNEL_RUNNER_FILES: ReadonlySet<string> = new Set([
 
 export const ALLOWED_VALUE_PACKAGES: ReadonlySet<string> = new Set(['zod', 'node:crypto', 'crypto'])
 /** Browser-safe pure shared data modules (`layer: shared`, zero Node/I/O/mutable state) permitted in kernel value imports. */
-export const ALLOWED_PURE_SHARED_MODULES: ReadonlySet<string> = new Set(['src/vuln-taxonomy.ts'])
+export const ALLOWED_PURE_SHARED_MODULES: ReadonlySet<string> = new Set(['src/vuln-taxonomy.ts', 'src/shared/brands.ts'])
 export const DEFAULT_PURITY_BASELINE_FILE = 'scripts/kernel-purity-baseline.json'
 
 export interface PurityViolation {
