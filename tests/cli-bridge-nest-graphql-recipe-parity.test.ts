@@ -234,7 +234,8 @@ function draft(m: Module, o: { abs?: boolean; proveMethod?: string; sinkFile?: s
     },
   }
 }
-const blueprint = (recipe: unknown) => ({ recipe })
+/** A bridge blueprint IS one recipe (the `emit_blueprint` arguments verbatim). */
+const blueprint = (recipe: unknown) => recipe
 
 /** First pass: 4 clean-after-canonicalization drafts + 2 the host must refuse (bad proofPath, sink outside repo). */
 const FIRST_PASS = {
@@ -541,37 +542,28 @@ describe('C34-E3 / C34-E4 CLI bridge: unified prompt + schema + canonicalizer + 
     assert.ok(Number(funnel.canonicalized) >= 5)
   })
 
-  it(
-    'every emitted bridge recipe lands on the board as a bp/* unit carrying a valid kovo.cam.recipe/v1 recipe',
-    {
-      todo:
-        'production gap: bridge preflight flattens the canonical recipe into legacy emit args (recipeEmitArgs) and ' +
-        'serveEmitBlueprint refuses them (recipe_rejected_pre_gate INVALID_SHAPE@recipe): 0 bridge recipes reach ' +
-        'the board (also red on main: tests/dual-role-code-auditor.test.ts)',
-    },
-    async () => {
-      const run = await bridgeRun()
-      assert.deepEqual(kinds(run, 'swarm.code_auditor.recipe_rejected_pre_gate'), [])
-      const recipes = run.units.flatMap(u => (u.recipe ? [u.recipe] : []))
-      assert.ok(recipes.length >= 5, `${recipes.length} recipe units`)
+  it('every emitted bridge recipe lands on the board as a bp/* unit carrying a valid kovo.cam.recipe/v1 recipe', async () => {
+    const run = await bridgeRun()
+    assert.deepEqual(kinds(run, 'swarm.code_auditor.recipe_rejected_pre_gate'), [])
+    const recipes = run.units.flatMap(u => (u.recipe ? [u.recipe] : []))
+    assert.ok(recipes.length >= 5, `${recipes.length} recipe units`)
+    assert.equal(
+      recipes.length,
+      MODULES.length,
+      '0 silent drops between the bridge funnel and the board',
+    )
+    for (const r of recipes) {
+      assert.equal(r.schema, 'kovo.cam.recipe/v1')
+      assert.equal(r.wireTarget.transport, 'graphql')
+      assert.ok(!r.wireTarget.endpoint.includes('#'))
+      assert.ok(!r.guardAnchor.sinkFile.startsWith('/'))
+      assert.ok(MODULES.some(m => r.guardAnchor.sinkFile === serviceFile(m)))
+      const again = canonicalizeRecipeDraft(r, { repoDir: REPO })
       assert.equal(
-        recipes.length,
-        MODULES.length,
-        '0 silent drops between the bridge funnel and the board',
+        again.ok,
+        true,
+        'an emitted recipe re-canonicalizes (valid CamVerificationRecipeV1)',
       )
-      for (const r of recipes) {
-        assert.equal(r.schema, 'kovo.cam.recipe/v1')
-        assert.equal(r.wireTarget.transport, 'graphql')
-        assert.ok(!r.wireTarget.endpoint.includes('#'))
-        assert.ok(!r.guardAnchor.sinkFile.startsWith('/'))
-        assert.ok(MODULES.some(m => r.guardAnchor.sinkFile === serviceFile(m)))
-        const again = canonicalizeRecipeDraft(r, { repoDir: REPO })
-        assert.equal(
-          again.ok,
-          true,
-          'an emitted recipe re-canonicalizes (valid CamVerificationRecipeV1)',
-        )
-      }
-    },
-  )
+    }
+  })
 })

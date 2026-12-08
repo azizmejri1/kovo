@@ -73,9 +73,10 @@ export const EXPRESSION_EVAL_ORACLE = computeExprOracle('code_eval')
 export const AUTH_STATE_MACHINE_LANE =
   'Track 3 (auth state machine / account takeover): when an invite accept, password reset, email change, session ' +
   'or token exchange, role promotion or impersonation handler trusts a caller-supplied flag, id or token to move the ' +
-  `caller into a privileged state, emit_blueprint with vulnClass and oracleId ${AUTH_TAKEOVER_ORACLE}, the exact ` +
-  'method and transition route, requestShape naming the flawed parameter and a read the caller is denied before the ' +
-  `transition, sinkFile + sinkLine at the state write, and proofPath ${AUTH_TAKEOVER_PROOF_PATH} (${AUTH_TAKEOVER_WIRE_RULES})\n`
+  `caller into a privileged state, emit_blueprint with vulnClass and defect.oracle ${AUTH_TAKEOVER_ORACLE}, the ` +
+  'exact method and transition route, requestTemplate carrying the flawed parameter, a readbackStep the caller is ' +
+  'denied before the transition, guardAnchor.sinkFile + sinkLine at the state write, and proveMethod ' +
+  `${AUTH_TAKEOVER_PROOF_PATH} (${AUTH_TAKEOVER_WIRE_RULES})\n`
 
 export const EMIT_BLUEPRINT_TOOL = {
   name: 'emit_blueprint' as const,
@@ -91,8 +92,8 @@ export const EMIT_BLUEPRINT_TOOL = {
     'vulnerable handler / helper the sink sits in. cleanTwinFalsifier names the dominating predicate that would clear ' +
     'the lead. Template / expression evaluation (user input reaching a template renderer, macro or expression ' +
     `evaluator): vulnClass and defect.oracle ${TEMPLATE_EVAL_ORACLE} (${EXPRESSION_EVAL_ORACLE} for expression ` +
-    'languages), proveMethod injection (host compute_expr bounded arithmetic canary evaluation), requestTemplate ' +
-    'carrying the exact parameter where it travels.',
+    `languages), proveMethod ${proofRef('injection')} (host compute_expr bounded arithmetic canary evaluation), ` +
+    'requestTemplate carrying the exact parameter where it travels.',
   // Lazy: the recipe schema is bound at first use rather than at module evaluation.
   get parameters(): typeof CAM_RECIPE_JSON_SCHEMA {
     return CAM_RECIPE_JSON_SCHEMA

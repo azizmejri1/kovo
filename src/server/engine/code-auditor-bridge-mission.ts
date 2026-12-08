@@ -2,13 +2,13 @@
  * `cli_bridge` frontier missions of the Dual-Role Code Auditor (`code-auditor-backend.ts`): ONE read-only CLI session
  * (`scripts/kovo-cli-bridge.mjs`, jailed to the run's repo snapshot) per frontier mission, told by the SAME unified
  * system prompt as the in-process worker (`renderCodeAuditorSystemPrompt({ mode: 'cli_bridge' })`). The bridge answers
- * with the `emit_blueprint` arguments verbatim (one schema, never a copy) plus an optional `kovo.cam.recipe/v1` recipe
- * per blueprint and guard contracts; `bridgeMissionActions` turns them into the ordered host actions a model turn
- * would have issued (a host `read_source` anchor ahead of each `emit_blueprint`), so every candidate walks the
- * identical Gate A + Gate B admission path.
+ * with `emit_blueprint` arguments verbatim (one schema, never a copy): each blueprint is ONE `kovo.cam.recipe/v1`
+ * recipe, plus guard contracts; `bridgeMissionActions` turns them into the ordered host actions a model turn would
+ * have issued (a host `read_source` anchor ahead of each `emit_blueprint`), so every candidate walks the identical
+ * recipe canonicalization + Gate A + Gate B admission path (`serveEmitBlueprint`).
  *
- * Host preflight + bounded repair: each blueprint is preflighted (recipe canonicalization via `canonicalizeRecipeDraft`,
- * the `emit_blueprint` argument contract, and a sink file that exists inside the snapshot). When >= 1 is refused,
+ * Host preflight + bounded repair: each blueprint is preflighted (recipe canonicalization via `canonicalizeRecipeDraft`
+ * and a sink file that exists inside the snapshot). When >= 1 is refused,
  * ONLY the refused items + their exact host error codes go back to the CLI for ONE repair session of at most
  * `BRIDGE_REPAIR_MAX_TURNS` turns; whatever still fails is counted in `rejectedByReason` (never silently dropped).
  */
@@ -28,14 +28,10 @@ import type {
   CliBridgeUsage,
 } from '../runtime/llm/cli-bridge-client.ts'
 import type { CodeAuditorBackendConfig } from './code-auditor-backend.ts'
-import { BLUEPRINT_PROOF_PATHS, EMIT_BLUEPRINT_TOOL, text } from './code-auditor-emit.ts'
+import { EMIT_BLUEPRINT_TOOL, text } from './code-auditor-emit.ts'
 import { posixRepoPath, type CodeAuditorMission } from './code-auditor-missions.ts'
 import { renderCodeAuditorSystemPrompt } from './code-auditor-prompts.ts'
-import {
-  CAM_RECIPE_JSON_SCHEMA,
-  canonicalizeRecipeDraft,
-  type CamVerificationRecipeV1,
-} from './code-auditor-recipe.ts'
+import { canonicalizeRecipeDraft } from './code-auditor-recipe.ts'
 import type { GuardContract } from './swarm-blueprint-gate.ts'
 import type { SwarmWorkerAction } from './swarm-worker.ts'
 import { READ_SOURCE_TOOL } from './tools/registry.ts'
@@ -48,7 +44,7 @@ export interface BridgeMissionFunnel {
   readonly blueprintsOffered: number
   /** `emit_blueprint` actions handed to host admission (first pass + repaired). */
   readonly blueprintsEmitted: number
-  /** Blueprints whose `kovo.cam.recipe/v1` recipe canonicalized (its wire target / anchors drive the emit args). */
+  /** Blueprints whose `kovo.cam.recipe/v1` recipe canonicalized in host preflight (every emitted blueprint). */
   readonly recipesCanonicalized: number
   /** Host error code -> blueprints still refused after the (optional) repair session. */
   readonly rejectedByReason: Readonly<Record<string, number>>
@@ -94,28 +90,16 @@ const BRIDGE_GUARD_CONTRACT_SCHEMA = {
   additionalProperties: false,
 } as const
 
-const EMIT_PARAMETERS = EMIT_BLUEPRINT_TOOL.parameters as {
-  readonly properties: Record<string, unknown>
-}
-
-/** A bridge blueprint: the `emit_blueprint` arguments verbatim + an optional strict `kovo.cam.recipe/v1` recipe. */
-const BRIDGE_BLUEPRINT_SCHEMA: Record<string, unknown> = {
-  ...EMIT_BLUEPRINT_TOOL.parameters,
-  properties: { ...EMIT_PARAMETERS.properties, recipe: CAM_RECIPE_JSON_SCHEMA },
-}
-
-/** Bridge output contract: bridge blueprints + guard contracts (the footer of the unified `cli_bridge` prompt). */
+/** Bridge output contract: `emit_blueprint` recipes + guard contracts (the footer of the unified `cli_bridge` prompt). */
 const BRIDGE_OUTPUT_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
-    blueprints: { type: 'array', items: BRIDGE_BLUEPRINT_SCHEMA },
+    blueprints: { type: 'array', items: EMIT_BLUEPRINT_TOOL.parameters },
     guardContracts: { type: 'array', items: BRIDGE_GUARD_CONTRACT_SCHEMA },
   },
   required: ['blueprints', 'guardContracts'],
   additionalProperties: false,
 }
-
-const EMIT_ARG_KEYS: readonly string[] = Object.keys(EMIT_PARAMETERS.properties)
 
 /** Bridge task-ID contract: ASCII-safe, `<= 128` chars (the bridge rejects ids > 200 with `invalid_task_id`). */
 const BRIDGE_TASK_ID_MAX = 128
@@ -219,7 +203,7 @@ function snapshotCandidates(repoDir: string): () => SnapshotResolution[] {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Host preflight: recipe canonicalization + the emit_blueprint argument contract + a sink inside the snapshot.
+// Host preflight: recipe canonicalization + a sink inside the snapshot.
 // ---------------------------------------------------------------------------------------------------------------
 
 type Rec = Record<string, unknown>
@@ -227,32 +211,17 @@ const asRecord = (v: unknown): Rec | undefined =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Rec) : undefined
 
 type Preflight =
-  | { readonly ok: true; readonly args: Rec; readonly canonicalized: boolean }
+  | {
+      readonly ok: true
+      readonly args: Rec
+      /** The canonical (repo-relative) sink anchor the host reads ahead of the emit. */
+      readonly sinkFile: string
+      readonly sinkLine: number
+    }
   | { readonly ok: false; readonly code: string; readonly field: string; readonly detail: string }
 
 function refuse(code: string, field: string, detail: string): Preflight {
   return { ok: false, code, field, detail }
-}
-
-/** A canonical recipe drives the wire target + source anchors of its blueprint (model prose fields are kept). */
-function recipeEmitArgs(recipe: CamVerificationRecipeV1, args: Rec): Rec {
-  const { wireTarget: wt, defect, guardAnchor: g } = recipe
-  return {
-    ...args,
-    vulnClass: text(args.vulnClass) ?? defect.vulnClass,
-    method: wt.method,
-    endpoint: wt.endpoint,
-    ...(wt.origin ? { origin: wt.origin } : {}),
-    ...(wt.operation ? { operation: wt.operation } : {}),
-    sinkFile: g.sinkFile,
-    sinkLine: g.sinkLine,
-    proofPath: defect.proveMethod,
-    oracleId: text(args.oracleId) ?? defect.oracle,
-    ...(g.traceChain.length ? { traceChain: g.traceChain } : {}),
-    ...(g.guardChain.length ? { guardChain: g.guardChain } : {}),
-    helperSymbol: text(args.helperSymbol) ?? g.handlerSymbol,
-    ...(g.siblingGuardFile && !text(args.guardFile) ? { guardFile: g.siblingGuardFile } : {}),
-  }
 }
 
 /** The cited sink as a file inside the snapshot (`UNREAD_SINK_FILE` / `SINK_OUTSIDE_REPO` otherwise). */
@@ -282,34 +251,25 @@ function sinkPreflight(sinkFile: string, repoDir: string, repoReal: string): Pre
   return null
 }
 
+/**
+ * One bridge blueprint IS one `kovo.cam.recipe/v1` draft (the `emit_blueprint` arguments). Preflight canonicalizes it
+ * (repo-relative anchors, closed enums) and forwards the canonical recipe as the emit args, keeping the drafted
+ * `wireTarget` so `serveEmitBlueprint` resolves GraphQL / tRPC mounts against the run's live surface.
+ */
 function preflightBlueprint(raw: unknown, repoDir: string, repoReal: string): Preflight {
-  const bp = asRecord(raw)
-  if (!bp) return refuse('INVALID_ARGS', 'blueprint', 'each blueprint must be a JSON object')
-  let args: Rec = Object.fromEntries(
-    EMIT_ARG_KEYS.filter(k => bp[k] !== undefined).map(k => [k, bp[k]]),
+  const draft = asRecord(raw)
+  if (!draft) return refuse('INVALID_ARGS', 'blueprint', 'each blueprint must be a JSON object')
+  const r = canonicalizeRecipeDraft(draft, { repoDir })
+  if (!r.ok) return refuse(r.code, `recipe.${r.field}`, 'the recipe violates kovo.cam.recipe/v1')
+  const { recipe } = r
+  return (
+    sinkPreflight(recipe.guardAnchor.sinkFile, repoDir, repoReal) ?? {
+      ok: true,
+      args: { ...recipe, wireTarget: draft.wireTarget },
+      sinkFile: recipe.guardAnchor.sinkFile,
+      sinkLine: recipe.guardAnchor.sinkLine,
+    }
   )
-  let canonicalized = false
-  if (bp.recipe !== undefined) {
-    const r = canonicalizeRecipeDraft(bp.recipe, { repoDir })
-    if (!r.ok) return refuse(r.code, `recipe.${r.field}`, 'the recipe violates kovo.cam.recipe/v1')
-    args = recipeEmitArgs(r.recipe, args)
-    canonicalized = true
-  }
-  const method = text(args.method)?.toUpperCase()
-  const sinkFile = text(args.sinkFile)
-  if (!text(args.vulnClass) || !method || !/^[A-Z]+$/.test(method))
-    return refuse('INVALID_ARGS', 'method', 'blueprint needs vulnClass and a real HTTP verb')
-  if (!text(args.endpoint)?.startsWith('/'))
-    return refuse(
-      'INVALID_ARGS',
-      'endpoint',
-      'endpoint must be an origin-relative path starting with /',
-    )
-  if (!sinkFile) return refuse('INVALID_ARGS', 'sinkFile', 'blueprint needs sinkFile')
-  const proof = text(args.proofPath)?.replace(/^(ctx\.)?prove\./, '')
-  if (proof !== undefined && !BLUEPRINT_PROOF_PATHS.includes(proof))
-    return refuse('INVALID_ARGS', 'proofPath', 'proofPath must name a staged ctx.prove.* method')
-  return sinkPreflight(sinkFile, repoDir, repoReal) ?? { ok: true, args, canonicalized }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -359,7 +319,7 @@ function guardContractsOf(output: unknown, cap: number): GuardContract[] {
  * its `emit_blueprint`; each cited guard file is re-read too (`admitBridgeGuardContracts` needs a host read).
  */
 function bridgeMissionActions(
-  emits: readonly Rec[],
+  emits: readonly Extract<Preflight, { ok: true }>[],
   guardContracts: readonly GuardContract[],
 ): SwarmWorkerAction[] {
   const actions: SwarmWorkerAction[] = []
@@ -369,9 +329,8 @@ function bridgeMissionActions(
     anchored.add(posixRepoPath(file))
     actions.push(readWindow(file, typeof line === 'number' ? line : undefined))
   }
-  for (const args of emits) {
-    const sinkFile = text(args.sinkFile)
-    if (sinkFile) anchor(sinkFile, args.sinkLine)
+  for (const { args, sinkFile, sinkLine } of emits) {
+    anchor(sinkFile, sinkLine)
     actions.push({ ...args, tool: EMIT_BLUEPRINT_TOOL.name })
   }
   for (const g of guardContracts) anchor(g.file, g.line)
@@ -505,14 +464,12 @@ export function bridgeMissionRunner(
     const cap = maxTurns
     const offered = blueprintsOf(res.outputJson)
     let truncated = Math.max(0, offered.length - cap)
-    const emits: Rec[] = []
-    let recipesCanonicalized = 0
+    const emits: Extract<Preflight, { ok: true }>[] = []
     const rejected: { raw: unknown; refusal: Extract<Preflight, { ok: false }> }[] = []
     const preflight = (raw: unknown): void => {
       const p = preflightBlueprint(raw, repoDir, repoReal)
       if (!p.ok) return void rejected.push({ raw, refusal: p })
-      emits.push(p.args)
-      if (p.canonicalized) recipesCanonicalized += 1
+      emits.push(p)
     }
     for (const raw of offered.slice(0, cap)) preflight(raw)
     const guardContracts = guardContractsOf(res.outputJson, cap)
@@ -557,7 +514,7 @@ export function bridgeMissionRunner(
       funnel: {
         blueprintsOffered: Math.min(offered.length, cap),
         blueprintsEmitted: emits.length,
-        recipesCanonicalized,
+        recipesCanonicalized: emits.length,
         rejectedByReason,
         ...(repair ? { repair } : {}),
       },

@@ -49,6 +49,7 @@ import {
   type SwarmWorkerTurnDriver,
   type SwarmWorkerTurnRequest,
 } from '../src/server/engine/swarm-worker.ts'
+import { emitRecipe } from './helpers/cam-recipe-draft.ts'
 
 const A = 'https://a.test'
 
@@ -76,16 +77,8 @@ function memorySink(): SwarmTranscriptSink & { turns: () => number } {
   }
 }
 
-const blueprint = (vulnClass: string, method: string, endpoint: string, sinkFile: string) => ({
-  tool: 'emit_blueprint',
-  vulnClass,
-  method,
-  endpoint,
-  sinkFile,
-  sinkLine: 12,
-  authGap: 'no tenant scope on the lookup',
-  oracleId: 'tenancy_canary',
-})
+const blueprint = (vulnClass: string, method: string, endpoint: string, sinkFile: string) =>
+  emitRecipe({ vulnClass, method, endpoint, sinkFile, sinkLine: 12 })
 
 const kickoffText = (req: {
   readonly messages: readonly { readonly content: unknown }[]
@@ -314,13 +307,12 @@ describe('runOption7V9Engine Code Auditor wiring', () => {
                 return req.turn === 1
                   ? [
                       { tool: 'read_source', path: 'reports.ts' } as never,
-                      {
-                        tool: 'emit_blueprint',
+                      emitRecipe({
                         vulnClass: 'idor',
                         method: 'GET',
                         endpoint: '/api/reports/:id',
                         sinkFile: 'reports.ts',
-                      } as never,
+                      }) as never,
                     ]
                   : [{ tool: 'complete' }]
               }

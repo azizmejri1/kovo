@@ -249,7 +249,9 @@ describe('cli bridge read-only argv contract', () => {
       if (provider === 'claude') {
         assert.equal(flag('--tools'), CLAUDE_READ_ONLY_TOOLS)
         assert.equal(CLAUDE_READ_ONLY_TOOLS, 'Read,Grep,Glob')
-        assert.equal(flag('--permission-mode'), 'plan')
+        // Read-only is enforced by --restricted + the Read/Grep/Glob tool allowlist (plan mode was dropped).
+        assert.ok(!spec.args.includes('--permission-mode'))
+        assert.ok(spec.args.includes('--restricted'))
         assert.equal(flag('--mcp-config'), '{"mcpServers":{}}')
         assert.equal(flag('--max-turns'), '30')
         assert.ok(spec.args.includes('--strict-mcp-config') && spec.args.includes('--restricted'))

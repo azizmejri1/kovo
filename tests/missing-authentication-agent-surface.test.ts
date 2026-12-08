@@ -199,7 +199,7 @@ describe('missing_authentication agent surface', () => {
     })
     assert.match(
       requests[0]!.system,
-      /vulnClass missing_authentication with proofPath ctx\.prove\.isolation/,
+      /vulnClass missing_authentication with proveMethod ctx\.prove\.isolation/,
     )
     assert.match(requests[0]!.system, /multipart/)
   })

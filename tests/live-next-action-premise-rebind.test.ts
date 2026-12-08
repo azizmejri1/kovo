@@ -36,6 +36,7 @@ import {
   buildHostRolePremisesFromPolicy,
   type PolicyRolePremiseInput,
 } from '../src/server/verify/inline/role-premise-projection.ts'
+import { emitRecipe } from './helpers/cam-recipe-draft.ts'
 
 type Files = Readonly<Record<string, string>>
 
@@ -153,6 +154,8 @@ test('the CAM pairing path writes back and emits the rebound counter', async () 
       entries: [],
       surface: {
         serverActions: [{ actionId: DELETE_ID, exportName: 'deleteWebhookAction', page: PAGE }],
+        trpcProcedures: [],
+        graphqlMounts: [],
       },
     } as unknown as AppKnowledgeIndex,
     origins: ['https://app.example.test'],
@@ -171,15 +174,15 @@ test('the CAM pairing path writes back and emits the rebound counter', async () 
       host,
       admission,
       { workerId: 'cam-1', tier: 'B' } as never,
-      {
-        type: 'emit_blueprint',
+      // A source-only export on its page endpoint: the host pairs it with the live Next-Action id.
+      emitRecipe({
         vulnClass: 'bfla',
         method: 'POST',
         endpoint: PAGE,
         sinkFile: ACTIONS,
-        exportName: 'deleteWebhookAction',
-        page: PAGE,
-      } as never,
+        transport: 'next_action',
+        operation: 'deleteWebhookAction',
+      }),
     )
     const rebound = events.find(e => e.kind === LIVE_ACTION_PREMISE_REBOUND_EVENT)
     assert.equal(

@@ -66,6 +66,7 @@ import {
   parseCliBridgeAddr,
 } from '../src/server/runtime/llm/cli-bridge-client.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { camRecipeDraft } from './helpers/cam-recipe-draft.ts'
 
 const ORIGIN = 'https://app.test'
 const TOKEN = 'b'.repeat(64)
@@ -101,26 +102,27 @@ for (const root of [REPO, EXTERNAL_REPO])
     writeFileSync(join(root, rel), `${text}\n`)
   }
 
-/** Bridge JSON a fake CLI returns for a mission (schema run) / the skeptic (plain run). */
+/** Bridge JSON a fake CLI returns for a mission (schema run): each blueprint is one `kovo.cam.recipe/v1` recipe. */
 const MISSION_OUTPUT = {
   blueprints: [
-    {
+    camRecipeDraft({
       vulnClass: 'idor',
       method: 'GET',
       endpoint: '/api/orders/:id',
       sinkFile: 'src/routes/orders.ts',
       sinkLine: 5,
       guardChain: ['src/mw/auth.ts:2'],
-      rationale: 'record lookup is not owner-scoped',
-    },
+      guardGapKind: 'missing_ownership_check',
+      dominatingPredicateKind: 'ownership_check',
+    }),
     // Host preflight refuses a sink outside the repo checkout; only this item goes back for repair.
-    {
+    camRecipeDraft({
       vulnClass: 'idor',
       method: 'GET',
       endpoint: '/api/orders',
       sinkFile: '../outside.ts',
       sinkLine: 1,
-    },
+    }),
   ],
   guardContracts: [
     {
@@ -136,37 +138,31 @@ const MISSION_OUTPUT = {
     },
   ],
 }
-/** The repair session's answer: the refused item fixed, carrying a strict `kovo.cam.recipe/v1` recipe. */
+/** The repair session's answer: the refused item fixed (a strict `kovo.cam.recipe/v1` recipe inside the repo). */
 const REPAIR_OUTPUT = {
   blueprints: [
     {
-      vulnClass: 'idor',
-      method: 'GET',
-      endpoint: '/api/orders',
-      sinkFile: '../outside.ts',
-      recipe: {
-        schema: 'kovo.cam.recipe/v1',
-        wireTarget: { transport: 'rest', method: 'POST', endpoint: '/api/orders' },
-        requestTemplate: { contentType: 'json', body: {} },
-        prereqSteps: [],
-        defect: {
-          vulnClass: 'bola',
-          oracle: 'tenancy_canary',
-          proveMethod: 'ctx.prove.mutation',
-          attackerRole: 'cross_tenant_member',
-        },
-        guardAnchor: {
-          sinkFile: 'src/routes/orders.ts',
-          sinkLine: 2,
-          handlerSymbol: 'createOrder',
-          traceChain: ['src/routes/orders.ts:2'],
-          guardChain: ['src/mw/auth.ts:2'],
-          guardGapKind: 'missing_ownership_check',
-        },
-        cleanTwinFalsifier: {
-          dominatingPredicateKind: 'ownership_check',
-          expectedCleanBehavior: 'deny 403',
-        },
+      schema: 'kovo.cam.recipe/v1',
+      wireTarget: { transport: 'rest', method: 'POST', endpoint: '/api/orders' },
+      requestTemplate: { contentType: 'json', body: {} },
+      prereqSteps: [],
+      defect: {
+        vulnClass: 'bola',
+        oracle: 'tenancy_canary',
+        proveMethod: 'ctx.prove.mutation',
+        attackerRole: 'cross_tenant_member',
+      },
+      guardAnchor: {
+        sinkFile: 'src/routes/orders.ts',
+        sinkLine: 2,
+        handlerSymbol: 'createOrder',
+        traceChain: ['src/routes/orders.ts:2'],
+        guardChain: ['src/mw/auth.ts:2'],
+        guardGapKind: 'missing_ownership_check',
+      },
+      cleanTwinFalsifier: {
+        dominatingPredicateKind: 'ownership_check',
+        expectedCleanBehavior: 'deny 403',
       },
     },
   ],
@@ -423,7 +419,7 @@ describe('cli_bridge backend: one read-only CLI session per frontier mission', (
       assert.deepEqual(kinds(run, CODE_AUDITOR_RECIPES_CANONICALIZED), [
         {
           missionId: 'C/sweep',
-          canonicalized: 1,
+          canonicalized: 2,
           blueprintsOffered: 2,
           blueprintsEmitted: 2,
           rejectedByReason: {},
@@ -458,11 +454,11 @@ describe('cli_bridge backend: one read-only CLI session per frontier mission', (
     assert.equal(run.units.length, 1)
     const repair = kinds(run, CODE_AUDITOR_BRIDGE_REPAIR_EXECUTED)
     assert.equal(repair.length, 1)
-    assert.deepEqual(repair[0]!.rejectedByReason, { SINK_OUTSIDE_REPO: 1 })
+    assert.deepEqual(repair[0]!.rejectedByReason, { PATH_OUTSIDE_REPO: 1 })
     assert.equal(repair[0]!.repaired, 0)
     const funnel = kinds(run, CODE_AUDITOR_RECIPES_CANONICALIZED)[0]!
     assert.equal(funnel.blueprintsEmitted, 1)
-    assert.deepEqual(funnel.rejectedByReason, { SINK_OUTSIDE_REPO: 1 })
+    assert.deepEqual(funnel.rejectedByReason, { PATH_OUTSIDE_REPO: 1 })
     assert.equal(cliLog().length, 2, 'exactly one bounded repair session')
   })
 

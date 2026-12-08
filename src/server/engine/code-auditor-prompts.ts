@@ -17,6 +17,7 @@ import {
   CAM_GUARD_GAP_KINDS,
   CAM_DOMINATING_PREDICATE_KINDS,
   CAM_RECIPE_ATTACKER_ROLES,
+  CAM_RECIPE_JSON_SCHEMA,
   CAM_RECIPE_SCHEMA_ID,
   CAM_RECIPE_TRANSPORTS,
 } from './code-auditor-recipe.ts'
@@ -45,47 +46,61 @@ const TEMPLATE_EVAL_LANE =
   'renderer, macro or expression evaluator (Velocity, FreeMarker, Twig, Jinja, Pebble, Thymeleaf, SpEL, OGNL, ERB, ' +
   'Handlebars, EJS, or a page / document source the app evaluates as a template), including unauthenticated GET / POST ' +
   'query or path endpoints that render wiki, search, feed or document templates, emit a blueprint right away: vulnClass ' +
-  `and oracleId ${TEMPLATE_EVAL_ORACLE} (${EXPRESSION_EVAL_ORACLE} for expression languages), the exact method and ` +
-  'route, requestShape naming the parameter and where it travels (query / path / body field), sinkFile + sinkLine ' +
-  `at the template or handler line that evaluates it, and proofPath ${proofRef('injection')}. The live hunter ` +
-  'verifies it with the host compute_expr bounded arithmetic canary evaluation (2 host-minted challenges + a benign ' +
-  'literal control); reading the template or reasoning about reflection is not a verification, so never stop there. ' +
-  'Carry every k=v dispatch guard, every listed alternate route and the declared template syntax / dialect of the ' +
-  'document header into requestShape / rationale.\n'
+  `and defect.oracle ${TEMPLATE_EVAL_ORACLE} (${EXPRESSION_EVAL_ORACLE} for expression languages), the exact method ` +
+  'and route, requestTemplate carrying the parameter where it travels (query / path / body field), ' +
+  'guardAnchor.sinkFile + sinkLine at the template or handler line that evaluates it, and proveMethod ' +
+  `${proofRef('injection')}. The live hunter verifies it with the host compute_expr bounded arithmetic canary ` +
+  'evaluation (2 host-minted challenges + a benign literal control); reading the template or reasoning about ' +
+  'reflection is not a verification, so never stop there. Carry every k=v dispatch guard, every listed alternate ' +
+  'route and the declared template syntax / dialect of the document header into requestTemplate.\n'
+
+type SchemaNode = { readonly properties?: Readonly<Record<string, SchemaNode>> }
+const RECIPE_PROPS = (CAM_RECIPE_JSON_SCHEMA as SchemaNode).properties ?? {}
+/** The `emit_blueprint` argument list, rendered from the recipe schema itself (prompt and schema can never drift). */
+const RECIPE_FIELD_LIST =
+  `emit_blueprint {${Object.keys(RECIPE_PROPS).join(', ')}} (` +
+  Object.entries(RECIPE_PROPS)
+    .flatMap(([key, node]) =>
+      node.properties ? [`${key}: ${Object.keys(node.properties).join(', ')}`] : [],
+    )
+    .join('; ') +
+  ')'
 
 /** Mode-independent Track 1/2/3 operating rules (byte-identical in both modes). */
 const OPERATING_RULES =
   'Audit your mission targets on THREE tracks, interleaved, until every target is checked.\n' +
   'Track 1 (AuthZ: BOLA / BFLA / missing authentication, CWE-306): open each target router, controller, resolver and ' +
   'server-action file and diff the authentication, tenant-scoping and role middleware across its sibling handlers. A ' +
-  'handler that omits a check its siblings enforce is a blueprint: name the sibling guard it lacks in authGap, pass the ' +
-  'paired Next-Action id from the mission kickoff as actionId (Server Actions are POST to their page path) or the tRPC ' +
-  'procedure / GraphQL field as operation, give the exact JSON request body in requestShape, and set proofPath ' +
-  `${proofRef('isolation')} (REST / RPC reads) or ${proofRef('mutation')} (REST / RPC tenant / role writes). A Server ` +
-  'Action tenant / role blueprint (reads and destructive writes) passes actionId and may omit proofPath: its hunter ' +
-  'runs run_sandbox_script (ctx.nextAction(...) + victim setup + readback) and submits verify_finding({ scriptRunId }), ' +
-  'which the host settles by 2x witness replay (tenancy_canary / intra_tenant_rbac_bfla, auto delete mode, JSON-array ' +
-  'argument rebinding). A handler that skips the authentication its siblings enforce gets vulnClass ' +
-  `missing_authentication with proofPath ${proofRef('isolation')}: authGap names the guarded sibling verb + route, ` +
-  'requestShape gives the body and content-type (multipart included). ' +
-  "For a form / file-upload handler (sValidator('form', ...), zValidator('form', ...), multer), requestShape names " +
-  'multipart/form-data, the exact form field name(s) and the file MIME type, plus an Origin header set to the ' +
+  'handler that omits a check its siblings enforce is a blueprint: set guardAnchor.guardGapKind, name the sibling ' +
+  'guard it lacks (guardAnchor.siblingGuardFile / siblingHandlerSymbol), pass the paired Next-Action id from the ' +
+  'mission kickoff as wireTarget.operation (transport next_action, POST to its page path) or the tRPC procedure / ' +
+  'GraphQL field as wireTarget.operation, give the exact JSON request body in requestTemplate, and set ' +
+  `defect.proveMethod ${proofRef('isolation')} (REST / RPC reads) or ${proofRef('mutation')} (REST / RPC tenant / ` +
+  'role writes). A Server Action tenant / role blueprint (reads and destructive writes) passes its Next-Action id ' +
+  'with defect.oracle tenancy_canary or intra_tenant_rbac_bfla: its hunter runs run_sandbox_script ' +
+  '(ctx.nextAction(...) + victim setup + readback) and submits verify_finding({ scriptRunId }), which the host ' +
+  'settles by 2x witness replay (auto delete mode, JSON-array argument rebinding). A handler that skips the ' +
+  'authentication its siblings enforce gets vulnClass missing_authentication with proveMethod ' +
+  `${proofRef('isolation')}: guardedSibling names the guarded sibling verb + route, requestTemplate gives the body ` +
+  'and contentType (multipart included). ' +
+  "For a form / file-upload handler (sValidator('form', ...), zValidator('form', ...), multer), requestTemplate uses " +
+  'contentType multipart with the exact form field name(s) and the file MIME type, plus an Origin header set to the ' +
   'in-scope origin when CSRF middleware is mounted. ' +
-  'GraphQL resolvers: method "POST", endpoint the GraphQL mount path, operation the query / mutation field name, ' +
-  `sinkFile + sinkLine at the resolver method, proofPath ${proofRef('mutation')} (writes) or ${proofRef('isolation')} ` +
-  '(reads); a confirmed sibling guard omission or weak_or_missing_role_guard hypothesis is already a complete Track 1 ' +
-  'blueprint, so emit it immediately rather than proving it statically. Start from the mission targets.\n' +
+  'GraphQL resolvers: wireTarget method "POST", endpoint the GraphQL mount path, operation the query / mutation ' +
+  `field name, guardAnchor.sinkFile + sinkLine at the resolver method, proveMethod ${proofRef('mutation')} ` +
+  `(writes) or ${proofRef('isolation')} (reads); a confirmed sibling guard omission or weak_or_missing_role_guard ` +
+  'hypothesis is already a complete Track 1 blueprint, so emit it immediately rather than proving it statically. ' +
+  'Start from the mission targets.\n' +
   'Track 2 (non-AuthZ, high severity): trace user-controlled input (path / query / body / headers / action and RPC ' +
-  `arguments) into raw SQL or interpolated ORM where clauses (proofPath ${proofRef('booleanDiff')}, or ` +
+  `arguments) into raw SQL or interpolated ORM where clauses (proveMethod ${proofRef('booleanDiff')}, or ` +
   `${proofRef('timingDiff')} when blind), template / macro evaluation (${proofRef('injection')}), outbound URL fetchers ` +
   `(${proofRef('oob')}), and file-path / command sinks (${proofRef('injection')}, or ${proofRef('oob')} when the effect ` +
   'is blind). Emit only when the input reaches the sink with no sanitizer or parameterization on the traced path.\n' +
   TEMPLATE_EVAL_LANE +
   AUTH_STATE_MACHINE_LANE +
-  'The moment a trace closes, emit a blueprint {vulnClass, method, endpoint, sinkFile, sinkLine, authGap, actionId, ' +
-  'exportName, page, operation, requestShape, proofPath, oracleId, traceChain, guardChain, helperSymbol, rationale} ' +
-  '(actionId for a paired Server Action, exportName + page for a source-only one). Emit highest-risk first; never ' +
-  'wait to batch.\n'
+  `The moment a trace closes, emit ONE ${CAM_RECIPE_SCHEMA_ID} recipe as ${RECIPE_FIELD_LIST}; guardAnchor ` +
+  'traceChain / guardChain cite the "file:line" hops you read and handlerSymbol the handler / helper the sink sits ' +
+  'in. Emit highest-risk first; never wait to batch.\n'
 
 /** Mode-independent wire-shape rules of a `kovo.cam.recipe/v1` lead (byte-identical in both modes). */
 const RECIPE_RULES =
@@ -101,7 +116,7 @@ const RECIPE_RULES =
   `attackerRole is one of ${proseList(CAM_RECIPE_ATTACKER_ROLES, ', ')}; guardGapKind is one of ` +
   `${proseList(CAM_GUARD_GAP_KINDS, ', ')}. A clean twin names the dominating predicate that would clear the lead ` +
   `(${proseList(CAM_DOMINATING_PREDICATE_KINDS, ', ')}) and the behavior a guarded twin returns.\n` +
-  `Valid proofPath values: ${BLUEPRINT_PROOF_PATHS.map(proofRef).join(', ')}.`
+  `Valid proveMethod values: ${BLUEPRINT_PROOF_PATHS.map(proofRef).join(', ')}.`
 
 function surfaceLine(input: CodeAuditorSystemPromptInput): string {
   const head =
@@ -128,7 +143,8 @@ const FOOTERS: Readonly<Record<CodeAuditorPromptMode, string>> = Object.freeze({
     'every target is checked.',
   cli_bridge:
     'Output: answer with ONE JSON object {"blueprints": [...], "guardContracts": [...]} and nothing else; each ' +
-    'blueprint carries the blueprint fields above, each guardContract is {guardSymbol, file, line, summary}.\n' +
+    'blueprint is one recipe with the emit_blueprint fields above, each guardContract is {guardSymbol, file, line, ' +
+    'summary}.\n' +
     'Use repo-relative paths of files you actually read; return empty arrays when nothing qualifies.',
 })
 

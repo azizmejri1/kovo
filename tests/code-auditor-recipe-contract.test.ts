@@ -251,7 +251,7 @@ describe('renderCodeAuditorSystemPrompt', () => {
   const solo = renderCodeAuditorSystemPrompt({ ...base, mode: 'in_process' })
   const bridge = renderCodeAuditorSystemPrompt({ ...base, mode: 'cli_bridge' })
   const rules = (p: string): string => {
-    const end = p.indexOf('\n', p.indexOf('Valid proofPath values:'))
+    const end = p.indexOf('\n', p.indexOf('Valid proveMethod values:'))
     return p.slice(p.indexOf('Audit your mission targets'), end < 0 ? undefined : end)
   }
   it('renders byte-identical Track 1/2/3 + recipe + proof-path rules in both modes', () => {

@@ -30,6 +30,7 @@ import {
   resolveSwarmRunProgress,
   swarmWindDownTrigger,
 } from '../src/server/engine/swarm-wind-down.ts'
+import { emitRecipe } from './helpers/cam-recipe-draft.ts'
 
 const A = 'https://a.test'
 
@@ -60,15 +61,8 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   return Promise.race([p, fail]).finally(() => clearTimeout(timer))
 }
 
-const emit = (vulnClass: string, method: string, endpoint: string, sinkFile: string) => ({
-  tool: 'emit_blueprint',
-  callId: `c_${vulnClass}_${sinkFile}`,
-  vulnClass,
-  method,
-  endpoint,
-  sinkFile,
-  oracleId: 'tenancy_canary',
-})
+const emit = (vulnClass: string, method: string, endpoint: string, sinkFile: string) =>
+  emitRecipe({ vulnClass, method, endpoint, sinkFile }, `c_${vulnClass}_${sinkFile}`)
 /** Gate A read-anchor: an auditor reads a sink file before emitting a blueprint on it. */
 const read = (path: string) => ({ tool: 'read_source', callId: `r_${path}`, path })
 
@@ -131,19 +125,35 @@ describe('BlueprintUnitQueue signal-density ranking', () => {
     })
   })
 
-  it('classifies hunter outcomes: confirmations win, self-settled hunters refute, run stops stay inconclusive', () => {
+  it('classifies hunter outcomes: confirmations win, only target denial refutes, the rest stay inconclusive', () => {
+    const denial = { source: 'hunter', kind: 'kernel_refuted', code: 'probe_denied' } as const
     assert.equal(
       blueprintVerificationOutcome({ stopReason: 'aborted', confirmedFindings: 1 }),
       'confirmed',
     )
     assert.equal(
-      blueprintVerificationOutcome({ stopReason: 'complete', confirmedFindings: 0 }),
-      'refuted',
+      blueprintVerificationOutcome({
+        stopReason: 'complete',
+        confirmedFindings: 1,
+        blueprintRefutation: denial,
+      }),
+      'confirmed',
     )
     assert.equal(
-      blueprintVerificationOutcome({ stopReason: 'stalled', confirmedFindings: 0 }),
+      blueprintVerificationOutcome({
+        stopReason: 'complete',
+        confirmedFindings: 0,
+        blueprintRefutation: denial,
+      }),
       'refuted',
     )
+    // C34: a self-settled, stalled or turn-capped hunter without denial evidence is no evidence of safety.
+    for (const stopReason of ['complete', 'stalled', 'max_turns'] as const)
+      assert.equal(
+        blueprintVerificationOutcome({ stopReason, confirmedFindings: 0 }),
+        'inconclusive',
+        stopReason,
+      )
     assert.equal(
       blueprintVerificationOutcome({ stopReason: 'terminated', confirmedFindings: 0 }),
       'inconclusive',
