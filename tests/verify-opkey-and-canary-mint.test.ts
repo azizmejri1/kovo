@@ -111,9 +111,13 @@ test('role-premise projection: premise keys are minted by the canonical operatio
     'POST /settings#next-action:abc123',
   )
   assert.equal(
-    canonicalizePremiseOpKey('GET /orgs/:id#section'),
-    'GET /orgs/:id',
-    'non-protocol fragments drop',
+    canonicalizePremiseOpKey('POST /metadata#removeWorkspaceMember'),
+    'POST /metadata#removeWorkspaceMember',
+    'a bare white-box #opName stays distinct (never widens to the whole mount)',
+  )
+  assert.notEqual(
+    canonicalizePremiseOpKey('POST /metadata#removeWorkspaceMember'),
+    canonicalizePremiseOpKey('POST /metadata#createOneField'),
   )
   assert.equal(
     canonicalizePremiseOpKey('POST /socket.io#ns:/admin|event:kick'),

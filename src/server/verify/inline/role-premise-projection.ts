@@ -6,7 +6,7 @@
  */
 import type { IntraTenantRolePremise, RoleDefiningEffectKind } from '../../kernel/index.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
-import { mintOperationKey } from '../../protocol/operation-key.ts'
+import { mintOperationKey, splitOperationSuffix } from '../../protocol/operation-key.ts'
 
 export interface PolicyRolePremiseInput {
   readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise' | 'schema_role_annotation'
@@ -98,15 +98,19 @@ const PREMISE_HINT_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(\/[^\s
 
 /**
  * Canonical operation key of one policy hint, minted by the ONE `mintOperationKey` primitive: REST path templates
- * normalized, a multiplexed protocol opId (`#gql:` / `#next-action:` / `#ns:`) kept, any other `#fragment` dropped.
+ * normalized and a multiplexed protocol opId (`#gql:` / `#next-action:` / `#ns:`) kept. A bare white-box `#opName`
+ * (e.g. a GraphQL operation on a shared mount) stays verbatim so a premise never widens to every sibling operation.
  */
 export function canonicalizePremiseOpKey(rawHint: string): string {
   const m = PREMISE_HINT_RE.exec(rawHint.trim())
   if (!m) return rawHint.trim()
-  return mintOperationKey(
+  const minted = mintOperationKey(
     { method: m[1]!, endpoint: m[2]! },
     { normalizePath: normalizeTemplatePath },
   )
+  const split = splitOperationSuffix(m[2]!)
+  const hashIdx = m[2]!.indexOf('#')
+  return split.opId || hashIdx < 0 ? minted : `${minted}${m[2]!.slice(hashIdx)}`
 }
 
 function inferEffectKindFromText(text: string): RoleDefiningEffectKind | null {
