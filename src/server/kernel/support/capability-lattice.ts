@@ -15,7 +15,7 @@ import {
   detectShareOrGrantSignals, hasPublicAccessVeto, hasReflectionInRequest, isHttp2xx, isHttpAuthDenied,
 } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange, FactPredicateOutcome } from '../fact-graph/types.ts'
-import { collectLeaves, leafPaths, recordPeers, recordReportsRole } from './json-leaves.ts'
+import { collectLeaves, leafPaths, recordPeers, recordReportsRole, reqText, respText, textNamesAny } from './json-leaves.ts'
 import { credentialSecrets, nonCredHeadersMatch } from './request-credentials.ts'
 import { foldOutcome } from './typed-outcome.ts'
 
@@ -344,11 +344,6 @@ function sameResponse(a: FactExchange, b: FactExchange): boolean {
   return ta.length > 0 && ta === (b.responseBody ?? '').trim()
 }
 
-const respText = (f: FactExchange): string =>
-  [f.responseBody ?? '', f.responseJson === undefined ? '' : JSON.stringify(f.responseJson) ?? ''].join(SEP)
-const reqText = (f: FactExchange): string =>
-  [f.pathAndQuery, f.requestBody ?? '', JSON.stringify(f.requestJson ?? null) ?? '', ...Object.values(f.requestHeaders)].join(SEP)
-
 function isHostCanary(v: string): boolean {
   const tail = v.slice(HOST_CANARY_PREFIX.length)
   return v.startsWith(HOST_CANARY_PREFIX) && tail.length >= MIN_CANARY_TAIL && tail.length <= MAX_CANARY_TAIL
@@ -409,11 +404,12 @@ function anonGateDenied(i: CausalEscalationBase, gate: FactExchange): string | n
 /**
  * Causal attribution (fail closed, seq is completion-ordered): every non-member exchange (any tenant label: attribution
  * is not causal isolation) or member effect taints, bar `keep`, a 401/403 or a gate `key` read; after the denial `lo`
- * the member touches only `pf` + gate.
+ * the member touches only `pf` + gate; a non-member effect (kept too) naming a `self` identity value taints.
  */
 function causalWindowTainted(i: CausalEscalationBase, isMember: (f: FactExchange) => boolean, key: string | null,
-  lo: number, keep: readonly (FactExchange | null)[] = []): boolean {
+  lo: number, keep: readonly (FactExchange | null)[] = [], self = new Set<string>()): boolean {
   return i.graph.exchanges.some(f => {
+    if (!isMember(f) && mayHaveMutated(f) && textNamesAny(`${reqText(f)} ${respText(f)}`, self)) return true
     if (f === i.pf.fact || keep.includes(f) || (key !== null && f.isReadOperation && exactKey(f) === key)) return false
     return isMember(f) ? f.seq > lo || mayHaveMutated(f) : !isHttpAuthDenied(f.status)
   })
@@ -561,7 +557,9 @@ export function assessOwnerExclusiveCanaryRead(i: OwnerExclusiveCanaryReadInput)
   if (!anon) return fail('causal_gate_anon_not_denied', 'anon_control')
   if (!hasPublicAccessVeto(i.graph, { probeExchangeId: pf.fact.exchangeId, anchorExchangeId: seed.fact.exchangeId }).ok
     || detectShareOrGrantSignals(seed.fact, true).length > 0) return fail('public_operation_veto', 'public_access_veto')
-  if (causalWindowTainted(i, mine, exactKey(rd.fact), md.fact.seq, [seed.fact, i.memberAlive])
+  const self = collectLeaves(i.memberAlive.responseJson) // member identity: a seed naming it delivers by design
+  self.delete(t)
+  if (causalWindowTainted(i, mine, exactKey(rd.fact), md.fact.seq, [seed.fact, i.memberAlive], self)
     || i.graph.interveningMutations.some(m => m.isShareOrGrant && m.exchangeId !== seed.fact.exchangeId)) {
     return fail('intervening_role_mutation', 'causal_window')
   }

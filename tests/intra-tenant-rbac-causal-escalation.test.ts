@@ -1458,3 +1458,77 @@ test('@kernel Tier 3A role change is tenant-bound: a new personal workspace neve
     }
   }
 })
+
+test('@kernel Tier 3B causal attribution: an owner seed directed at the member never confirms the side door', () => {
+  const seedWith = (
+    requestBody: unknown,
+    responseJson?: unknown,
+    requestHeaders?: Record<string, string>,
+  ): Scenario => ({
+    patch: a => {
+      const seed = a.ownerSeed!
+      a.ownerSeed = {
+        ...seed,
+        requestBody,
+        responseJson: responseJson ?? seed.responseJson,
+        requestHeaders: requestHeaders ?? seed.requestHeaders,
+      }
+    },
+  })
+  const base = { title: 'Q4 board', body: CANARY }
+  // Intended delivery: the member is a named recipient (assign / mention / inbox), so the side door is by design.
+  for (const [label, s] of [
+    ['mention list naming the member self id', seedWith({ ...base, mentions: ['u_member3'] })],
+    ['assignee id equal to the member self id', seedWith({ ...base, assigneeId: 'u_member3' })],
+    [
+      'recipient email equal to the member email',
+      seedWith({ ...base, recipientEmail: 'MIA@org-a.test' }),
+    ],
+    [
+      'member email embedded in a display-name recipient',
+      seedWith({ ...base, to: 'Mia <mia@org-a.test>' }),
+    ],
+    [
+      'member self id mentioned inside free text',
+      seedWith({ ...base, note: 'cc @u_member3. thanks' }),
+    ],
+    [
+      'member self id only in a nested watcher record',
+      seedWith({ ...base, watchers: [{ user: { ref: 'u_member3' } }] }),
+    ],
+    [
+      'server echoes the member as assignee on the seed response only',
+      seedWith(base, { note: { id: 'note_c32k2', title: 'Q4 board', assignee: 'u_member3' } }),
+    ],
+    [
+      'member self id in a seed request header',
+      seedWith(base, undefined, { ...OWNER_HDR, 'x-notify-user': 'u_member3' }),
+    ],
+  ] as const) {
+    rejects(scenarioB(s), 'intervening_role_mutation', `3B ${label}`)
+  }
+  // Liveness: seeds naming the owner, another address in the same domain, or the tenant scope keep custody.
+  for (const [label, s] of [
+    ['plain owner seed', seedWith(base)],
+    ['owner self-assignment', seedWith({ ...base, assigneeId: 'u_owner1' })],
+    [
+      'another recipient in the member email domain',
+      seedWith({ ...base, recipientEmail: 'ceo@org-a.test' }),
+    ],
+    [
+      'tenant scope id shared with the member liveness read',
+      {
+        patch: (a: Arms) => {
+          seedWith({ ...base, orgId: 'org-a' }).patch!(a)
+          a.memberAlive = {
+            ...a.memberAlive!,
+            responseJson: { id: 'u_member3', email: 'mia@org-a.test', workspace: 'org-a' },
+          }
+        },
+      },
+    ],
+  ] as const) {
+    const v = verdict(scenarioB(s))
+    assert.equal(v.confirmed, true, `3B ${label}: ${v.rejectedBy} ${v.reason}`)
+  }
+})
