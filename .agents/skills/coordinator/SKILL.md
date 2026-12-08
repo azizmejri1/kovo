@@ -487,6 +487,17 @@ scoped task to **OpenCode** in an isolated git worktree:
 - **Retire superseded cards explicitly (Pino auto-supersede):** whenever a new question replaces an open action card, or the user already answered it in prose, name the old tag(s) with one of Pino's supersede forms — a standalone `SUPERSEDES: OLD-TAG, OTHER-TAG` line, an inline `(supersedes OLD-TAG)`, or a trailing `NEW-TAG: a | b — SUPERSEDES: OLD-TAG`.
 - Never leave a stale card live: every re-asked, re-scoped, or prose-answered decision must carry the supersede marker in the same message so Pino retires the old card automatically.
 
+### Requesting room secrets (`<pino-secret>`)
+Mirrors `room-manager` §5 *Requesting room secrets*; keep both in sync.
+- **Tag (no `ttl`):** one self-closing tag with `name` and `purpose`. Fenced examples are ignored by Pino; emit real tags unfenced.
+
+  ```xml
+  <pino-secret name="GH_TOKEN" purpose="push the v2.4.0 release tag"/>
+  ```
+- **Lifetime (`SECRET-TTL: c`):** no expiry timer. A secret lasts until Will revokes it, the room is archived, or the machine reboots. Archived rooms refuse new secrets. Older agents may still send `ttl`; Pino ignores it and does not error.
+- **Consume ONLY via `pino-secret exec NAME -- <cmd>`.** NEVER echo, print, write to disk, or commit the value, and NEVER pass it as a command-line argument (it leaks into `ps` and logs).
+- **Missing or revoked:** emit a fresh `<pino-secret name="..." purpose="..."/>` tag.
+
 ## Per-Turn Coordinator Checklist
 
 Before issuing tool calls in any turn, verify:

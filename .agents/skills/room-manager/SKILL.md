@@ -520,6 +520,26 @@ unfenced.
   block only for a genuinely independent decision, and keep illustrative cards
   inside fenced code blocks.
 
+### Requesting room secrets (`<pino-secret>`)
+
+Ask Will for a credential with one self-closing tag: a `name` and a short
+`purpose`, **no `ttl`**. This example is fenced, so Pino ignores it; emit real
+tags unfenced. Coordinator mirror: `coordinator` *Requesting room secrets*.
+
+```xml
+<pino-secret name="GH_TOKEN" purpose="push the v2.4.0 release tag"/>
+```
+
+- **Lifetime (`SECRET-TTL: c`):** room secrets have no expiry timer. They last
+  until Will revokes them, the room is archived, or the machine reboots.
+  Archived rooms refuse new secrets. Older agents may still send `ttl`; Pino
+  ignores it and does not error.
+- **Consumption:** use a secret ONLY through `pino-secret exec NAME -- <cmd>`.
+- **Hygiene:** NEVER echo, print, write to disk, or commit the value, and NEVER
+  pass it as a command-line argument (it leaks into `ps` and logs).
+- **Missing or revoked:** emit a fresh `<pino-secret name="..." purpose="..."/>`
+  tag rather than working around it.
+
 ## 6. Orchestration cadence: consult, parallelize, pulse
 
 Moved verbatim from `AGENTS.md` (which `agy` truncates near ~24 KB; `scripts/check-agents-md-size.ts`
