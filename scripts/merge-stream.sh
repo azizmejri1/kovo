@@ -56,6 +56,7 @@
 #                            capacity wait (pool_saturated|insufficient_cores|insufficient_ram) re-picks every
 #                            KOVO_MERGE_GATE_PLACE_POLL_SEC up to KOVO_MERGE_GATE_PLACE_WAIT_SEC, then gates locally;
 #                            a remote gate renews its merge-gate lease every KOVO_MERGE_GATE_LEASE_RENEW_SEC.
+#                            Explicit auto resolves to local at once under KOVO_POOL_OFF=1, or CI without KOVO_COMPUTE_POOL.
 #   --full                   Force full gate (disables narrow-diff scoping via KOVO_GATE_FULL=1)
 #   --integration            Integration promotion: an engine/budgets diff (as for `agents/c*-cutover*` refs) runs
 #                            verify-flip-gates.sh --layer1 in parallel with the gate (scripts/lib/merge-early-layer1.sh)
@@ -372,13 +373,22 @@ REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
   exit 2
 }
 
+_in_ci=0
+[[ "${CI:-}" =~ ^(1|true|TRUE)$ || "${GITHUB_ACTIONS:-}" == "true" ]] && _in_ci=1
 if [[ -z "$REMOTE_GATE_MODE" ]]; then
-  if [[ "${CI:-}" =~ ^(1|true|TRUE)$ || "${KOVO_POOL_OFF:-}" == "1" || "$GATE_CMD" != "$DEFAULT_GATE_CMD" || ! -e "${REPO_ROOT}/node_modules" ]]; then
+  if (( _in_ci )) || [[ "${KOVO_POOL_OFF:-}" == "1" || "$GATE_CMD" != "$DEFAULT_GATE_CMD" || ! -e "${REPO_ROOT}/node_modules" ]]; then
     REMOTE_GATE_MODE="local"
   else
     REMOTE_GATE_MODE="auto"
   fi
+elif [[ "$REMOTE_GATE_MODE" == "auto" ]] \
+  && { [[ "${KOVO_POOL_OFF:-}" == "1" ]] || { (( _in_ci )) && [[ -z "${KOVO_COMPUTE_POOL:-}" ]]; }; }; then
+  # Explicit `auto` (merge-queue-daemon / merge-batch callers) resolves to local at once — zero pool picks,
+  # SSH probes, or bounded placement wait — under KOVO_POOL_OFF=1, or in CI without an injected pool.
+  echo "merge-stream: --remote-gate auto -> local ($( (( _in_ci )) && echo CI || echo KOVO_POOL_OFF=1 ))" >&2
+  REMOTE_GATE_MODE="local"
 fi
+unset _in_ci
 
 STATE_DIR="${KOVO_GATE_STATE_DIR:-${HOME}/.config/kovo}"
 LOCK_FILE="${STATE_DIR}/main-red.lock"

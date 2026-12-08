@@ -442,28 +442,54 @@ describe('VELOCITY c: merge-queue-daemon.mjs', () => {
     assert.match(err, /daemon stopped/)
   })
 
-  test('end-to-end through the real merge-stream.sh --train (stub gate)', (t) => {
-    const { root, repo, git, worktrees, wgit, stateDir } = createQueueRepo(t, ['ok', 'bad'])
-    commitFile(wgit('ok'), worktrees.ok, 'ok.txt', 'ok\n', 'ok: work')
-    commitFile(wgit('bad'), worktrees.bad, 'bad.txt', 'bad\n', 'bad: work')
-    const gate = join(root, 'gate.sh')
-    writeFileSync(
-      gate,
-      '#!/usr/bin/env bash\nif [[ -e bad.txt ]]; then\n  echo "function-growth: src/server/x.ts grew 10 -> 99 lines"\n' +
-        '  echo "FAILED: function growth & file size baseline ratchet" >&2\n  exit 1\nfi\necho "PASS: typecheck"\n',
-    )
-    chmodSync(gate, 0o755)
-    const tmp = makeTempDir(t, 'vel-mq-tmp-')
-    const mergeCmd = `bash ${MERGE_STREAM_SH} --skip-ci-check --skip-kernel-review --no-warm-slot --gate-cmd 'bash ${gate}'`
-    const res = runDaemon(repo, stateDir, ['--once', '--json', '--merge-cmd', mergeCmd], { TMPDIR: tmp, KOVO_MAIN_GUARD_OVERRIDE: '' })
-    assert.equal(res.status, 1, res.out)
-    const r = lastJson<PassResult>(res.stdout)
-    assert.deepEqual(r.train?.merged, ['agents/ok'], res.out)
-    assert.deepEqual(r.train?.failed, ['agents/bad'])
-    assert.equal(git('merge-base', '--is-ancestor', 'agents/ok', 'main'), '')
-    const brief = readBrief(stateDir, 'agents/bad')
-    assert.equal(brief.primaryCheck, 'check-function-growth')
-    assert.equal(brief.classification, 'deterministic')
-    assert.ok(brief.errorLines.some((l) => l.includes('grew 10 -> 99')), brief.errorLines.join('\n'))
-  })
+  // Regression (red main @ 1debad498): the daemon passes an explicit `--remote-gate auto`, which skipped
+  // merge-stream.sh's CI/KOVO_POOL_OFF -> local default and spent the 120s bounded placement wait re-polling a
+  // saturated pool on CI runners. The stub scheduler ALWAYS reports pool_saturated and logs every call, so any
+  // pool pick would both be observed and stall well past the wall-clock bound.
+  const HERMETIC_ENVS: Array<[string, Record<string, string>]> = [
+    ['CI=true', { CI: 'true', GITHUB_ACTIONS: 'true', KOVO_POOL_OFF: '', KOVO_COMPUTE_POOL: '' }],
+    ['KOVO_POOL_OFF=1', { CI: '', GITHUB_ACTIONS: '', KOVO_POOL_OFF: '1', KOVO_COMPUTE_POOL: 'local,kovo-worker-1' }],
+  ]
+  for (const [label, hermeticEnv] of HERMETIC_ENVS) {
+    test(`end-to-end through the real merge-stream.sh --train (stub gate, ${label}: --remote-gate auto -> local)`, (t) => {
+      const { root, repo, git, worktrees, wgit, stateDir } = createQueueRepo(t, ['ok', 'bad'])
+      commitFile(wgit('ok'), worktrees.ok, 'ok.txt', 'ok\n', 'ok: work')
+      commitFile(wgit('bad'), worktrees.bad, 'bad.txt', 'bad\n', 'bad: work')
+      const gate = join(root, 'gate.sh')
+      writeFileSync(
+        gate,
+        '#!/usr/bin/env bash\nif [[ -e bad.txt ]]; then\n  echo "function-growth: src/server/x.ts grew 10 -> 99 lines"\n' +
+          '  echo "FAILED: function growth & file size baseline ratchet" >&2\n  exit 1\nfi\necho "PASS: typecheck"\n',
+      )
+      chmodSync(gate, 0o755)
+      const pickLog = join(root, 'pool-picks.log')
+      const scheduler = join(root, 'pool-scheduler-saturated.mjs')
+      writeFileSync(
+        scheduler,
+        `import { appendFileSync } from 'node:fs'\nappendFileSync(${JSON.stringify(pickLog)}, process.argv.slice(2).join(' ') + '\\n')\n` +
+          `console.log(JSON.stringify({ action: 'wait', reason: 'pool_saturated', bestNode: 'local', bestHeadroom: 0.01 }))\n`,
+      )
+      const tmp = makeTempDir(t, 'vel-mq-tmp-')
+      const mergeCmd = `bash ${MERGE_STREAM_SH} --skip-ci-check --skip-kernel-review --no-warm-slot --gate-cmd 'bash ${gate}'`
+      const t0 = Date.now()
+      const res = runDaemon(repo, stateDir, ['--once', '--json', '--merge-cmd', mergeCmd], {
+        ...hermeticEnv,
+        TMPDIR: tmp,
+        KOVO_MAIN_GUARD_OVERRIDE: '',
+        KOVO_POOL_SCHEDULER_BIN: scheduler,
+      })
+      const elapsedMs = Date.now() - t0
+      assert.equal(res.status, 1, res.out)
+      assert.equal(existsSync(pickLog), false, `--remote-gate auto must not consult the pool under ${label}`)
+      assert.ok(elapsedMs < 15_000, `${label} train took ${elapsedMs}ms (placement wait not short-circuited)`)
+      const r = lastJson<PassResult>(res.stdout)
+      assert.deepEqual(r.train?.merged, ['agents/ok'], res.out)
+      assert.deepEqual(r.train?.failed, ['agents/bad'])
+      assert.equal(git('merge-base', '--is-ancestor', 'agents/ok', 'main'), '')
+      const brief = readBrief(stateDir, 'agents/bad')
+      assert.equal(brief.primaryCheck, 'check-function-growth')
+      assert.equal(brief.classification, 'deterministic')
+      assert.ok(brief.errorLines.some((l) => l.includes('grew 10 -> 99')), brief.errorLines.join('\n'))
+    })
+  }
 })
