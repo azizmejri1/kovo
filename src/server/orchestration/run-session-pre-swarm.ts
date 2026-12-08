@@ -62,6 +62,7 @@ import {
   resolvePreSwarmStageDeadlines,
   resolvePreSwarmWallclockCeiling,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
+import { countSeamCounter } from '../core/ports/run-graph.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
 import {
   Plane1ExchangeCapture,
@@ -432,6 +433,8 @@ async function runPreSwarmStageBody(
           hostRolePremises: session.hostRolePremises,
           entityFactory: session.entityFactory,
           liveRoleDenialLedger: session.liveRoleDenialLedger,
+          // Dynamic RBAC premise evaluations land in the authoritative session trace snapshot (not only events).
+          onCounter: counter => void countSeamCounter(graph.trace, counter),
           credentialProvenance: graph.credentialProvenance,
           custodyLease: graph.tenantCustodyLease,
           signal,

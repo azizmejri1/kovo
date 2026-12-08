@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -290,30 +290,40 @@ describe('Plane-1 collapse onto the shared host adjudication path', () => {
     })
 })
 
+/** Every legacy module retired by the C32 Plane-1 collapse / seam cutover (one authoritative path each). */
+const RETIRED_LEGACY_MODULES = [
+  'autorize-confirm',
+  'autorize-confirm-helpers',
+  'autorize-seed-binding',
+  'proposer-sandbox',
+  'matrix-tenancy-corroborator',
+  'static-obligation-sweep-probe',
+  'async-pre-swarm-handoff',
+  'capability-matrix-prober',
+  'evidence-bus',
+  'rbac-weak-perm-pivot',
+  'option7-reject-feedback',
+] as const
+
 describe('Plane-1 confirmer modules are deleted (one authoritative path)', () => {
-  it('zero autorize-confirm* / proposer-sandbox / autorize-seed-binding modules or imports remain', () => {
-    const gone = [
-      'autorize-confirm.ts',
-      'autorize-confirm-helpers.ts',
-      'autorize-seed-binding.ts',
-      'proposer-sandbox.ts',
-    ]
-    for (const f of gone) assert.equal(existsSync(join('src/server/engine', f)), false, f)
+  it('all 11 retired legacy modules are absent anywhere under src/server/ and src/ never imports them', () => {
+    assert.equal(RETIRED_LEGACY_MODULES.length, 11)
+    const retired = new Set(RETIRED_LEGACY_MODULES.map(m => `${m}.ts`))
+    const importRe = new RegExp(`from '[^']*/(?:${RETIRED_LEGACY_MODULES.join('|')})(?:\\.ts)?'`)
+    const present: string[] = []
     const offenders: string[] = []
     const walk = (dir: string): void => {
       for (const e of readdirSync(dir, { withFileTypes: true })) {
         const p = join(dir, e.name)
         if (e.isDirectory()) walk(p)
-        else if (
-          p.endsWith('.ts') &&
-          /from '[^']*\/(?:autorize-confirm|autorize-seed-binding|proposer-sandbox)/.test(
-            readFileSync(p, 'utf8'),
-          )
-        )
-          offenders.push(p)
+        else if (p.endsWith('.ts')) {
+          if (p.startsWith(join('src', 'server')) && retired.has(e.name)) present.push(p)
+          if (importRe.test(readFileSync(p, 'utf8'))) offenders.push(p)
+        }
       }
     }
     walk('src')
+    assert.deepEqual(present, [])
     assert.deepEqual(offenders, [])
   })
 })

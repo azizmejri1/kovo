@@ -14,6 +14,7 @@
  * when the exact key has no premise; a read binds only its OWN guard that way.
  * The kernel still runs with `attestedPremiseOnly: true` (no role-defining inference) and re-validates every premise.
  */
+import { resolve as resolvePath } from 'node:path'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import {
   CAM_GUARD_ANCHOR_HOST_VERIFIED,
@@ -56,6 +57,12 @@ import type {
 import type { WitnessReplaySuccess } from '../../verify/compiler/trace-witness-plan.ts'
 import type { LiveRoleDenialLedger } from '../live-role-denial-ledger.ts'
 import { buildHostRolePremisesFromPolicy } from '../../verify/inline/live-tenancy-verifier.ts'
+import { operationKeyMatchesProbe } from '../../verify/inline/role-premise-coverage.ts'
+import {
+  CAM_GUARD_ANCHOR_REJECTED,
+  resolveCamAnchorRef,
+  type CamGuardAnchorRejectedEvent,
+} from './verify-finding-cam-anchors.ts'
 import {
   bindsThroughCandidate,
   premiseKeyCandidates,
@@ -95,9 +102,14 @@ export interface VerifyFindingPremiseDeps {
   readonly liveRoleDenialLedger?: LiveRoleDenialLedger
   readonly liveDenialWitnesses?: readonly LiveDynamicDenialWitness[]
   readonly personas?: ReadonlyMap<string, ResolvedPersona>
-  readonly count?: (counter: string) => void
+  /** Run trace counter sink (`RunGraph.trace` through `countSeamCounter`). */
+  readonly count?: (counter: string, n?: number) => void
   readonly emit?: (
-    event: HostPremisesAttestedEvent | HostPremisesResolvedEvent | VerifyTelemetryCounterEvent,
+    event:
+      | HostPremisesAttestedEvent
+      | HostPremisesResolvedEvent
+      | VerifyTelemetryCounterEvent
+      | CamGuardAnchorRejectedEvent,
   ) => void
 }
 
@@ -122,6 +134,8 @@ interface LiveSessionSurface {
 }
 /** Live run sessions' policy surfaces per repo root (latest attach wins; detached on session release). */
 const sessionPolicies = new Map<string, LiveSessionSurface[]>()
+/** One key per repo: trimmed + absolute (an untrimmed / relative attach and a trimmed lookup share the session surface). */
+const policyRepoKey = (repoRoot: string): string => resolvePath(repoRoot.trim())
 
 /**
  * Attach a session's policy surface for `repoRoot`; the returned detach is idempotent (called by the session's release).
@@ -133,7 +147,8 @@ export function attachSessionPolicySurface(
   surface: SessionPolicySurface,
 ): () => void {
   const entry: LiveSessionSurface = { base: surface, live: surface }
-  sessionPolicies.set(repoRoot, [...(sessionPolicies.get(repoRoot) ?? []), entry])
+  const key = policyRepoKey(repoRoot)
+  sessionPolicies.set(key, [...(sessionPolicies.get(key) ?? []), entry])
   const unregister = registerLiveActionRebinder(repoRoot, pairing => {
     const res = rebindServerActionInModel(entry.live.policyModel, pairing)
     if (res.rebound > 0) entry.live = { ...entry.live, policyModel: res.model }
@@ -141,9 +156,9 @@ export function attachSessionPolicySurface(
   })
   return () => {
     unregister()
-    const rest = (sessionPolicies.get(repoRoot) ?? []).filter(s => s !== entry)
-    if (rest.length) sessionPolicies.set(repoRoot, rest)
-    else sessionPolicies.delete(repoRoot)
+    const rest = (sessionPolicies.get(key) ?? []).filter(s => s !== entry)
+    if (rest.length) sessionPolicies.set(key, rest)
+    else sessionPolicies.delete(key)
   }
 }
 
@@ -155,7 +170,7 @@ function policySurfaceFor(
   repoRoot: string,
   runtimeServerActions?: readonly NextServerActionBinding[],
 ): SessionPolicySurface {
-  const attached = sessionPolicies.get(repoRoot)?.at(-1)?.live
+  const attached = sessionPolicies.get(policyRepoKey(repoRoot))?.at(-1)?.live
   if (attached) return attached
   const policyModel = extractPolicyModel({
     repoRoot,
@@ -256,7 +271,6 @@ function replayedProbeShapes(replay: PremiseReplay): SiblingProbeShape[] {
   })
 }
 
-const FILE_LINE_REF_RE = /^[^:#\s]+:\d+(?::\d+)?$/
 const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({
   guest: 0,
   readonly: 0,
@@ -295,6 +309,8 @@ function roleInfoOf(
   return { role, roleRank: role ? (ROLE_RANK[role] ?? -1) : -1, tenant }
 }
 
+type CamCandidate = CamGuardAnchorInput & { readonly source: 'cited' | 'projected' }
+
 function resolveCamGuardFallback(
   repoRoot: string,
   operationKey: string,
@@ -310,17 +326,46 @@ function resolveCamGuardFallback(
   readonly premises: readonly IntraTenantRolePremise[]
   readonly routerSiblingGuard?: RouterSiblingGuard
 } | null {
-  const anchors: CamGuardAnchorInput[] = [
-    ...(args.camGuardAnchors ?? []),
-    ...(deps.camGuardAnchors ?? []),
-    ...(args.handlerRef && FILE_LINE_REF_RE.test(args.handlerRef.trim())
-      ? [{ anchor: args.handlerRef.trim(), operationKey, scope: 'target' as const }]
-      : []),
-    ...(args.siblingRef && FILE_LINE_REF_RE.test(args.siblingRef.trim())
-      ? [{ anchor: args.siblingRef.trim(), operationKey, scope: 'sibling' as const }]
-      : []),
+  const probeReq = replayedProbeRequest(replay, operationKey)
+  const reject = (
+    reason: string,
+    scope: 'target' | 'sibling',
+    source: 'cited' | 'projected',
+  ): void => {
+    deps.emit?.({
+      type: 'swarm.verify_finding.cam_guard_anchor_rejected',
+      counter: CAM_GUARD_ANCHOR_REJECTED,
+      reason,
+      scope,
+      source,
+    })
+  }
+  const cited = (ref: string | undefined, scope: 'target' | 'sibling'): CamCandidate[] => {
+    const res = resolveCamAnchorRef(repoRoot, ref)
+    if (res === null) return []
+    if ('rejected' in res) {
+      reject(res.rejected, scope, 'cited')
+      return []
+    }
+    return [{ anchor: res.anchor, operationKey, scope, source: 'cited' }]
+  }
+  // Projected (session route-IR) anchors bind only the replayed operation (the shared protocol-aware matcher), re-keyed
+  // onto the probe; anchors of other operations are never verified here (no premise keyed to a foreign operation).
+  const projected = (deps.camGuardAnchors ?? []).flatMap((a): CamCandidate[] =>
+    !a.operationKey.trim() ||
+    (typeof probeReq === 'string'
+      ? a.operationKey.trim() === probeReq
+      : operationKeyMatchesProbe(a.operationKey.trim(), probeReq))
+      ? [{ ...a, operationKey, source: 'projected' }]
+      : [],
+  )
+  const anchors: CamCandidate[] = [
+    ...(args.camGuardAnchors ?? []).map(a => ({ ...a, source: 'cited' as const })),
+    ...projected,
+    ...cited(args.handlerRef, 'target'),
+    ...cited(args.siblingRef, 'sibling'),
   ]
-  for (const cand of anchors) {
+  for (const { source, ...cand } of anchors) {
     const res = verifyCamGuardAnchor(
       repoRoot,
       { ...cand, operationKey: cand.operationKey || operationKey },
@@ -335,7 +380,10 @@ function resolveCamGuardFallback(
         },
       },
     )
-    if (!res.verified) continue
+    if (!res.verified) {
+      reject(res.reason, cand.scope ?? 'target', source)
+      continue
+    }
     if (res.scope === 'target')
       return { premises: [...base, res.premise as IntraTenantRolePremise] }
     if (

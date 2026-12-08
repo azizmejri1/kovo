@@ -7,7 +7,7 @@
 import { join } from 'node:path'
 import { getOrCreatePrincipalCustodyStore } from '../boundary/custody/principal.ts'
 import { isLocalLabAllowed } from '../core/config/index.ts'
-import { isSeamCounter } from '../core/ports/run-graph.ts'
+import { countSeamCounter, isSeamCounter } from '../core/ports/run-graph.ts'
 import { resolveSandboxReplPoolSize, SANDBOX_REPL_POOL_BOUNDS } from '../core/budgets/run-safety-budgets-llm.ts'
 import { parseBoundedBudgetEnv } from '../core/budgets/run-safety-budgets-bounds.ts'
 import { SWARM_SURFACE_SCALED_CONCURRENCY } from '../core/budgets/run-safety-budgets-swarm.ts'
@@ -115,6 +115,7 @@ import {
   type VerifyFindingArgs,
   type VerifyFindingOutcome,
 } from './tools/verify-finding.ts'
+import { projectCamGuardAnchors } from './tools/verify-finding-cam-anchors.ts'
 import { getRunCanaryRegistry, type RunEntityFactory } from './entity-factory.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -454,6 +455,8 @@ export function buildV9LiveSeam(session: LiveSeamSession, handoff: LiveSeamHando
   const scriptProofEndpoints = createScriptProofEndpointTracker()
   const verifyFindingTransport = createVerifyFindingTransport(v9Transport)
   const lookupFactExchange = factLogExchangeResolver(factLog) // REPL-cited ids live only in the fact log
+  // C32-E5: the session route-guard IR (the CAM guard contracts' source) as host-verifiable guard anchors, projected once.
+  const camGuardAnchors = projectCamGuardAnchors(session.staticSurface?.routeIr ?? [])
   const verifyFinding = async (args: VerifyFindingArgs): Promise<VerifyFindingOutcome & ConfirmedEndpointHint> => {
     const citedIds = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
     const out = scriptProofEndpoints.attach(await custodyGate(args, citedIds, () => executeVerifyFinding(args, {
@@ -496,6 +499,8 @@ export function buildV9LiveSeam(session: LiveSeamSession, handoff: LiveSeamHando
       oobCollector: hostOobCollectorFromBroker(host.canaryBroker, run.id, () => factLog.orderedExchanges()),
       ...(victimOwner?.id ? { privilegedPersona: victimOwner.id } : {}),
       emit: ev => onEvent(ev.type, ev.type, { ...ev }), kisSink: () => liveKisSink(host.storage, run.id),
+      // C32-E6/E7: the run's live same-tenant denial ledger (fed by broker egress) + trace counters for premise fallback.
+      liveRoleDenialLedger: session.liveRoleDenialLedger, camGuardAnchors, count: (m, n) => void countSeamCounter(host.trace, m, n),
     } satisfies LiveVerifyFindingDeps)))
     const settled = settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges,
       session.staticSurface?.policyOperationIndex, lookupFactExchange) // C19 coverage + tap
