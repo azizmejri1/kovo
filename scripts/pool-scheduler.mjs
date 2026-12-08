@@ -241,6 +241,18 @@ function onPath(bin, env) {
   return false
 }
 
+/** Docker counts as usable only when the daemon socket is writable (docker-group access), not merely on PATH. */
+export function dockerSocketWritable(env = process.env) {
+  const host = String(env.DOCKER_HOST ?? '')
+  const sock = host.startsWith('unix://') ? host.slice('unix://'.length) : '/var/run/docker.sock'
+  try {
+    accessSync(sock, fsConstants.W_OK)
+    return true
+  } catch {
+    return false // absent socket or no docker-group access: the node must not advertise the `docker` cap
+  }
+}
+
 function defaultPs() {
   return new Promise((r) => {
     const opts = { encoding: 'utf8', timeout: 2000, maxBuffer: 8 * 1024 * 1024 };
@@ -248,7 +260,7 @@ function defaultPs() {
   })
 }
 
-/** Probe this host. deps: { env, readFile, loadavg, cpuCount, ps, exists, totalmem, freemem, disk, containers }. */
+/** Probe this host. deps: { env, readFile, loadavg, cpuCount, ps, exists, totalmem, freemem, disk, containers, dockerWritable }. */
 export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
   const env = deps.env ?? process.env
   const readFile = deps.readFile ?? ((p) => readFileSync(p, 'utf8'))
@@ -272,7 +284,7 @@ export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
     memTotalKb,
     memAvailKb,
     hasClaude: onPath('claude', env),
-    hasDocker: onPath('docker', env),
+    hasDocker: onPath('docker', env) && (deps.dockerWritable ?? dockerSocketWritable)(env),
     hasKvm: exists('/dev/kvm'),
     heavyProcs: psText == null ? null : countHeavyProcesses(psText),
     ...(deps.disk ?? probeLocalDiskAndContainers)({ env }),
@@ -294,7 +306,8 @@ export const REMOTE_PROBE_SCRIPT = [
   "t=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)",
   "a=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)",
   'c=0; { command -v claude || [ -x "$HOME/.local/bin/claude" ]; } >/dev/null 2>&1 && c=1',
-  'd=0; command -v docker >/dev/null 2>&1 && d=1',
+  'dsock=/var/run/docker.sock; case "$DOCKER_HOST" in unix://*) dsock="${DOCKER_HOST#unix://}";; esac',
+  'd=0; command -v docker >/dev/null 2>&1 && [ -w "$dsock" ] && d=1',
   'k=0; [ -e /dev/kvm ] && k=1',
   `h=$(ps ${HEAVY_PS_ARGS.join(' ')} 2>/dev/null | awk -v by=1 '${REMOTE_HEAVY_PROC_AWK}')`,
   ...REMOTE_DISK_PROBE_SH,

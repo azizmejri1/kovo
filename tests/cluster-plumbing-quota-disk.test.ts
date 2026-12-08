@@ -106,7 +106,7 @@ describe('pool profiles', () => {
     )
     assert.deepEqual(
       profiles.DEFAULT_POOL.map((n: AnyNode) => n.name),
-      ['local', 'kovo-worker-1', 'kovo-worker-2'],
+      ['local', 'kovo-worker-1', 'kovo-worker-2', 'kovo-worker-3'],
     )
     assert.equal(
       pool.JOB_PROFILES,

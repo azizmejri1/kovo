@@ -35,13 +35,17 @@ runs and **how wide**, not what counts as acceptance.
 ## 1. General multi-node remote compute pool (`1 → N` workers)
 
 **The pool.** The registry is `KOVO_COMPUTE_POOL` (JSON or a comma list), else
-`~/.config/kovo/compute-pool.json`, else the 3-node default (`local` +
-`kovo-worker-1` + `kovo-worker-2`, `scripts/lib/pool-profiles.mjs`). Remote
-nodes are reached over Tailscale SSH with `BatchMode=yes` (never interactive
-prompts). Topology: `local` is the interactive desktop; `kovo-worker-1` and
-`kovo-worker-2` are headless 96-core / `/dev/kvm` / Docker workers, each hosting
-4 warm-farm targets (4+4 split in `~/.config/kovo/warm-farm-topology.json`:
-`appToNode` + per-node `maxStandingContainers`). Treat
+`~/.config/kovo/compute-pool.json`, else the 4-node default (`local` +
+`kovo-worker-1` + `kovo-worker-2` + `kovo-worker-3`, `scripts/lib/pool-profiles.mjs`).
+Remote nodes are reached over Tailscale SSH with `BatchMode=yes` (never interactive
+prompts). Topology: `local` is the interactive desktop; `kovo-worker-1..3` are
+headless workers. `kovo-worker-1` and `kovo-worker-2` are 96-core / `/dev/kvm` /
+Docker workers, each hosting 4 warm-farm targets (4+4 split in
+`~/.config/kovo/warm-farm-topology.json`: `appToNode` + per-node
+`maxStandingContainers`); `kovo-worker-3` hosts no warm-farm apps until the
+topology file assigns some. A node advertises the `docker` cap only when `docker`
+is on PATH **and** its daemon socket is writable (docker-group access), so a node
+without docker-group membership never receives Docker work. Treat
 every node as a **general compute pool**, not a single-purpose benchmark box:
 anything heavy that is not the coordinator's own reasoning is a candidate.
 
@@ -67,7 +71,7 @@ hosts by hand, and do not set a static `--max-parallel N` to guess capacity.
 
 - **Pre-flight pool check (mandatory before every heavy batch/scan/gate):**
   run `node scripts/pool-scheduler.mjs status` (`--json` for structured output)
-  and route to the highest-headroom node (`local`, `kovo-worker-1`, `kovo-worker-2`; using
+  and route to the highest-headroom node (`local`, `kovo-worker-1..3`; using
   `--remote-gate auto` / `--pool auto`) so no box spikes while another sits
   idle. It prints load1/5, cores, free RAM, headroom, heavy-process count,
   capabilities (`claude`, `docker`, `kvm`), and next placement per job kind;

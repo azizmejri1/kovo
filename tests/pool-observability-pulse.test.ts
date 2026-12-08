@@ -13,7 +13,15 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -351,7 +359,7 @@ test('computeClusterAlerts: skew, queue wait, PSI, uncapped / over-cap / misplac
   )
 })
 
-test('resolveClusterTopology delegates to the canonical loader and surfaces absence / invalid files', () => {
+test('resolveClusterTopology delegates to the canonical loader and surfaces invalid files', () => {
   class TopologyError extends Error {}
   const seen: unknown[] = []
   const topology = { nodes: {}, appToNode: {}, source: 'fallback' }
@@ -360,23 +368,19 @@ test('resolveClusterTopology delegates to the canonical loader and surfaces abse
     loadWarmFarmTopology: ({ env }: { env: unknown }) => (seen.push(env), topology),
   }
   const env = { KOVO_STATE_DIR: '/state' }
-  assert.deepEqual(pc.resolveClusterTopology(mod, env), { topology })
+  assert.deepEqual(pc.resolveClusterTopology(env, mod), { topology })
   assert.deepEqual(
     seen,
     [env],
     'the pulse env (state dir, KOVO_WARM_FARM_TOPOLOGY) reaches the loader',
   )
-  assert.deepEqual(pc.resolveClusterTopology(null, env), {
-    topology: null,
-    error: 'module_unavailable',
-  })
   const invalid = {
     TopologyError,
     loadWarmFarmTopology: () => {
       throw new TopologyError('bad')
     },
   }
-  assert.deepEqual(pc.resolveClusterTopology(invalid, env), { topology: null, error: 'invalid' })
+  assert.deepEqual(pc.resolveClusterTopology(env, invalid), { topology: null, error: 'invalid' })
   const broken = {
     TopologyError,
     loadWarmFarmTopology: () => {
@@ -384,9 +388,30 @@ test('resolveClusterTopology delegates to the canonical loader and surfaces abse
     },
   }
   assert.throws(
-    () => pc.resolveClusterTopology(broken, env),
+    () => pc.resolveClusterTopology(env, broken),
     RangeError,
     'loader bugs are never masked',
+  )
+})
+
+test('resolveClusterTopology exercises the real warm-farm-topology module (no module_unavailable)', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-topo-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const real = pc.resolveClusterTopology({
+    KOVO_STATE_DIR: dir,
+    KOVO_WARM_FARM_TOPOLOGY: join(dir, 'none.json'),
+  })
+  assert.equal(real.error, undefined, JSON.stringify(real))
+  assert.equal(real.topology.schema, 'warm-farm-topology/v1')
+  assert.ok(Object.keys(real.topology.nodes).length > 0, 'canonical DEFAULT_TOPOLOGY nodes')
+  const bad = join(dir, 'bad.json')
+  writeFileSync(bad, '{"schema":"nope"}')
+  assert.deepEqual(
+    pc.resolveClusterTopology({ KOVO_STATE_DIR: dir, KOVO_WARM_FARM_TOPOLOGY: bad }),
+    {
+      topology: null,
+      error: 'invalid',
+    },
   )
 })
 
@@ -480,13 +505,40 @@ test('a live remote placement lease is liveness: no false LEASE_IDLE_VIOLATION, 
   assert.equal(j.cluster.headlessSkew, 1)
   assert.deepEqual(j.cluster.queueWaitMs, { n: 1, p50: 2000, p95: 2000, max: 2000 })
   assert.deepEqual(j.cluster.containersByNode, {})
-  assert.ok(
-    ['fallback', 'module_unavailable'].includes(j.cluster.topology.source),
-    j.cluster.topology.source,
-  )
+  assert.equal(j.cluster.topology.source, 'fallback', 'real loader, hermetic DEFAULT_TOPOLOGY')
   assert.deepEqual(
     JSON.parse(readFileSync(ledger, 'utf8')).leases.length,
     3,
     'pulse never drops live leases',
   )
+})
+
+test('docker cap requires a writable daemon socket, not just docker on PATH (local + remote probe)', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pool-dsock-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sock = join(dir, 'docker.sock')
+  writeFileSync(sock, '')
+  const bin = join(dir, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  assert.equal(sched.dockerSocketWritable({ DOCKER_HOST: `unix://${sock}` }), true)
+  assert.equal(
+    sched.dockerSocketWritable({ DOCKER_HOST: `unix://${join(dir, 'absent.sock')}` }),
+    false,
+  )
+  const probe = (dockerHost: string) => {
+    const r = spawnSync('/bin/sh', ['-c', sched.REMOTE_PROBE_SCRIPT], {
+      encoding: 'utf8',
+      env: { HOME: dir, PATH: `${bin}:/usr/bin:/bin`, DOCKER_HOST: dockerHost },
+    })
+    assert.equal(r.status, 0, r.stderr)
+    return sched.parseRemoteProbe(r.stdout)?.hasDocker
+  }
+  assert.equal(probe(`unix://${sock}`), true)
+  chmodSync(sock, 0o400)
+  if (process.getuid?.() !== 0) {
+    assert.equal(sched.dockerSocketWritable({ DOCKER_HOST: `unix://${sock}` }), false)
+    assert.equal(probe(`unix://${sock}`), false, 'no docker-group access -> no docker cap')
+  }
+  assert.equal(probe(`unix://${join(dir, 'absent.sock')}`), false)
 })

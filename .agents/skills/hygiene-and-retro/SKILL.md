@@ -503,7 +503,7 @@ Dry-run first, print counts only, then delete.
    `docker image prune -f` (dangling only). Never prune volumes, the warm-farm
    containers, or tagged `kovo*:local-dev` images.
 5. **Every remote pool node** (iterate `node scripts/pool-scheduler.mjs status --json`
-   `.nodes[]` where `name != "local"` — today `kovo-worker-1` and `kovo-worker-2`;
+   `.nodes[]` where `name != "local"` — today `kovo-worker-1..3`;
    never a hardcoded host list): run the same steps over BatchMode SSH
    (`ssh -o BatchMode=yes -- <node> '<cmd>'`; Docker GC via
    `node scripts/pool-scheduler.mjs gc [--node-name <node>] --dry-run` first), extended through

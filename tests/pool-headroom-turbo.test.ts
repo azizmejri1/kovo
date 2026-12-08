@@ -208,19 +208,19 @@ describe('(d) cross-headless retry ladder', () => {
     assert.deepEqual(
       helpers.retryPlacementLadder({ node: 'kovo-worker-1', pool: 'auto', registry }),
       [
-        { pool: 'remote', nodes: ['kovo-worker-2'] },
+        { pool: 'remote', nodes: ['kovo-worker-2', 'kovo-worker-3'] },
         { pool: 'local', nodes: ['local'] },
       ],
     )
     assert.deepEqual(helpers.retryPlacementLadder({ node: 'kovo-worker-2', registry }), [
-      { pool: 'remote', nodes: ['kovo-worker-1'] },
+      { pool: 'remote', nodes: ['kovo-worker-1', 'kovo-worker-3'] },
       { pool: 'local', nodes: ['local'] },
     ])
   })
 
   it('a local failure retries on every headless node first; pinned pools stay pinned', () => {
     assert.deepEqual(helpers.retryPlacementLadder({ node: 'local', pool: 'auto', registry }), [
-      { pool: 'remote', nodes: ['kovo-worker-1', 'kovo-worker-2'] },
+      { pool: 'remote', nodes: ['kovo-worker-1', 'kovo-worker-2', 'kovo-worker-3'] },
       { pool: 'local', nodes: ['local'] },
     ])
     assert.deepEqual(
@@ -229,12 +229,12 @@ describe('(d) cross-headless retry ladder', () => {
     )
     assert.deepEqual(
       helpers.retryPlacementLadder({ node: 'kovo-worker-1', pool: 'remote', registry }),
-      [{ pool: 'remote', nodes: ['kovo-worker-2'] }],
+      [{ pool: 'remote', nodes: ['kovo-worker-2', 'kovo-worker-3'] }],
     )
   })
 
   it('a pool with a single headless node retries it before falling back to local', () => {
-    const solo = registry.filter((n: AnyNode) => n.name !== 'kovo-worker-2')
+    const solo = registry.filter((n: AnyNode) => n.local || n.name === 'kovo-worker-1')
     assert.deepEqual(
       helpers.retryPlacementLadder({ node: 'local', pool: 'auto', registry: solo }),
       [

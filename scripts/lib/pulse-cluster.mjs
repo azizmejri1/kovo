@@ -10,7 +10,6 @@
  *    `pool-events.jsonl` (scripts/lib/pool-events.mjs), checked against the warm-farm topology resolved by
  *    the ONE canonical loader (scripts/lib/warm-farm-topology.mjs `loadWarmFarmTopology`: env override,
  *    `nodes.<n>.apps` + `appToNode`, DEFAULT_TOPOLOGY fallback, fail-closed validation), plus ACTION alerts.
- *    Until that module is present in the tree the report says `warm-farm topology: module_unavailable`.
  *
  * Read-only apart from pool-leases' own expired-lease pruning. Never probes nodes over SSH.
  *
@@ -22,7 +21,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import { loadPoolConfig } from '../pool-scheduler.mjs'
 import { leasesDisabled, readLeaseSnapshot } from './pool-leases.mjs'
 import {
@@ -32,6 +31,7 @@ import {
   formatPoolTop,
   readPoolEvents,
 } from './pool-events.mjs'
+import * as warmFarmTopology from './warm-farm-topology.mjs'
 
 /** Local processes that prove the room is working (incl. remote-only jobs driven from this host). */
 export const LIVENESS_PROC_RE = new RegExp(
@@ -146,27 +146,12 @@ export function computeLeaseLiveness({ stateDir, nowMs, procJobs = 0, poolLeases
   return out
 }
 
-const TOPOLOGY_MODULE_PATH = fileURLToPath(new URL('./warm-farm-topology.mjs', import.meta.url))
-
-/** The canonical topology module, or null while it is absent from the tree (never another loader). */
-async function importTopologyModule() {
-  try {
-    return await import(pathToFileURL(TOPOLOGY_MODULE_PATH).href)
-  } catch (e) {
-    const missing = e?.code === 'ERR_MODULE_NOT_FOUND'
-    if (missing && String(e.message).startsWith(`Cannot find module '${TOPOLOGY_MODULE_PATH}'`))
-      return null
-    throw e
-  }
-}
-const topologyModule = await importTopologyModule()
-
 /**
- * `{ topology, error? }` through the canonical `loadWarmFarmTopology({ env })`. A malformed topology file
- * (`TopologyError`) or an absent module degrades to `topology: null` + an error code the pulse prints.
+ * `{ topology, error? }` through the canonical `loadWarmFarmTopology({ env })` (`mod` is injectable for
+ * tests). A malformed topology file (`TopologyError`) degrades to `topology: null` + `error: 'invalid'`,
+ * which the pulse prints; any other loader error propagates.
  */
-export function resolveClusterTopology(mod, env) {
-  if (!mod) return { topology: null, error: 'module_unavailable' }
+export function resolveClusterTopology(env, mod = warmFarmTopology) {
   try {
     return { topology: mod.loadWarmFarmTopology({ env }) }
   } catch (e) {
@@ -282,7 +267,7 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
   } catch (e) {
     report.errors.push(`pool events: ${e?.code ?? e?.name ?? 'Error'}`)
   }
-  const { topology, error: topologyError } = resolveClusterTopology(topologyModule, scoped)
+  const { topology, error: topologyError } = resolveClusterTopology(scoped)
   if (topologyError) report.errors.push(`warm-farm topology: ${topologyError}`)
   const skew = computeClusterSkew({ nodes, leases, events: journal.events, now: nowMs })
   return Object.assign(report, {
