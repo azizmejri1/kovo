@@ -179,6 +179,13 @@ describe('merge-batch speculative train', () => {
 })
 
 describe('merge-batch landing guards (red main, build reuse, pool leases)', () => {
+  /** These cases re-gate the same tip on purpose: force fresh runs past the tree-SHA gate cache. */
+  function bypassGateCache(t: TestContext) {
+    const prev = process.env.KOVO_GATE_CACHE_BYPASS
+    process.env.KOVO_GATE_CACHE_BYPASS = '1'
+    t.after(() => { if (prev === undefined) delete process.env.KOVO_GATE_CACHE_BYPASS; else process.env.KOVO_GATE_CACHE_BYPASS = prev })
+  }
+
   test('main-red.lock written mid-gate blocks the landing; main and the lock stay put', async (t) => {
     const env = setup(t, { b1: { 'b1.txt': '1' }, b2: { 'b2.txt': '2' } })
     const before = env.git('rev-parse', 'main')
@@ -282,6 +289,7 @@ describe('merge-batch landing guards (red main, build reuse, pool leases)', () =
   }
 
   test('local gate shares build/ only when stamped with the base SHA and no UI/SSR input changed', async (t) => {
+    bypassGateCache(t)
     const env = setup(t, { srv: { 'scripts/x.mjs': 'x' }, ui: { 'src/components/x.tsx': 'x' } })
     const base = env.git('rev-parse', 'main')
     assert.equal(await localGateSawBuildLink(env, env.git('rev-parse', 'srv'), base), true)
@@ -303,6 +311,7 @@ describe('merge-batch landing guards (red main, build reuse, pool leases)', () =
   }
 
   test('merge-gate pool lease is released after a remote gate and after a local fallback', async (t) => {
+    bypassGateCache(t)
     const env = setup(t, { b1: { 'b1.txt': '1' } })
     const baseSha = env.git('rev-parse', 'main')
     const tipSha = env.git('rev-parse', 'b1')
