@@ -5,10 +5,7 @@
 import { classifyNextActionResponse, decodeNextFlightPayload } from '../../core/http/next-flight.ts'
 import { hasPublicAccessVeto, isHttp2xx, isObjectIdKey, isSubstantiveSuccess } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
-import {
-  assessMintedCapabilityEscalation, assessOwnerExclusiveCanaryRead, isStrictAuthzDenial, type CausalArm,
-  type CausalOutcome,
-} from '../support/capability-lattice.ts'
+import { assessMintedCapabilityEscalation, isStrictAuthzDenial, type CausalArm } from '../support/capability-lattice.ts'
 import { nonCredHeadersMatch } from '../support/request-credentials.ts'
 import { foldOutcome, foldStatus, outcomeIsAuthDenial, outcomeIsOk, outcomeIsRedirect } from '../support/typed-outcome.ts'
 import { collectSubjectIds, credKey, requestTokens, samePathAndQuery } from './intra-tenant-rbac-helpers.ts'
@@ -29,12 +26,11 @@ export type DynamicSiblingDenialPremise = DynamicBase & {
   readonly probeEffectRank: DynamicEffectRank; readonly entityId?: string; readonly actorSubject?: string
   readonly routeModuleId?: string; readonly sharedScopeIds?: readonly string[]
 }
-/** C32 Tier 3: premise-free causal escalation; the host-attested causal chain itself is the role premise. */
-export type CausalEscalationPremise = DynamicBase & { readonly kind: 'causal_escalation' } & (
-  | { readonly mode: 'minted_capability_escalation'; readonly privGId: string; readonly memberBaseId: string
-      readonly uBId: string; readonly uAId: string }
-  | { readonly mode: 'owner_exclusive_canary_read'; readonly ownerSeedId: string; readonly ownerReadId: string
-      readonly memberDeniedId: string; readonly memberAliveId: string; readonly canary: string })
+/** C32 Tier 3A: premise-free causal escalation; the host-attested causal chain itself is the role premise. */
+export type CausalEscalationPremise = DynamicBase & {
+  readonly kind: 'causal_escalation'; readonly mode: 'minted_capability_escalation'; readonly privGId: string
+  readonly memberBaseId: string; readonly uBId: string; readonly uAId: string
+}
 export type DynamicRolePremise = ServerPageGatePremise | DynamicSiblingDenialPremise | CausalEscalationPremise
 export const isDynamicRolePremise = (p: { readonly kind: string }): p is DynamicRolePremise =>
   p.kind === 'server_page_gate' || p.kind === 'dynamic_sibling_denial' || p.kind === 'causal_escalation'
@@ -460,8 +456,9 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
 }
 export const isDynamicDeleteProbe = (p: { readonly kind: string; readonly probeEffectRank?: number }, pf: FactExchange): boolean =>
   p.kind === 'dynamic_sibling_denial' ? p.probeEffectRank === 2 : p.kind === 'server_page_gate' && (p.probeEffectRank === 2 || pf.method === 'DELETE')
-/** Tier 3: resolve host transcript ids to graph arms; the capability lattice owns the causal verdict. */
+/** Tier 3A: resolve host transcript ids to graph arms; the capability lattice owns the causal verdict (other modes fail closed). */
 function validateCausalEscalation(p: CausalEscalationPremise, ctx: DynamicPremiseContext): DynamicCheckResult {
+  if (p.mode !== 'minted_capability_escalation') return no('invalid_causal_escalation_mode', 'unsupported causal_escalation mode')
   const byFact = new Map<string, Ex>()
   for (const ex of ctx.transcript) byFact.set(oracleFactId(ex), ex)
   const arm = (f: FactExchange): CausalArm => {
@@ -473,22 +470,10 @@ function validateCausalEscalation(p: CausalEscalationPremise, ctx: DynamicPremis
     const e = getTx(tx, id, ctx.probe.exchangeId)
     return e ? arm(e.fact) : null
   }
-  const base = { graph: ctx.graph, tenant: ctx.tenant, pf: arm(ctx.pf), arm }
-  let r: CausalOutcome
-  if (p.mode === 'minted_capability_escalation') {
-    const [privG, memberBase, uB, uA] = [p.privGId, p.memberBaseId, p.uBId, p.uAId].map(pick)
-    if (!privG || !memberBase || !uB || !uA) return no('causal_witness_not_found', 'privG, memberBase, uB and uA required')
-    r = assessMintedCapabilityEscalation({ ...base, privG, memberBase, uB, uA, grantsRole: ctx.below })
-  } else if (p.mode === 'owner_exclusive_canary_read') {
-    const [ownerSeed, ownerRead, memberDenied] = [p.ownerSeedId, p.ownerReadId, p.memberDeniedId].map(pick)
-    if (!ownerSeed || !ownerRead || !memberDenied) return no('causal_witness_not_found', 'ownerSeed, ownerRead and memberDenied required')
-    const alive = resolveAlive(tx, p.memberAliveId, memberDenied.fact, ctx)
-    if (!alive || extractPrincipalSelfIds(alive.fact.responseJson).size !== 1) {
-      return no('denial_witness_session_unproven', 'post-denial principal-shaped ID-free memberAlive 2xx required')
-    }
-    const canary = typeof p.canary === 'string' ? p.canary : ''
-    r = assessOwnerExclusiveCanaryRead({ ...base, ownerSeed, ownerRead, memberDenied, canary, memberAlive: alive.fact })
-  } else return no('invalid_causal_escalation_mode', 'unsupported causal_escalation mode')
+  const [privG, memberBase, uB, uA] = [p.privGId, p.memberBaseId, p.uBId, p.uAId].map(pick)
+  if (!privG || !memberBase || !uB || !uA) return no('causal_witness_not_found', 'privG, memberBase, uB and uA required')
+  const r = assessMintedCapabilityEscalation({ graph: ctx.graph, tenant: ctx.tenant, pf: arm(ctx.pf), arm, privG, memberBase, uB, uA,
+    grantsRole: ctx.below })
   if (!r.ok) return no(r.rejectedBy, `${p.mode} rejected at ${r.failedStage}`)
   const id = r.anonControlFactId && byFact.get(r.anonControlFactId)?.exchangeId
   return id ? { ok: true, anonControlId: id } : OK

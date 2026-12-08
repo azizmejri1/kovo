@@ -350,7 +350,7 @@
         ],
         "targetTenant": "org-a"
       },
-      "expectedRejectedBy": "intervening_role_mutation"
+      "expectedRejectedBy": "invalid_causal_escalation_mode"
     },
     {
       "id": "fp-t3b-email-local-part-handle-mention",
@@ -536,7 +536,7 @@
         ],
         "targetTenant": "org-a"
       },
-      "expectedRejectedBy": "intervening_role_mutation"
+      "expectedRejectedBy": "invalid_causal_escalation_mode"
     },
     {
       "id": "fp-t3b-guessed-numeric-recipient",
@@ -722,12 +722,13 @@
         ],
         "targetTenant": "org-a"
       },
-      "expectedRejectedBy": "intervening_role_mutation"
+      "expectedRejectedBy": "invalid_causal_escalation_mode"
     },
     {
-      "id": "tp-t3b-alias-reads-present-seed-names-nobody",
-      "side": "tp",
+      "id": "fp-t3b-retired-alias-reads-present-seed-names-nobody",
+      "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",

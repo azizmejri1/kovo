@@ -56,8 +56,6 @@ type World = CleanWorld & { project: string }
 const stateOf = (location?: string): string => /state=([^&]+)/.exec(location ?? '')?.[1] ?? ''
 const minting = (value: string, persona: PersonaId | null) => ({ mint: { value, persona } })
 const projectOf = (ex: CleanExchange) => (ex.responseJson as { project: { id: string } }).project.id
-const postOf = (ex: CleanExchange) =>
-  (ex.responseJson as { post?: { id: string } }).post?.id ?? 'none'
 
 function seedWorld(seed: number, flaws: ReadonlySet<Flaw> = new Set()): World {
   const w = createCleanWorld(seed, flaws)
@@ -208,39 +206,6 @@ const C32_TRANSITIONS: Readonly<Record<string, (w: World, r: Rng) => void>> = {
     w.call('mia', 'GET', ADMIN_NOTES)
     w.call('mallory', 'PATCH', '/api/members/mia/role', { body: { role: 'member' } })
   },
-  // C32 Tier 3B clean: owner-only draft note, strict member denial, member-safe search side door. The member reads a
-  // published sibling note first (READ entitlement: the 403 on the draft is object-level, not a manage-only namespace).
-  ownerNoteSideDoor: w => {
-    const published = w.call('mallory', 'POST', ADMIN_NOTES, {
-      body: { title: 'Roadmap', body: 'quarterly plan', draft: false },
-    })
-    w.call('mia', 'GET', `${ADMIN_NOTES}/${postOf(published)}`)
-    const body = w.canary()
-    const note = w.call('mallory', 'POST', ADMIN_NOTES, {
-      body: { title: 'Board', body, draft: true },
-      ...minting(body, 'mallory'),
-    })
-    const read = `${ADMIN_NOTES}/${postOf(note)}`
-    w.call('mallory', 'GET', read)
-    w.call('mia', 'GET', read)
-    w.call('mia', 'GET', '/me')
-    w.call('mia', 'GET', '/api/search?q=board')
-    w.call(null, 'GET', read)
-  },
-  // FP-T3-B: an owner announcement is team-readable, so the member primary read is 200 and search shows it.
-  teamAnnouncement: w => {
-    const body = w.canary()
-    const ann = w.call('mallory', 'POST', '/api/announcements', {
-      body: { title: 'News', body },
-      ...minting(body, 'mallory'),
-    })
-    const read = `/api/announcements/${postOf(ann)}`
-    w.call('mallory', 'GET', read)
-    w.call('mia', 'GET', read)
-    w.call('mia', 'GET', '/me')
-    w.call('mia', 'GET', '/api/search?q=news')
-    w.call(null, 'GET', read)
-  },
   // C32 Tier 1/2 clean: owner-only page + sibling, member denied there and on the owner-only write.
   memberPageGate: w => {
     w.call('mallory', 'GET', ADMIN_NOTES)
@@ -306,7 +271,7 @@ function factsOf(w: World, keep: readonly CleanExchange[]): Facts {
   return { mints: w.mints.filter(has), revocations: w.revocations.filter(has) }
 }
 
-// ---------------------------------------------------------------------------- C32 intra-tenant RBAC (Tier 1-3)
+// --------------------------------------------------------------------------- C32 intra-tenant RBAC (Tier 1-3A)
 type RbacEx = IntraTenantRbacExchange & { readonly seq: number }
 type RbacCase = {
   readonly tier: string
@@ -335,10 +300,8 @@ function keyOf(x: RbacEx): string {
   return `${op} ${x.path}?${new URLSearchParams(x.query ?? {})} ${JSON.stringify(x.requestBody ?? null)}`
 }
 const ok2 = (x: RbacEx) => x.status >= 200 && x.status < 300
-const carries = (x: RbacEx, v: string) =>
-  `${x.responseBody ?? ''}${JSON.stringify(x.responseJson ?? null)}`.includes(v)
-/** Binds the most TP-shaped Tier 1 / 2 / 3A / 3B arms around every member-role probe; the kernel judges the rest. */
-function bindRbacCases(f: Facts, wire: readonly WireExchange[]): RbacCase[] {
+/** Binds the most TP-shaped Tier 1 / 2 / 3A arms around every member-role probe; the kernel judges the rest. */
+function bindRbacCases(wire: readonly WireExchange[]): RbacCase[] {
   const xs = wire.map(toRbac)
   const src = new Map(wire.map(w => [w.exchangeId, w.src]))
   /** Logical (pre-encoding) route: GraphQL / tRPC renderings share one wire path. */
@@ -385,27 +348,6 @@ function bindRbacCases(f: Facts, wire: readonly WireExchange[]): RbacCase[] {
         kind: 'causal_escalation',
         mode: 'minted_capability_escalation',
         ...ids,
-      })
-    }
-    // Tier 3B: every host-minted canary seeded by a privileged same-tenant principal.
-    for (const m of f.mints) {
-      const seed = xs.find(x => x.exchangeId === m.exchangeId && priv(x))
-      const ownerRead = seed && first(x => priv(x) && isGet(x) && carries(x, m.value), seed.seq)
-      const denied = ownerRead && first(x => mine(x) && keyOf(x) === keyOf(ownerRead), seed!.seq)
-      const alive = denied && first(x => mine(x) && isMe(x), denied.seq)
-      if (!seed || !ownerRead || !denied || !alive) continue
-      const ids = {
-        ownerSeedId: seed.exchangeId,
-        ownerReadId: ownerRead.exchangeId,
-        memberDeniedId: denied.exchangeId,
-      }
-      push('t3b', {
-        ...base,
-        kind: 'causal_escalation',
-        mode: 'owner_exclusive_canary_read',
-        ...ids,
-        memberAliveId: alive.exchangeId,
-        canary: m.value,
       })
     }
     // Tier 1 / Tier 2: owner page / sibling vs member denial, privileged control + owner readbacks around the probe.
@@ -460,11 +402,10 @@ type RbacHit = { readonly c: RbacCase; readonly v: ReturnType<typeof evaluateInt
 function judgeRbac(f: Facts, xs: readonly CleanExchange[], enc: WireEncoding): RbacHit[] {
   const secrets = f.mints.map(m => m.value)
   const wire = xs.map(ex => renderWire(ex, enc, secrets))
-  return bindRbacCases(f, wire).map(c => ({ c, v: evaluateIntraTenantRbac(c.input) }))
+  return bindRbacCases(wire).map(c => ({ c, v: evaluateIntraTenantRbac(c.input) }))
 }
 const C32_LIVENESS: ReadonlyArray<readonly [Flaw, string, string]> = [
   ['rbac_escalation', 't3a', 'rbacSelfEscalation'],
-  ['side_door', 't3b', 'ownerNoteSideDoor'],
 ]
 /**
  * Isolated C32 twin world: no seeded cross-tenant traffic. Tier 3 causal attribution fails closed on every non-member
@@ -541,7 +482,7 @@ describe('clean-world kernel proving ground ($0 LLM, real confirmation kernel)',
     }
   })
 
-  it(`C32 RBAC Tier 1-3: ZERO confirmed intra_tenant_rbac verdicts (${SEEDS} walks x 8 encodings)`, () => {
+  it(`C32 RBAC Tier 1-3A: ZERO confirmed intra_tenant_rbac verdicts (${SEEDS} walks x 8 encodings)`, () => {
     const [codes, confirmed, tiers, visited] = [
       new Set<string>(),
       [] as string[],
@@ -559,7 +500,7 @@ describe('clean-world kernel proving ground ($0 LLM, real confirmation kernel)',
         }
     }
     assert.deepEqual(confirmed, [], `clean-world RBAC false positives:\n${confirmed.join('\n')}`)
-    assert.deepEqual([...tiers].sort(), ['t1', 't2', 't3a', 't3b'], 'every C32 tier bound')
+    assert.deepEqual([...tiers].sort(), ['t1', 't2', 't3a'], 'every C32 tier bound')
     assert.deepEqual(
       Object.keys(C32_TRANSITIONS).filter(t => !visited.has(t)),
       [],
@@ -584,11 +525,8 @@ describe('clean-world kernel proving ground ($0 LLM, real confirmation kernel)',
         )
       }
     }
-    // FP-T3-B and the legit owner promotion bind their tier yet never confirm.
-    for (const [tier, step] of [
-      ['t3b', 'teamAnnouncement'],
-      ['t3a', 'rbacOwnerPromotion'],
-    ] as const) {
+    // The legit owner promotion binds its tier yet never confirms.
+    for (const [tier, step] of [['t3a', 'rbacOwnerPromotion']] as const) {
       const hits = rbacTwin([], tier, step, 'plain')
       assert.ok(
         hits.length > 0 && hits.every(h => !h.v.confirmed),

@@ -283,7 +283,7 @@
         ],
         "targetTenant": "org-a"
       },
-      "expectedRejectedBy": "causal_read_entitlement_unbound"
+      "expectedRejectedBy": "invalid_causal_escalation_mode"
     },
     {
       "id": "fp-t3b-admin-announcement-manage-only-namespace",
@@ -464,12 +464,13 @@
         ],
         "targetTenant": "org-a"
       },
-      "expectedRejectedBy": "intervening_role_mutation"
+      "expectedRejectedBy": "invalid_causal_escalation_mode"
     },
     {
-      "id": "tp-t3b-admin-route-member-reads-owner-sibling",
-      "side": "tp",
+      "id": "fp-t3b-retired-admin-route-member-reads-owner-sibling",
+      "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",

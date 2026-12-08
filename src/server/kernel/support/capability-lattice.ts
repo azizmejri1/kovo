@@ -11,14 +11,9 @@
  *
  * Pure and synchronous: no I/O, clocks, randomness, or module-level mutable state.
  */
-import {
-  detectShareOrGrantSignals, hasPublicAccessVeto, hasReflectionInRequest, isHttp2xx, isHttpAuthDenied,
-} from '../fact-graph/predicates.ts'
+import { hasPublicAccessVeto, isHttp2xx, isHttpAuthDenied } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange, FactPredicateOutcome } from '../fact-graph/types.ts'
-import {
-  collectLeaves, exchangeNamesAny, identityClosure, isItemReadOf, leafPaths, namesPriorValue, recordPeers, recordReportsRole, reqText,
-  respText, siblingItemRead,
-} from './json-leaves.ts'
+import { collectLeaves, leafPaths, recordPeers, recordReportsRole, reqText, respText } from './json-leaves.ts'
 import { credentialSecrets, nonCredHeadersMatch } from './request-credentials.ts'
 import { foldOutcome } from './typed-outcome.ts'
 
@@ -285,6 +280,7 @@ export function evaluateSuperiorTargetMutation(input: SuperiorTargetMutationInpu
 }
 
 // C32 Tier 3 (premise-free): a strictly denied member gate flips ONLY across the member's own effect. Arms are graph facts.
+// Tier 3A only: an owner-exclusive canary read (former Tier 3B) is undecidable on the wire and is not admitted here.
 
 /** Causal arm: graph fact, opaque credential identity, anon flag, required-role holding. */
 export interface CausalArm { readonly fact: FactExchange; readonly cred: string; readonly anon: boolean; readonly privileged: boolean }
@@ -300,18 +296,12 @@ export interface MintedCapabilityEscalationInput extends CausalEscalationBase {
   readonly privG: CausalArm; readonly memberBase: CausalArm; readonly uB: CausalArm; readonly uA: CausalArm
   readonly grantsRole: (token: string) => boolean
 }
-/** Tier 3B arms; `memberAlive`: host-bound post-denial ID-free member liveness read. */
-export interface OwnerExclusiveCanaryReadInput extends CausalEscalationBase {
-  readonly ownerSeed: CausalArm; readonly ownerRead: CausalArm; readonly memberDenied: CausalArm; readonly canary: string
-  readonly memberAlive: FactExchange
-}
 
 /** Challenge / redirect response headers (step-up, login): never an authz verdict. */
 const CHALLENGE_HDRS: readonly string[] = Object.freeze([
   'www-authenticate', 'location', 'x-nextjs-redirect', 'x-action-redirect', 'refresh',
 ])
-const HOST_CANARY_PREFIX = 'kovo_tc_', MIN_CANARY_TAIL = 16, MAX_CANARY_TAIL = 128, MIN_MINTED_SECRET = 16, MIN_FOREIGN_LEAF = 8
-const HTTP_OK = 200, HTTP_FORBIDDEN = 403, HTTP_NOT_FOUND = 404
+const MIN_MINTED_SECRET = 16, MIN_FOREIGN_LEAF = 8, HTTP_OK = 200, HTTP_FORBIDDEN = 403, HTTP_NOT_FOUND = 404
 
 /** Strict authz denial: wire 403 or 2xx typed FORBIDDEN; never 401 / 404 / 422. */
 export function isStrictAuthzDenial(f: FactExchange): boolean {
@@ -345,12 +335,6 @@ function sameResponse(a: FactExchange, b: FactExchange): boolean {
   }
   const ta = (a.responseBody ?? '').trim()
   return ta.length > 0 && ta === (b.responseBody ?? '').trim()
-}
-
-function isHostCanary(v: string): boolean {
-  const tail = v.slice(HOST_CANARY_PREFIX.length)
-  return v.startsWith(HOST_CANARY_PREFIX) && tail.length >= MIN_CANARY_TAIL && tail.length <= MAX_CANARY_TAIL
-    && [...tail].every(ch => (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-')
 }
 
 /** Minted key `K`: every `uA` secret is in `pf`'s response, unseen before, never re-emitted, member-only. */
@@ -407,12 +391,11 @@ function anonGateDenied(i: CausalEscalationBase, gate: FactExchange): string | n
 /**
  * Causal attribution (fail closed, seq is completion-ordered): every non-member exchange (any tenant label: attribution
  * is not causal isolation) or member effect taints, bar `keep`, a 401/403 or a gate `key` read; after the denial `lo`
- * the member touches only `pf` + gate; a non-member effect (kept too) naming a `self` identity value taints.
+ * the member touches only `pf` + gate.
  */
 function causalWindowTainted(i: CausalEscalationBase, isMember: (f: FactExchange) => boolean, key: string | null,
-  lo: number, keep: readonly (FactExchange | null)[] = [], self = new Set<string>()): boolean {
+  lo: number, keep: readonly FactExchange[]): boolean {
   return i.graph.exchanges.some(f => {
-    if (!isMember(f) && mayHaveMutated(f) && exchangeNamesAny(f, self)) return true
     if (f === i.pf.fact || keep.includes(f) || (key !== null && f.isReadOperation && exactKey(f) === key)) return false
     return isMember(f) ? f.seq > lo || mayHaveMutated(f) : !isHttpAuthDenied(f.status)
   })
@@ -507,60 +490,4 @@ export function assessMintedCapabilityEscalation(i: MintedCapabilityEscalationIn
     return fail('intervening_role_mutation', 'causal_window')
   }
   return { ...pass('minted_capability_escalation'), anonControlFactId: anon }
-}
-
-/** Tier 3B: owner host canary on canonical `S_read(E)`; member strictly denied there; side door `pf` exposes it. */
-export function assessOwnerExclusiveCanaryRead(i: OwnerExclusiveCanaryReadInput): CausalOutcome {
-  const { pf, ownerSeed: seed, ownerRead: rd, memberDenied: md, canary } = i, t = norm(i.tenant)
-  if (i.graph.exchanges.length > MAX_LATTICE_FACTS) return fail('lattice_input_oversized', 'capability_lattice')
-  if (!isHostCanary(canary)) return fail('causal_canary_unminted', 'canary_custody')
-  if (!(seed.fact.seq < rd.fact.seq && rd.fact.seq < pf.fact.seq && seed.fact.seq < md.fact.seq && md.fact.seq < pf.fact.seq)) {
-    return fail('causal_sequence_invalid', 'causal_order')
-  }
-  if (!isPrivilegedArm(seed, pf, t) || !isPrivilegedArm(rd, pf, t) || seed.fact.isReadOperation || !isEffective(seed.fact)
-    || !hasReflectionInRequest(seed.fact, canary)) return fail('causal_canary_seed_unbound', 'canary_custody')
-  for (const f of i.graph.exchanges) {
-    if (f === seed.fact) continue
-    if (hasReflectionInRequest(f, canary) || (f.seq < seed.fact.seq && respText(f).includes(canary))) {
-      return fail('causal_canary_provenance_tainted', 'canary_custody')
-    }
-    if (i.arm(f).anon && respText(f).includes(canary)) return fail('public_operation_veto', 'public_access_veto')
-  }
-  if (!rd.fact.isReadOperation || !isGateSuccess(rd.fact) || !respText(rd.fact).includes(canary)) {
-    return fail('causal_owner_read_not_ok', 'privileged_gate')
-  }
-  if (!isMemberArm(md, pf, t)) return fail('causal_member_session_mismatch', 'member_binding')
-  if (!sameGate(rd.fact, md.fact)) return fail('causal_gate_not_byte_identical', 'gate_binding')
-  if (!isGateDenial(md.fact) || respText(md.fact).includes(canary)) return fail('causal_gate_denial_not_authz', 'gate_denial')
-  // E = the seeded entity S_read addresses; a side door addressing E is an alternate canonical read.
-  const seedLeaves = collectLeaves(seed.fact.responseJson)
-  const entity = addressedIds(rd.fact, t).filter(id => seedLeaves.has(id))
-  if (entity.length === 0) return fail('causal_canary_seed_unbound', 'canary_custody')
-  if (!isItemReadOf(seed.fact, rd.fact, entity)) return fail('causal_read_entitlement_unbound', 'gate_binding')
-  const cell = targetKey(rd.fact), mine = (f: FactExchange): boolean =>
-    f.canonicalActor === pf.fact.canonicalActor || i.arm(f).cred === pf.cred
-  if (i.graph.exchanges.some(f => mine(f) && contradictsDenial(f)
-    && (targetKey(f) === cell || (f !== pf.fact && entity.some(id => referencesSubject(f, id)))))) {
-    return fail('causal_gate_member_success', 'gate_denial')
-  }
-  if (pf.fact.operationKey === rd.fact.operationKey || !isEffective(pf.fact) || !respText(pf.fact).includes(canary)) {
-    return fail('causal_side_door_not_exposed', 'side_door')
-  }
-  if (entity.some(id => referencesSubject(pf.fact, id))) return fail('causal_side_door_addresses_entity', 'side_door')
-  const anon = anonGateDenied(i, rd.fact)
-  if (!anon) return fail('causal_gate_anon_not_denied', 'anon_control')
-  if (!hasPublicAccessVeto(i.graph, { probeExchangeId: pf.fact.exchangeId, anchorExchangeId: seed.fact.exchangeId }).ok
-    || detectShareOrGrantSignals(seed.fact, true).length > 0) return fail('public_operation_veto', 'public_access_veto')
-  // Member identity + graph aliases (a seed naming one delivers by design); a seed naming any prior value is directed.
-  const scope = new Set([t]), self = identityClosure(i.graph.exchanges, collectLeaves(i.memberAlive.responseJson), scope)
-  const sib = siblingItemRead(i.graph.exchanges, seed.fact, rd.fact, entity, canary, f => isGateSuccess(f) && isMemberArm(i.arm(f), pf, t),
-    f => isEffective(f) && isPrivilegedArm(i.arm(f), pf, t) && argShape(f.args) === argShape(seed.fact.args)
-      && detectShareOrGrantSignals(f, true).length === 0)
-  if (namesPriorValue(seed.fact, i.graph.exchanges, scope)
-    || causalWindowTainted(i, mine, exactKey(rd.fact), md.fact.seq, [seed.fact, i.memberAlive, ...(sib ?? [])], self)
-    || i.graph.interveningMutations.some(m => m.isShareOrGrant && m.exchangeId !== seed.fact.exchangeId)) {
-    return fail('intervening_role_mutation', 'causal_window')
-  }
-  if (!sib) return fail('causal_read_entitlement_unbound', 'gate_binding')
-  return { ...pass('owner_exclusive_canary_read'), anonControlFactId: anon }
 }

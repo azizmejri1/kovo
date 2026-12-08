@@ -149,7 +149,6 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   canary_custody_taint: I,
   mutation_canary_provenance_tainted: I,
   readback_marker_provenance_tainted: I,
-  causal_canary_provenance_tainted: I,
   minted_credential_provenance_unbound: I,
   lattice_input_oversized: I,
   anon_wire_provenance_missing: I,

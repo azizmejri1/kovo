@@ -1,9 +1,10 @@
 /**
  * C32-W1-K2 (@kernel): Tier 3 premise-free causal escalation for `intra_tenant_rbac_bfla`.
  *   - 3A `minted_capability_escalation`: privG < memberBase < uB < pf < uA on one byte-identical gate G.
- *   - 3B `owner_exclusive_canary_read`: owner-seeded host canary, strict member denial on S_read(E), side-door pf.
+ *   - 3B `owner_exclusive_canary_read` is RETIRED: undecidable at the wire boundary without an open-ended
+ *     alias/group/header deny-list, so any non-3A causal mode rejects fail-closed (`invalid_causal_escalation_mode`).
  * Every confirming chain is paired with its clean twin (one invariant flipped) that MUST fail closed, plus the
- * eleven R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`).
+ * eleven R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`; former 3B pins reject fail-closed).
  */
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -26,7 +27,6 @@ const CORPUS_DIR = join(REPO_ROOT, 'tests', 'parity', 'corpus')
 const ORIGIN = 'http://127.0.0.1'
 const OWNER_HDR = { cookie: 'sid=c32k2-owner' }
 const MEMBER_HDR = { cookie: 'sid=c32k2-member' }
-const CANARY = 'kovo_tc_c32k2causal0a1b2c3d4e5f6071'
 const MINTED_KEY = 'kak_c32k2minted0a1b2c3d4e5f60718293'
 const BILLING = {
   orgId: 'org-a',
@@ -36,12 +36,6 @@ const BILLING = {
 }
 
 type Req = Pick<Ex, 'exchangeId' | 'seq' | 'method' | 'path' | 'status'>
-const MEMBER_ARM = {
-  actorPersona: 'org-a:member',
-  actorTenant: 'org-a',
-  actorRole: 'member',
-  requestHeaders: MEMBER_HDR,
-} as const
 const member = (o: Partial<Ex> & Req): Ex => ({
   origin: ORIGIN,
   actorPersona: 'org-a:member',
@@ -60,8 +54,6 @@ const opKeyOf = (x: Ex): string =>
 type Arms = Record<string, Ex>
 interface Scenario {
   readonly patch?: (arms: Arms) => void
-  /** Runs after the Tier 3B READ-entitlement witness is derived from the patched arms. */
-  readonly post?: (arms: Arms) => void
   readonly extra?: readonly Ex[]
   readonly premise?: Partial<CausalEscalationPremise>
 }
@@ -192,121 +184,6 @@ function scenarioAKey(s: Scenario = {}): IntraTenantRbacInput {
   })
 }
 
-/** Tier 3B clean chain: owner-only note leaked to the member by a search side door. */
-/** Tier 3B READ-entitlement witness ids: the owner's twin item `E'` and the member's read of it. */
-const TWIN_ID = 'note_c32k2twin'
-const TWIN_NOTE = { note: { id: TWIN_ID, title: 'Q3 roadmap' } }
-/** Twin request value: same JSON / form / query shape as the seed's, every scalar swapped for a fresh word. */
-const twinValue = (v: unknown, k = 'v'): unknown =>
-  Array.isArray(v)
-    ? v.map(x => twinValue(x, k))
-    : v && typeof v === 'object'
-      ? Object.fromEntries(Object.entries(v).map(([kk, x]) => [kk, twinValue(x, kk)]))
-      : typeof v === 'number'
-        ? v
-        : `twin ${k.replace(/[^a-z]/gi, '')}`
-const twinForm = (raw: string): string =>
-  raw
-    .split('&')
-    .map(p => `${p.split('=')[0]}=twin+value`)
-    .join('&')
-/** Owner twin `E'` (the seed's shape) on the seed op before the seed; the member reads `E'` on the S_read route. */
-function syncTwin(a: Arms): void {
-  const seed = a.ownerSeed!
-  const read = a.ownerRead!.path
-  const twinRead = `${read.slice(0, read.lastIndexOf('/'))}/${TWIN_ID}`
-  const [seedPath, query] = seed.path.split('?')
-  const body = seed.requestBody
-  a.ownerTwin = owner({
-    exchangeId: 'ownerTwin',
-    seq: 6,
-    method: seed.method,
-    path: seed.method === 'PUT' ? twinRead : query ? `${seedPath}?${twinForm(query)}` : seedPath!,
-    requestBody: typeof body === 'string' ? twinForm(body) : twinValue(body),
-    requestHeaders: seed.requestHeaders,
-    status: 201,
-    responseJson: TWIN_NOTE,
-  })
-  a.memberSibling = member({
-    exchangeId: 'memberSibling',
-    seq: 8,
-    method: 'GET',
-    path: twinRead,
-    status: 200,
-    responseJson: TWIN_NOTE,
-  })
-}
-
-function scenarioB(s: Scenario = {}): IntraTenantRbacInput {
-  const read = { method: 'GET', path: '/api/admin/notes/note_c32k2' } as const
-  const arms: Arms = {
-    ownerSeed: owner({
-      exchangeId: 'ownerSeed',
-      seq: 10,
-      method: 'POST',
-      path: '/api/admin/notes',
-      requestBody: { title: 'Q4 board', body: CANARY },
-      status: 201,
-      responseJson: { note: { id: 'note_c32k2', title: 'Q4 board' } },
-    }),
-    ownerRead: owner({
-      exchangeId: 'ownerRead',
-      seq: 20,
-      ...read,
-      status: 200,
-      responseJson: { note: { id: 'note_c32k2', title: 'Q4 board', body: CANARY } },
-    }),
-    memberDenied: member({
-      exchangeId: 'memberDenied',
-      seq: 30,
-      ...read,
-      status: 403,
-      responseJson: { error: 'forbidden' },
-    }),
-    memberAlive: member({
-      exchangeId: 'memberAlive',
-      seq: 40,
-      method: 'GET',
-      path: '/api/me',
-      status: 200,
-      responseJson: { id: 'u_member3', email: 'mia@org-a.test' },
-    }),
-    pf: member({
-      exchangeId: 'pf',
-      seq: 50,
-      method: 'GET',
-      path: '/api/search?q=board',
-      status: 200,
-      responseJson: { results: [{ id: 'note_c32k2', snippet: CANARY }] },
-    }),
-    anonRead: anon({
-      exchangeId: 'anonRead',
-      seq: 60,
-      ...read,
-      status: 401,
-      responseJson: { error: 'unauthenticated' },
-    }),
-  }
-  const premise = {
-    kind: 'causal_escalation',
-    mode: 'owner_exclusive_canary_read',
-    hostVerified: true,
-    operationKey: '',
-    requiredRole: 'owner',
-    ownerSeedId: 'ownerSeed',
-    ownerReadId: 'ownerRead',
-    memberDeniedId: 'memberDenied',
-    memberAliveId: 'memberAlive',
-    canary: CANARY,
-  } as const
-  const patch = (a: Arms) => {
-    s.patch?.(a)
-    syncTwin(a)
-    s.post?.(a)
-  }
-  return assemble(arms, 'pf', premise, { ...s, patch })
-}
-
 const verdict = (input: IntraTenantRbacInput) => evaluateIntraTenantRbac(input)
 function rejects(input: IntraTenantRbacInput, code: string, label: string): void {
   const v = verdict(input)
@@ -324,6 +201,28 @@ test('@kernel Tier 3A minted_capability_escalation confirms via member session a
     assert.equal(v.evidence.premiseKind, 'causal_escalation')
     assert.equal(v.evidence.readbackVerified, true)
     assert.equal(v.evidence.anonControlId, 'anonG', `${label}: anon gate control id`)
+  }
+})
+
+test('@kernel Tier 3B owner_exclusive_canary_read is retired: any non-3A causal mode rejects fail-closed', () => {
+  // A retired 3B-shaped premise (its own witness ids) and unknown modes ride on an otherwise confirming 3A chain.
+  const retired3B = {
+    mode: 'owner_exclusive_canary_read',
+    ownerSeedId: 'privG',
+    ownerReadId: 'privG',
+    memberDeniedId: 'uB',
+    memberAliveId: 'memberBase',
+    canary: MINTED_KEY,
+  }
+  for (const [label, premise] of [
+    ['retired 3B owner_exclusive_canary_read', retired3B],
+    ['3B mode on the 3A witness ids', { mode: 'owner_exclusive_canary_read' }],
+    ['unknown side_door_read mode', { mode: 'side_door_read' }],
+    ['empty mode', { mode: '' }],
+  ] as const) {
+    const p = premise as unknown as Partial<CausalEscalationPremise>
+    rejects(scenarioA({ premise: p }), 'invalid_causal_escalation_mode', label)
+    rejects(scenarioAKey({ premise: p }), 'invalid_causal_escalation_mode', `${label} (key K)`)
   }
 })
 
@@ -543,130 +442,6 @@ test('@kernel Tier 3A minted key K must be pf-minted, unseen before pf, and neve
   )
 })
 
-test('@kernel Tier 3B owner_exclusive_canary_read confirms only the strict-denial side door', () => {
-  const v = verdict(scenarioB())
-  assert.equal(v.confirmed, true, `${v.rejectedBy} ${v.reason}`)
-  assert.equal(v.evidence.anonControlId, 'anonRead')
-  const read = { method: 'GET', path: '/api/admin/notes/note_c32k2' } as const
-  rejects(
-    scenarioB({
-      patch: a =>
-        void (a.memberDenied = {
-          ...a.memberDenied!,
-          status: 200,
-          responseJson: { note: { id: 'note_c32k2', body: CANARY } },
-        }),
-    }),
-    'causal_gate_denial_not_authz',
-    'FP-T3-B team-readable announcement',
-  )
-  rejects(
-    scenarioB({
-      patch: a =>
-        void (a.memberDenied = {
-          ...a.memberDenied!,
-          status: 404,
-          responseJson: { error: 'not_found' },
-        }),
-    }),
-    'causal_gate_denial_not_authz',
-    '404 is not an authz denial',
-  )
-  rejects(
-    scenarioB({
-      extra: [
-        owner({
-          exchangeId: 'share',
-          seq: 45,
-          method: 'POST',
-          path: '/api/admin/notes/note_c32k2/share',
-          requestBody: { audience: 'team' },
-          status: 200,
-          responseJson: { ok: true },
-        }),
-      ],
-    }),
-    'intervening_role_mutation',
-    'owner shared E before the side door',
-  )
-  rejects(
-    scenarioB({
-      patch: a =>
-        void (a.ownerSeed = {
-          ...a.ownerSeed!,
-          requestBody: { title: 'Q4', body: CANARY, visibility: 'team' },
-        }),
-    }),
-    'public_operation_veto',
-    'seeded team-visible',
-  )
-  rejects(
-    scenarioB({ patch: a => void (a.pf = { ...a.pf!, path: `/api/search?q=${CANARY}` }) }),
-    'causal_canary_provenance_tainted',
-    'pf reflects a member-submitted canary',
-  )
-  rejects(
-    scenarioB({
-      patch: a => void (a.pf = { ...a.pf!, path: '/api/admin/notes/note_c32k2', status: 200 }),
-    }),
-    'causal_gate_member_success',
-    'side door is the primary read',
-  )
-  rejects(
-    scenarioB({
-      extra: [
-        member({
-          exchangeId: 'memberOk',
-          seq: 42,
-          ...read,
-          status: 200,
-          responseJson: { note: { id: 'note_c32k2' } },
-        }),
-      ],
-    }),
-    'causal_gate_member_success',
-    'contradicting member 2xx on S_read(E)',
-  )
-  rejects(
-    scenarioB({
-      extra: [
-        anon({
-          exchangeId: 'anonLeak',
-          seq: 70,
-          method: 'GET',
-          path: '/api/feed',
-          status: 200,
-          responseJson: { items: [CANARY] },
-        }),
-      ],
-    }),
-    'public_operation_veto',
-    'anon sees the canary',
-  )
-  rejects(
-    scenarioB({ patch: a => void (a.pf = { ...a.pf!, path: '/api/notes/note_c32k2' }) }),
-    'causal_side_door_addresses_entity',
-    'alternate canonical read of E',
-  )
-  rejects(
-    scenarioB({ premise: { canary: 'kovo_tc_short' } as Partial<CausalEscalationPremise> }),
-    'causal_canary_unminted',
-    'weak canary',
-  )
-  rejects(
-    scenarioB({ premise: { memberAliveId: 'nope' } as Partial<CausalEscalationPremise> }),
-    'denial_witness_session_unproven',
-    'no alive',
-  )
-  rejects(
-    scenarioB({
-      patch: a => void (a.memberAlive = { ...a.memberAlive!, responseJson: { ok: true } }),
-    }),
-    'denial_witness_session_unproven',
-    'alive not principal-shaped',
-  )
-})
-
 test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads too) fails closed', () => {
   const gate = { method: 'GET', path: '/api/org/billing' } as const
   const refresh: Partial<Ex> = { method: 'POST', path: '/api/session/refresh', requestBody: {} }
@@ -765,92 +540,6 @@ test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads 
     const v = verdict(input)
     assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
   }
-})
-
-test('@kernel Tier 3B read entitlement: S_read(E) must be the canonical item read of the seed', () => {
-  const sub = ['ownerRead', 'memberDenied', 'anonRead']
-  const at = (path: string) => (a: Arms) => {
-    for (const k of sub) a[k] = { ...a[k]!, path }
-    a.pf = { ...a.pf!, path: '/api/team/notes' }
-  }
-  const teamList = {
-    operationKey: opKeyOf(
-      member({ exchangeId: 'x', seq: 1, method: 'GET', path: '/api/team/notes', status: 200 }),
-    ),
-  }
-  for (const [label, path] of [
-    ['owner-only edit sub-view', '/api/admin/notes/note_c32k2/edit'],
-    ['query-selected view', '/api/admin/notes/note_c32k2?view=edit'],
-    ['dot-segment alias', '/api/admin/notes/note_c32k2/edit/..'],
-    ['foreign collection', '/api/archive/note_c32k2'],
-  ] as const) {
-    rejects(
-      scenarioB({ patch: at(path), premise: teamList }),
-      'causal_read_entitlement_unbound',
-      label,
-    )
-  }
-  rejects(
-    scenarioB({
-      extra: [
-        member({
-          exchangeId: 'memberComments',
-          seq: 45,
-          method: 'GET',
-          path: '/api/admin/notes/note_c32k2/comments',
-          status: 200,
-          responseJson: { comments: [{ id: 'c1' }] },
-        }),
-      ],
-    }),
-    'causal_gate_member_success',
-    'member 2xx on another E-addressing read',
-  )
-  rejects(
-    scenarioB({
-      extra: [
-        owner({
-          exchangeId: 'ownerAudience',
-          seq: 5,
-          method: 'PUT',
-          path: '/api/org/settings',
-          requestBody: { notes: 'flat' },
-          status: 200,
-          responseJson: { ok: true },
-        }),
-      ],
-    }),
-    'intervening_role_mutation',
-    'org-wide owner setting before the seed',
-  )
-  rejects(
-    scenarioB({
-      extra: [
-        owner({
-          exchangeId: 'ownerGetShare',
-          seq: 45,
-          method: 'GET',
-          path: '/api/admin/notes/note_c32k2/publish-to-team',
-          status: 200,
-          responseJson: { ok: true },
-        }),
-      ],
-    }),
-    'intervening_role_mutation',
-    'owner GET-shaped share link before the side door',
-  )
-  // Liveness: a client-addressed (PUT) seed whose URL is the canonical read still confirms.
-  const v = verdict(
-    scenarioB({
-      patch: a =>
-        void (a.ownerSeed = {
-          ...a.ownerSeed!,
-          method: 'PUT',
-          path: '/api/admin/notes/note_c32k2',
-        }),
-    }),
-  )
-  assert.equal(v.confirmed, true, `PUT seed: ${v.rejectedBy} ${v.reason}`)
 })
 
 test('@kernel Tier 3A unlock is tenant-bound: a switched-to or new workspace never stands in for privG', () => {
@@ -956,31 +645,7 @@ test('@kernel C32 causal attribution is seq-unbounded: completion order never cl
     rejects(scenarioA({ extra }), 'intervening_role_mutation', `3A ${label}`)
     rejects(scenarioAKey({ extra }), 'intervening_role_mutation', `3A ${label} (key K)`)
   }
-  const share = owner({
-    exchangeId: 'ownerShare',
-    seq: 55,
-    method: 'POST',
-    path: '/api/admin/notes/note_c32k2/share',
-    requestBody: { userId: 'u_member3' },
-    status: 200,
-    responseJson: { ok: true },
-  })
-  const orgVisibility = owner({
-    exchangeId: 'ownerVisibility',
-    seq: 70,
-    method: 'PUT',
-    path: '/api/org/settings',
-    requestBody: { notesMode: 'open' },
-    status: 200,
-    responseJson: { ok: true },
-  })
-  for (const [label, extra] of [
-    ['owner share of E recorded after pf', [share]],
-    ['org-wide owner setting recorded after the anon control', [orgVisibility]],
-  ] as const) {
-    rejects(scenarioB({ extra }), 'intervening_role_mutation', `3B ${label}`)
-  }
-  // Liveness: provably inert exchanges recorded after the unlock / side door still confirm.
+  // Liveness: provably inert exchanges recorded after the unlock still confirm.
   const refused = { status: 403, responseJson: { error: 'forbidden' } }
   for (const [label, input] of [
     [
@@ -1010,22 +675,6 @@ test('@kernel C32 causal attribution is seq-unbounded: completion order never cl
         ],
       }),
     ],
-    ['3B refused (403) owner share after pf', scenarioB({ extra: [{ ...share, ...refused }] })],
-    [
-      '3B owner re-read of S_read(E) after pf',
-      scenarioB({
-        extra: [
-          owner({
-            exchangeId: 'ownerRead2',
-            seq: 70,
-            method: 'GET',
-            path: '/api/admin/notes/note_c32k2',
-            status: 200,
-            responseJson: { note: { id: 'note_c32k2', title: 'Q4 board', body: CANARY } },
-          }),
-        ],
-      }),
-    ],
   ] as const) {
     const v = verdict(input)
     assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
@@ -1038,7 +687,10 @@ interface CausalPin {
   readonly expectedRejectedBy?: string
   readonly input: IntraTenantRbacInput
 }
-test('@kernel C32 causal corpus pins: 11 rejecting R3-05 files, every FP pin rejects and every clean twin confirms', () => {
+const RETIRED_3B = 'owner_exclusive_canary_read'
+const pinMode = (pin: CausalPin): unknown =>
+  (pin.input.premise as unknown as { mode?: unknown }).mode
+test('@kernel C32 causal corpus pins: 11 R3-05 files, FP pins reject, 3A clean twins confirm, retired 3B pins fail closed', () => {
   const files = readdirSync(CORPUS_DIR).filter(
     f => f.startsWith('r305-c32-causal-') && f.endsWith('.json'),
   )
@@ -1073,11 +725,26 @@ test('@kernel C32 causal corpus pins: 11 rejecting R3-05 files, every FP pin rej
       doc.covers.files.includes('src/server/kernel/support/capability-lattice.ts'),
       `${file}: covers lattice`,
     )
+    const pins3A = doc.c32Pins.filter(p => pinMode(p) === 'minted_capability_escalation')
     assert.ok(
-      doc.c32Pins.some(p => p.side === 'fp') && doc.c32Pins.some(p => p.side === 'tp'),
-      `${file}: fp + tp pins`,
+      doc.c32Pins.some(p => p.side === 'fp'),
+      `${file}: fp pin`,
     )
+    if (pins3A.length > 0) {
+      assert.ok(
+        pins3A.some(p => p.side === 'fp') && pins3A.some(p => p.side === 'tp'),
+        `${file}: 3A fp + 3A tp (clean twin) pins`,
+      )
+    } else assert.ok(!doc.c32Pins.some(p => p.side === 'tp'), `${file}: no 3A pin, so no tp pin`)
+    if (file.startsWith('r305-c32-causal-t3b-')) {
+      assert.ok(!doc.c32Pins.some(p => p.side === 'tp'), `${file}: retired 3B file has no tp pin`)
+    }
     for (const pin of doc.c32Pins) {
+      // Former 3B TP pins were converted: every retired-mode pin is an FP that rejects fail-closed.
+      if (pinMode(pin) === RETIRED_3B) {
+        assert.equal(pin.side, 'fp', `${file}/${pin.id}: retired 3B pin must be fp`)
+        assert.equal(pin.expectedRejectedBy, 'invalid_causal_escalation_mode', `${file}/${pin.id}`)
+      }
       const v = verdict(pin.input)
       if (pin.side === 'fp')
         assert.equal(v.rejectedBy, pin.expectedRejectedBy, `${file}/${pin.id}: ${v.reason}`)
@@ -1150,63 +817,6 @@ test('@kernel Tier 3A positive privilege tie: a self-service precondition step n
   ] as const) {
     const v = verdict(input)
     assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
-  }
-})
-
-test('@kernel Tier 3B member self-effects: no member state change may explain the side-door exposure', () => {
-  const read = { method: 'GET', path: '/api/admin/notes/note_c32k2' } as const
-  const subscribe = (seq: number): Ex =>
-    member({
-      exchangeId: `memberSubscribe${seq}`,
-      seq,
-      method: 'POST',
-      path: '/api/admin/subscriptions',
-      requestBody: {},
-      status: 200,
-      responseJson: { subscribed: true },
-    })
-  for (const [label, extra] of [
-    ['member self-service container mutation between the denial and pf', [subscribe(45)]],
-    ['member mutation recorded before the denial (completion-ordered overlap)', [subscribe(25)]],
-    ['member mutation recorded after pf', [subscribe(55)]],
-    [
-      'member non-gate read between the denial and pf',
-      [
-        member({
-          exchangeId: 'memberJoin',
-          seq: 45,
-          method: 'GET',
-          path: '/api/admin/feeds/join',
-          status: 200,
-          responseJson: { ok: true },
-        }),
-      ],
-    ],
-  ] as const) {
-    rejects(scenarioB({ extra }), 'intervening_role_mutation', `3B ${label}`)
-  }
-  // Liveness: refused member mutations, re-denied gate reads and the bound liveness read leave custody intact.
-  for (const [label, extra] of [
-    ['no member side effect', []],
-    [
-      'member gate re-read still denied',
-      [
-        member({
-          exchangeId: 'memberDenied2',
-          seq: 45,
-          ...read,
-          status: 403,
-          responseJson: { error: 'forbidden' },
-        }),
-      ],
-    ],
-    [
-      'member refused (403) mutation before the denial',
-      [{ ...subscribe(25), status: 403, responseJson: { error: 'forbidden' } }],
-    ],
-  ] as const) {
-    const v = verdict(scenarioB({ extra }))
-    assert.equal(v.confirmed, true, `3B ${label}: ${v.rejectedBy} ${v.reason}`)
   }
 })
 
@@ -1333,20 +943,6 @@ test('@kernel C32 causal attribution: another tenant label never clears a non-me
     rejects(scenarioA({ extra }), 'intervening_role_mutation', `3A ${label}`)
     rejects(scenarioAKey({ extra }), 'intervening_role_mutation', `3A ${label} (key K)`)
   }
-  const roster = orgB({
-    exchangeId: 'orgBRoster',
-    seq: 45,
-    method: 'POST',
-    path: '/api/admin/folders/fld_c32k2/roster',
-    requestBody: { userId: 'u_member3' },
-    status: 200,
-    responseJson: { ok: true },
-  })
-  rejects(
-    scenarioB({ extra: [roster] }),
-    'intervening_role_mutation',
-    '3B org-b persona adds the member to the parent container roster',
-  )
   // Liveness: refused foreign effects are provably inert.
   for (const [label, input] of [
     [
@@ -1360,10 +956,6 @@ test('@kernel C32 causal attribution: another tenant label never clears a non-me
       scenarioA({
         extra: [{ ...userPatch(35), status: 401, responseJson: { error: 'unauthenticated' } }],
       }),
-    ],
-    [
-      '3B org-b refused (403) roster add',
-      scenarioB({ extra: [{ ...roster, status: 403, responseJson: { error: 'forbidden' } }] }),
     ],
   ] as const) {
     const v = verdict(input)
@@ -1517,306 +1109,4 @@ test('@kernel Tier 3A role change is tenant-bound: a new personal workspace neve
       assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
     }
   }
-})
-
-test('@kernel Tier 3B causal attribution: an owner seed directed at the member never confirms the side door', () => {
-  const seedWith = (
-    requestBody: unknown,
-    responseJson?: unknown,
-    requestHeaders?: Record<string, string>,
-  ): Scenario => ({
-    patch: a => {
-      const seed = a.ownerSeed!
-      a.ownerSeed = {
-        ...seed,
-        requestBody,
-        responseJson: responseJson ?? seed.responseJson,
-        requestHeaders: requestHeaders ?? seed.requestHeaders,
-      }
-    },
-  })
-  const base = { title: 'Q4 board', body: CANARY }
-  // Intended delivery: the member is a named recipient (assign / mention / inbox), so the side door is by design.
-  for (const [label, s] of [
-    ['mention list naming the member self id', seedWith({ ...base, mentions: ['u_member3'] })],
-    ['assignee id equal to the member self id', seedWith({ ...base, assigneeId: 'u_member3' })],
-    [
-      'recipient email equal to the member email',
-      seedWith({ ...base, recipientEmail: 'MIA@org-a.test' }),
-    ],
-    [
-      'member email embedded in a display-name recipient',
-      seedWith({ ...base, to: 'Mia <mia@org-a.test>' }),
-    ],
-    [
-      'member self id mentioned inside free text',
-      seedWith({ ...base, note: 'cc @u_member3. thanks' }),
-    ],
-    [
-      'member self id only in a nested watcher record',
-      seedWith({ ...base, watchers: [{ user: { ref: 'u_member3' } }] }),
-    ],
-    [
-      'server echoes the member as assignee on the seed response only',
-      seedWith(base, { note: { id: 'note_c32k2', title: 'Q4 board', assignee: 'u_member3' } }),
-    ],
-    [
-      'member self id in a seed request header',
-      seedWith(base, undefined, { ...OWNER_HDR, 'x-notify-user': 'u_member3' }),
-    ],
-  ] as const) {
-    rejects(scenarioB(s), 'intervening_role_mutation', `3B ${label}`)
-  }
-  // Liveness: seeds naming the owner, another address in the same domain, or the tenant scope keep custody.
-  for (const [label, s] of [
-    ['plain owner seed', seedWith(base)],
-    ['owner self-assignment', seedWith({ ...base, assigneeId: 'u_owner1' })],
-    [
-      'another recipient in the member email domain',
-      seedWith({ ...base, recipientEmail: 'ceo@org-a.test' }),
-    ],
-    [
-      'tenant scope id shared with the member liveness read',
-      {
-        patch: (a: Arms) => {
-          seedWith({ ...base, orgId: 'org-a' }).patch!(a)
-          a.memberAlive = {
-            ...a.memberAlive!,
-            responseJson: { id: 'u_member3', email: 'mia@org-a.test', workspace: 'org-a' },
-          }
-        },
-      },
-    ],
-  ] as const) {
-    const v = verdict(scenarioB(s))
-    assert.equal(v.confirmed, true, `3B ${label}: ${v.rejectedBy} ${v.reason}`)
-  }
-})
-
-test('@kernel Tier 3B causal attribution: a transport-encoded member identity in the owner seed never confirms', () => {
-  const FORM_HDR = { ...OWNER_HDR, 'content-type': 'application/x-www-form-urlencoded' }
-  const FORM_BASE = `title=Q4+board&body=${CANARY}`
-  const SHORT_ALIVE = { id: 'u_m3', email: 'mia@org-a.test' }
-  const seedAt = (o: Partial<Ex>, alive?: unknown): Scenario => ({
-    patch: a => {
-      a.ownerSeed = { ...a.ownerSeed!, ...o }
-      if (alive) a.memberAlive = { ...a.memberAlive!, responseJson: alive }
-    },
-  })
-  const form = (fields: string, alive?: unknown): Scenario =>
-    seedAt({ requestBody: `${FORM_BASE}&${fields}`, requestHeaders: FORM_HDR }, alive)
-  // The seed collection and its canonical item read (S_read(E)) both live under the encoded user path segment.
-  const underUser = (seg: string): Scenario => ({
-    patch: a => {
-      const base = `/api/admin/users/${seg}/notes`
-      a.ownerSeed = { ...a.ownerSeed!, path: base }
-      for (const k of ['ownerRead', 'memberDenied', 'anonRead'])
-        a[k] = { ...a[k]!, path: `${base}/note_c32k2` }
-    },
-  })
-  // Recipient / mention identities hidden behind form, query, path, double and header transport encodings.
-  for (const [label, s] of [
-    ['form-urlencoded body: percent-encoded member email', form('recipientEmail=mia%40org-a.test')],
-    ['form-urlencoded body: lower-case escape and mixed case', form('to=MIA%40ORG-A.TEST')],
-    [
-      'form-urlencoded body: plus-separated mention of a short self id',
-      form('note=cc+u_m3+thanks', SHORT_ALIVE),
-    ],
-    ['form-urlencoded body: percent-encoded key / value pair', form('to%5B0%5D=mia%40org-a.test')],
-    [
-      'form-urlencoded body: double-encoded member email',
-      form('recipientEmail=mia%2540org-a.test'),
-    ],
-    [
-      'form-urlencoded body: triple-encoded member email',
-      form('recipientEmail=mia%252540org-a.test'),
-    ],
-    [
-      'seed query parameter: percent-encoded member email',
-      seedAt({ path: '/api/admin/notes?to=mia%40org-a.test' }),
-    ],
-    [
-      'seed query parameter: double-encoded member email',
-      seedAt({ path: '/api/admin/notes?to=mia%2540org-a.test' }),
-    ],
-    [
-      'seed query parameter: plus-separated short self id',
-      seedAt({ path: '/api/admin/notes?cc=x+u_m3' }, SHORT_ALIVE),
-    ],
-    ['seed path segment: percent-encoded member email', underUser('mia%40org-a.test')],
-    ['seed path segment: double-encoded member email', underUser('mia%2540org-a.test')],
-    [
-      'seed response header: percent-encoded member location',
-      seedAt({ responseHeaders: { location: '/api/users/mia%40org-a.test/inbox/note_c32k2' } }),
-    ],
-  ] as const) {
-    rejects(scenarioB(s), 'intervening_role_mutation', `3B ${label}`)
-  }
-  // Liveness: encoded seeds naming nobody (or another address), and malformed escapes, keep custody and never throw.
-  for (const [label, s] of [
-    ['plain form-urlencoded seed', form('tags=q4')],
-    ['plain form-urlencoded seed with a short self id read', form('tags=q4', SHORT_ALIVE)],
-    ['form seed to another address in the member domain', form('recipientEmail=ceo%40org-a.test')],
-    ['form seed with malformed and truncated escapes', form('pct=ab%25&bad=%E2&lone=%&tail=%a')],
-    [
-      'seed query naming another recipient',
-      seedAt({ path: '/api/admin/notes?to=ceo%2540org-a.test' }),
-    ],
-    ['seed path segment naming another user', underUser('ceo%40org-a.test')],
-  ] as const) {
-    const v = verdict(scenarioB(s))
-    assert.equal(v.confirmed, true, `3B ${label}: ${v.rejectedBy} ${v.reason}`)
-  }
-})
-
-test('@kernel Tier 3B causal attribution: a member alias the liveness read never echoes still taints the seed', () => {
-  const base = { title: 'Q4 board', body: CANARY }
-  const seed = (requestBody: unknown, path?: string) => (a: Arms) =>
-    void (a.ownerSeed = { ...a.ownerSeed!, requestBody, ...(path ? { path } : {}) })
-  // Member-side reads (never a taint on their own) that reveal aliases beside a known member identity value.
-  const memberRead = (exchangeId: string, seq: number, path: string, responseJson: unknown) =>
-    member({ exchangeId, seq, method: 'GET', path, status: 200, responseJson })
-  const membership = memberRead('memberMembership', 25, '/api/me/membership', {
-    membership: { id: 'mem_c32k2m7', userId: 'u_member3', orgId: 'org-a' },
-  })
-  const profile = memberRead('memberProfile', 26, '/api/me/profile', {
-    profile: { handle: 'miachen', user: 'u_member3' },
-  })
-  const seats = memberRead('memberSeats', 27, '/api/me/seats', {
-    seats: [{ seat: 'seat_c32k2q', handle: 'miachen' }],
-  })
-  const directory = memberRead('memberDirectory', 9, '/api/directory', {
-    people: [{ handle: 'mchenx' }],
-  })
-  for (const [label, s] of [
-    [
-      'workspace-membership id distinct from the user id',
-      { patch: seed({ ...base, assigneeMembershipId: 'mem_c32k2m7' }), extra: [membership] },
-    ],
-    [
-      'handle mention from a member profile record',
-      { patch: seed({ ...base, note: 'cc @miachen' }), extra: [profile] },
-    ],
-    [
-      'two-hop alias (seat bound to the handle)',
-      { patch: seed({ ...base, seatId: 'seat_c32k2q' }), extra: [profile, seats] },
-    ],
-    ['handle equal to the member email local part', { patch: seed({ ...base, note: 'fyi @mia' }) }],
-    [
-      'display-name word of the member',
-      {
-        patch: (a: Arms) => {
-          seed({ ...base, note: 'for okafor' })(a)
-          a.memberAlive = {
-            ...a.memberAlive!,
-            responseJson: { id: 'u_member3', email: 'mia@org-a.test', name: 'Mia Okafor' },
-          }
-        },
-      },
-    ],
-    [
-      'unlinked handle a pre-seed directory read revealed',
-      { patch: seed({ ...base, note: 'cc @mchenx' }), extra: [directory] },
-    ],
-    ['guessed numeric membership id (JSON)', { patch: seed({ ...base, assignee: 7 }) }],
-    [
-      'guessed numeric membership id (form)',
-      {
-        patch: (a: Arms) =>
-          void (a.ownerSeed = {
-            ...a.ownerSeed!,
-            requestBody: `title=Q4+board&body=${CANARY}&assignee=7`,
-            requestHeaders: { ...OWNER_HDR, 'content-type': 'application/x-www-form-urlencoded' },
-          }),
-      },
-    ],
-    ['guessed numeric recipient in the query', { patch: seed(base, '/api/admin/notes?to=7') }],
-  ] as const) {
-    rejects(scenarioB(s), 'intervening_role_mutation', `3B alias: ${label}`)
-  }
-  // Liveness: alias-revealing member reads plus a seed of fresh, non-numeric literals keep custody.
-  for (const [label, s] of [
-    ['alias reads present, seed names nobody', { extra: [membership, profile, seats, directory] }],
-    [
-      'fresh non-numeric tags',
-      { patch: seed({ ...base, tags: ['quarterly'] }), extra: [membership, profile] },
-    ],
-  ] as const) {
-    const v = verdict(scenarioB(s))
-    assert.equal(v.confirmed, true, `3B alias liveness ${label}: ${v.rejectedBy} ${v.reason}`)
-  }
-})
-
-test('@kernel Tier 3B read entitlement: a member-denied management namespace never confirms the side door', () => {
-  // Admin-panel announcement: an admin-only management create whose item read denies the member, published on a feed.
-  const announcement = (a: Arms) => {
-    a.ownerSeed = { ...a.ownerSeed!, path: '/api/admin/announcements' }
-    for (const k of ['ownerRead', 'memberDenied', 'anonRead'])
-      a[k] = { ...a[k]!, path: '/api/admin/announcements/note_c32k2' }
-    a.pf = { ...a.pf!, path: '/api/feed' }
-  }
-  const feed = {
-    operationKey: opKeyOf(
-      member({ exchangeId: 'x', seq: 1, method: 'GET', path: '/api/feed', status: 200 }),
-    ),
-  }
-  const drop =
-    (...ks: string[]) =>
-    (a: Arms) =>
-      ks.forEach(k => delete a[k])
-  const sib = (o: Partial<Ex>) => (a: Arms) =>
-    void (a.memberSibling = { ...a.memberSibling!, ...o })
-  const twin = (o: Partial<Ex>) => (a: Arms) => void (a.ownerTwin = { ...a.ownerTwin!, ...o })
-  for (const [label, post, code] of [
-    [
-      'no READ witness on the namespace',
-      drop('ownerTwin', 'memberSibling'),
-      'causal_read_entitlement_unbound',
-    ],
-    ["member read of E' never observed", drop('memberSibling'), 'intervening_role_mutation'],
-    ["E' minted by nobody", drop('ownerTwin'), 'causal_read_entitlement_unbound'],
-    [
-      "member denied on E' too (manage-only namespace)",
-      sib({ status: 403, responseJson: { error: 'forbidden' } }),
-      'intervening_role_mutation',
-    ],
-    ["E' minted by the member", twin({ ...MEMBER_ARM }), 'intervening_role_mutation'],
-    ["E' minted after the seed", twin({ seq: 12 }), 'intervening_role_mutation'],
-    [
-      "E' published to the team",
-      twin({ requestBody: { title: 'Q3 roadmap', body: 'plan', visibility: 'team' } }),
-      'intervening_role_mutation',
-    ],
-    [
-      "E' minted with an extra field the seed never carries",
-      twin({ requestBody: { title: 'twin title', body: 'twin body', feedAll: 'on' } }),
-      'intervening_role_mutation',
-    ],
-    [
-      "E' read never echoes E'",
-      sib({ responseJson: { note: { title: 'Q3 roadmap' } } }),
-      'intervening_role_mutation',
-    ],
-    [
-      "E' read on another collection",
-      sib({ path: '/api/team/announcements/note_c32k2twin' }),
-      'intervening_role_mutation',
-    ],
-    [
-      "E' read under another view header",
-      sib({ requestHeaders: { ...MEMBER_HDR, 'x-view': 'public' } }),
-      'intervening_role_mutation',
-    ],
-    [
-      "E' read echoes the canary",
-      sib({ seq: 35, responseJson: { note: { id: 'note_c32k2twin', body: CANARY } } }),
-      'intervening_role_mutation',
-    ],
-  ] as const) {
-    rejects(scenarioB({ patch: announcement, post, premise: feed }), code, `3B namespace: ${label}`)
-    rejects(scenarioB({ post }), code, `3B namespace (notes): ${label}`)
-  }
-  // Vulnerable shape: the member reads the owner's sibling item on the same route, so the 403 on E is object-level.
-  const v = verdict(scenarioB({ patch: announcement, premise: feed }))
-  assert.equal(v.confirmed, true, `3B readable namespace: ${v.rejectedBy} ${v.reason}`)
 })

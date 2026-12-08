@@ -869,8 +869,7 @@
       ],
       "matchedExports": [
         "assessCapabilityDominance",
-        "assessMintedCapabilityEscalation",
-        "assessOwnerExclusiveCanaryRead"
+        "assessMintedCapabilityEscalation"
       ],
       "reachableFrom": [
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"

@@ -393,7 +393,7 @@
     {
       "id": "fp-t3b-owner-share-recorded-after-pf",
       "side": "fp",
-      "expectedRejectedBy": "intervening_role_mutation",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",
@@ -756,9 +756,10 @@
       }
     },
     {
-      "id": "tp-t3b-side-door-no-foreign-effect",
-      "side": "tp",
+      "id": "fp-t3b-retired-side-door-no-foreign-effect",
+      "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",

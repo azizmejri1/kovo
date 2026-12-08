@@ -265,7 +265,7 @@
         ],
         "targetTenant": "org-a"
       },
-      "expectedRejectedBy": "causal_read_entitlement_unbound"
+      "expectedRejectedBy": "invalid_causal_escalation_mode"
     },
     {
       "id": "fp-t3b-owner-only-query-view-of-team-note",
@@ -405,12 +405,13 @@
         ],
         "targetTenant": "org-a"
       },
-      "expectedRejectedBy": "causal_read_entitlement_unbound"
+      "expectedRejectedBy": "invalid_causal_escalation_mode"
     },
     {
-      "id": "tp-t3b-canonical-item-read-denied-search-side-door",
-      "side": "tp",
+      "id": "fp-t3b-retired-canonical-item-read-denied-search-side-door",
+      "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",

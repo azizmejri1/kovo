@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 102,
-    "totalBytes": 2924010,
+    "totalBytes": 2908161,
     "over35KB": 11,
     "over160CharLines": 477,
     "is2xxCopies": 0,
@@ -274,7 +274,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac-premises.ts": {
-      "bytes": 35149,
+      "bytes": 34073,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -463,7 +463,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/support/capability-lattice.ts": {
-      "bytes": 35606,
+      "bytes": 30307,
       "longLines": 0,
       "maxLineLength": 153,
       "is2xxCopies": 0,
@@ -477,7 +477,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/support/json-leaves.ts": {
-      "bytes": 12230,
+      "bytes": 2756,
       "longLines": 0,
       "maxLineLength": 140,
       "is2xxCopies": 0,

@@ -149,7 +149,7 @@
       "id": "fp-t3b-form-double-encoded-recipient",
       "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
-      "expectedRejectedBy": "intervening_role_mutation",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",
@@ -287,7 +287,7 @@
       "id": "fp-t3b-query-encoded-recipient",
       "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
-      "expectedRejectedBy": "intervening_role_mutation",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",
@@ -422,9 +422,10 @@
       }
     },
     {
-      "id": "tp-t3b-plain-form-message-inbox-side-door",
-      "side": "tp",
+      "id": "fp-t3b-retired-plain-form-message-inbox-side-door",
+      "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",
