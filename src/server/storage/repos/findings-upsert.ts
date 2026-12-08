@@ -136,61 +136,57 @@ export abstract class FindingsUpsertRepository extends FindingsMutationsReposito
           staysConfirmed && existing.replaySpecId
             ? existing.replaySpecId
             : (patch.replaySpecId ?? existing.replaySpecId)
-        const mergedFinding: Finding = this.preserveMergedSecondaryReceipts(
-          run.id,
-          {
-            ...existing.finding,
-            ...rawIncomingFinding,
-            id: existing.id,
-            ...(effectiveReplaySpecId !== undefined && effectiveReplaySpecId !== null
-              ? { replaySpecId: effectiveReplaySpecId }
-              : {}),
-            ...(patch.verificationTier !== undefined
-              ? { verificationTier: patch.verificationTier ?? undefined }
-              : {}),
-            ...(!isExistingConfirmed && patch.fingerprintHash !== undefined
-              ? { fingerprintHash: patch.fingerprintHash }
-              : {}),
-            ...(patch.supersededByFindingId !== undefined
-              ? { supersededByFindingId: patch.supersededByFindingId }
-              : {}),
-            ...(patch.counterevidence !== undefined
-              ? { counterevidence: patch.counterevidence }
-              : {}),
-            ...(patch.confidenceRationale !== undefined
-              ? { confidenceRationale: patch.confidenceRationale }
-              : {}),
-            ...(patch.severityChangeConditions !== undefined
-              ? { severityChangeConditions: patch.severityChangeConditions }
-              : {}),
-            ...(patch.codeLocations !== undefined
-              ? { codeLocations: patch.codeLocations ?? undefined }
-              : {}),
-            evidenceIds: [
-              ...new Set([...existing.finding.evidenceIds, ...(patch.finding?.evidenceIds ?? [])]),
-            ],
-            exchangeIds: [
-              ...new Set([
-                ...(existing.finding.exchangeIds ?? []),
-                ...(patch.finding?.exchangeIds ?? []),
-              ]),
-            ],
-            chainFactIds: [
-              ...new Set([
-                ...(existing.finding.chainFactIds ?? []),
-                ...(patch.finding?.chainFactIds ?? []),
-              ]),
-            ],
-            scopeRevision: Math.max(existing.finding.scopeRevision, currentScopeRevision),
-          },
-          [
-            { finding: existing.finding, replaySpecId: existing.replaySpecId },
-            {
-              finding: { ...existing.finding, ...rawIncomingFinding } as Finding,
-              replaySpecId: patch.replaySpecId ?? rawIncomingFinding.replaySpecId ?? null,
-            },
+        const mergedInput: Finding = {
+          ...existing.finding,
+          ...rawIncomingFinding,
+          id: existing.id,
+          ...(effectiveReplaySpecId !== undefined && effectiveReplaySpecId !== null
+            ? { replaySpecId: effectiveReplaySpecId }
+            : {}),
+          ...(patch.verificationTier != null ? { verificationTier: patch.verificationTier } : {}),
+          ...(!isExistingConfirmed && patch.fingerprintHash !== undefined
+            ? { fingerprintHash: patch.fingerprintHash }
+            : {}),
+          ...(patch.supersededByFindingId !== undefined
+            ? { supersededByFindingId: patch.supersededByFindingId }
+            : {}),
+          ...(patch.counterevidence !== undefined
+            ? { counterevidence: patch.counterevidence }
+            : {}),
+          ...(patch.confidenceRationale !== undefined
+            ? { confidenceRationale: patch.confidenceRationale }
+            : {}),
+          ...(patch.severityChangeConditions !== undefined
+            ? { severityChangeConditions: patch.severityChangeConditions }
+            : {}),
+          ...(patch.codeLocations != null ? { codeLocations: patch.codeLocations } : {}),
+          evidenceIds: [
+            ...new Set([...existing.finding.evidenceIds, ...(patch.finding?.evidenceIds ?? [])]),
           ],
-        )
+          exchangeIds: [
+            ...new Set([
+              ...(existing.finding.exchangeIds ?? []),
+              ...(patch.finding?.exchangeIds ?? []),
+            ]),
+          ],
+          chainFactIds: [
+            ...new Set([
+              ...(existing.finding.chainFactIds ?? []),
+              ...(patch.finding?.chainFactIds ?? []),
+            ]),
+          ],
+          scopeRevision: Math.max(existing.finding.scopeRevision, currentScopeRevision),
+        }
+        // An explicit `null` patch clears the stored value.
+        if (patch.verificationTier === null) delete mergedInput.verificationTier
+        if (patch.codeLocations === null) delete mergedInput.codeLocations
+        const mergedFinding: Finding = this.preserveMergedSecondaryReceipts(run.id, mergedInput, [
+          { finding: existing.finding, replaySpecId: existing.replaySpecId },
+          {
+            finding: { ...existing.finding, ...rawIncomingFinding } as Finding,
+            replaySpecId: patch.replaySpecId ?? rawIncomingFinding.replaySpecId ?? null,
+          },
+        ])
 
         const cleanOrigins = [
           ...new Set([
@@ -367,12 +363,12 @@ export abstract class FindingsUpsertRepository extends FindingsMutationsReposito
       (candidate.endpoint
         ? computeFindingFingerprint({
             origin: canonicalAliasOrigin(candidate.origin, originPolicy),
-            cwe: candidate.cwe,
-            category: candidate.category,
+            cwe: candidate.cwe ?? null,
+            category: candidate.category ?? null,
             endpoint: candidate.endpoint,
-            method: candidate.method,
-            param: candidate.param,
-            graphqlField: candidate.graphqlField,
+            method: candidate.method ?? null,
+            param: candidate.param ?? null,
+            graphqlField: candidate.graphqlField ?? null,
           }).hash
         : null)
     const candidateOrigin = candidate.origin.trim().toLowerCase(),
@@ -381,7 +377,7 @@ export abstract class FindingsUpsertRepository extends FindingsMutationsReposito
       candidate.compositeSignature ??
       extractCompositeChainDedupSignature({
         origin: candidate.origin,
-        evidence: candidate.evidence,
+        evidence: candidate.evidence ?? null,
       })
     const rows = this.session.db
       .select()

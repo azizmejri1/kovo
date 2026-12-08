@@ -58,7 +58,7 @@ export abstract class OobRelayCorrelator extends OobRelayIngest {
       matched: filtered.length > 0,
       callbacks: filtered,
       subscriptions,
-      detail: filtered.length > 0 ? filtered[filtered.length - 1] : null,
+      detail: filtered.at(-1) ?? null,
     }
   }
 

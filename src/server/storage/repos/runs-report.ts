@@ -103,6 +103,14 @@ function retainAccessVerification(
 }
 
 /** Per-approved-host coverage rows of a report; pushes every unverified host onto `gaps`. */
+/** Coverage access-evidence reference; `recordedAt` stays absent when unknown. */
+function accessEvidenceRef(
+  id: string,
+  recordedAt: string | undefined,
+): { id: string; recordedAt?: string } {
+  return recordedAt !== undefined ? { id, recordedAt } : { id }
+}
+
 export function buildReportCoverage(
   host: RunsFacadeHost,
   run: Run,
@@ -179,7 +187,7 @@ export function buildReportCoverage(
           : status,
         evidenceId: retained?.evidenceId ?? null,
         ...(retained
-          ? { accessEvidence: { id: retained.sourceId, recordedAt: retained.recordedAt } }
+          ? { accessEvidence: accessEvidenceRef(retained.sourceId, retained.recordedAt) }
           : {}),
         ...(checks.length ? { checks } : {}),
       }
@@ -203,9 +211,9 @@ export function buildReportCoverage(
       origin: asset.origin,
       status,
       evidenceId: artifact?.id ?? null,
-      analysisEvidenceId: derived?.id,
+      ...(derived ? { analysisEvidenceId: derived.id } : {}),
       ...(access
-        ? { accessEvidence: { id: access.id, recordedAt: asset.accessPolicy?.recordedAt } }
+        ? { accessEvidence: accessEvidenceRef(access.id, asset.accessPolicy?.recordedAt) }
         : {}),
       ...(checks ? { checks } : {}),
     }
@@ -231,15 +239,22 @@ export function selectReportFindings(
     .all()
     .flatMap(row => {
       const { assetId, checkId, caseId, findingKind, sourceOrigins, replaySpecId } = row
+      // Row columns win over the embedded finding; a field absent on both sides stays absent.
+      const verificationTier = row.verificationTier ?? row.finding.verificationTier
+      const fingerprintHash = row.fingerprintHash ?? row.finding.fingerprintHash
+      const supersededByFindingId = row.supersededByFindingId ?? row.finding.supersededByFindingId
+      const counterevidence = row.counterevidence ?? row.finding.counterevidence
+      const confidenceRationale = row.confidenceRationale ?? row.finding.confidenceRationale
+      const severityChangeConditions =
+        row.severityChangeConditions ?? row.finding.severityChangeConditions
       const finding: Finding & FindingProvenanceFields = {
         ...row.finding,
-        verificationTier: row.verificationTier ?? row.finding.verificationTier,
-        fingerprintHash: row.fingerprintHash ?? row.finding.fingerprintHash,
-        supersededByFindingId: row.supersededByFindingId ?? row.finding.supersededByFindingId,
-        counterevidence: row.counterevidence ?? row.finding.counterevidence,
-        confidenceRationale: row.confidenceRationale ?? row.finding.confidenceRationale,
-        severityChangeConditions:
-          row.severityChangeConditions ?? row.finding.severityChangeConditions,
+        ...(verificationTier !== undefined ? { verificationTier } : {}),
+        ...(fingerprintHash !== undefined ? { fingerprintHash } : {}),
+        ...(supersededByFindingId !== undefined ? { supersededByFindingId } : {}),
+        ...(counterevidence !== undefined ? { counterevidence } : {}),
+        ...(confidenceRationale !== undefined ? { confidenceRationale } : {}),
+        ...(severityChangeConditions !== undefined ? { severityChangeConditions } : {}),
         ...(row.codeLocations?.length
           ? { codeLocations: row.codeLocations }
           : row.finding.codeLocations?.length
@@ -263,7 +278,14 @@ export function selectReportFindings(
       if (finding.chainFactIds?.some(fid => taintedFactIds.has(fid))) return []
       if (!finding.evidenceIds.length && !finding.exchangeIds?.length) return []
       if (findingKind === 'multi_step_chain') {
-        return [{ ...finding, findingKind, replaySpecId: replaySpecId ?? finding.replaySpecId }]
+        const chainSpecId = replaySpecId ?? finding.replaySpecId
+        return [
+          {
+            ...finding,
+            findingKind,
+            ...(chainSpecId !== undefined ? { replaySpecId: chainSpecId } : {}),
+          },
+        ]
       }
       if (finding.evidenceIds.every(eid => currentEvidence.has(eid))) return [finding]
       const retained = retainedAccess.get(assetId)

@@ -254,7 +254,7 @@ function resolveOobRelaySettings(options: OobRelayOptions): OobRelaySettings {
   const unclaimedCallbackTtlMs = Math.max(0, Math.trunc(options.unclaimedCallbackTtlMs ?? DEFAULT_UNCLAIMED_CALLBACK_TTL_MS))
 
   const budgets = resolveRunSafetyBudgets({
-    maxAssignments: options.maxAssignments,
+    ...(options.maxAssignments !== undefined ? { maxAssignments: options.maxAssignments } : {}),
     env,
     overrides: {
       ...(options.maxCallbacksPerToken !== undefined ? { oobMaxCallbacksPerToken: options.maxCallbacksPerToken } : {}),

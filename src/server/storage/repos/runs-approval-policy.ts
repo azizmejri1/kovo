@@ -177,7 +177,12 @@ export abstract class RunsApprovalPolicyRepository extends RunsSurfaceRepository
 
   removeApprovedPattern(
     run: Run,
-    input: { origin: string; method: string; pathPattern: string; scopeRevision?: number },
+    input: {
+      origin: string
+      method: string
+      pathPattern: string
+      scopeRevision?: number | undefined
+    },
   ): ApprovedEndpointPattern[] {
     return this.session.transaction(
       () => {
