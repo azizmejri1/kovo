@@ -416,3 +416,24 @@ export const SWARM_AUTORIZE_COALESCE = Object.freeze({
   maxOpsPerUnit: 8,
   resourcePrefixDepth: 2,
 } as const)
+
+/**
+ * C34 Turn-0 CAM verification recipe compile (`engine/code-auditor-recipe.ts`): at most `TURN0_RECIPE_CONCURRENCY`
+ * recipe compiles in flight, each aborted after `TURN0_RECIPE_TIMEOUT_MS`; a canonical recipe carries at most
+ * `TURN0_RECIPE_MAX_STEPS` prereq steps (`canonicalizeRecipeDraft` refuses a longer draft with `TOO_MANY_STEPS`, never
+ * a silent clip). A CLI-bridge mission whose JSON output fails the recipe contract gets at most
+ * `BRIDGE_REPAIR_MAX_TURNS` repair turns before it is reported failed.
+ */
+export const TURN0_RECIPE_CONCURRENCY = 4
+export const TURN0_RECIPE_TIMEOUT_MS = 15_000 // kovo-cap: physical:TURN0_RECIPE_TIMEOUT
+export const TURN0_RECIPE_MAX_STEPS = 12
+export const BRIDGE_REPAIR_MAX_TURNS = 4
+
+/**
+ * C34 CAM GraphQL dependency-injection ops one mission brief may pair with resolver targets, and the Gate-B skeptic's
+ * source slice: `CAM_SKEPTIC_SLICE_RADIUS_LINES` lines around the cited sink, at most `CAM_SKEPTIC_BUDGET_BYTES` bytes
+ * in total. Never silent: overflow ops / clipped slices are counted on the mission's completion event.
+ */
+export const CAM_GRAPHQL_DI_OPS_PER_MISSION = 8
+export const CAM_SKEPTIC_SLICE_RADIUS_LINES = 24
+export const CAM_SKEPTIC_BUDGET_BYTES = 16_384
