@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(REPO_ROOT, 'scripts', 'dispatch-worker.mjs')
 const EXPECTED = 'claude-opus-5-5'
-const OPENCODE_ARGS_PREFIX = ['run', '-m', 'opencode-go/deepseek-v4.1-flash', '--auto', '--archived']
+const OPENCODE_ARGS_PREFIX = ['run', '--format', 'json', '-m', 'opencode-go/deepseek-v4.1-flash', '--auto', '--archived']
 const KILL_SWITCHES = {
   CLAUDE_CODE_NO_MODEL_FALLBACK: '1',
   CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: '1',
@@ -223,6 +223,8 @@ interface Script {
   chunks?: string[]
   exitCode?: number
   hang?: boolean
+  /** Stdout chunks the mock opencode child writes before exiting. */
+  opencodeChunks?: string[]
 }
 
 interface SpawnCall {
@@ -240,7 +242,10 @@ function mockSpawn(script: Script, opencodeExit = 0): { spawnImpl: SpawnImpl; ca
     const child = new MockChild()
     calls.push({ command, args, cwd: opts.cwd, env: opts.env, child })
     if (command === 'mock-opencode') {
-      setImmediate(() => child.finish(opencodeExit, null))
+      setImmediate(() => {
+        for (const c of script.opencodeChunks ?? []) child.stdout.write(c)
+        child.finish(opencodeExit, null)
+      })
       return child
     }
     const chunks = script.chunks ?? (script.raw !== undefined ? [script.raw] : (script.frames ?? []).map(line))
@@ -1022,9 +1027,65 @@ describe('dispatch-worker: security-adjacent pre-router', () => {
     assert.equal(calls.length, 1)
     assert.ok(calls.every((c) => c.command !== 'mock-claude'))
     assert.equal(calls[0].command, 'mock-opencode')
-    assert.deepEqual(calls[0].args, ['run', '-m', 'opencode-go/deepseek-v4.1-flash', '--auto', '--archived', 'Audit oracle.'])
+    assert.deepEqual(calls[0].args, [...OPENCODE_ARGS_PREFIX, 'Audit oracle.'])
     assert.equal(calls[0].cwd, worktree)
     assert.equal(readHandoff(worktree).reason, 'pre-routed:security-adjacent')
+  })
+})
+
+// ---------- 4b. opencode --format json event stream ----------
+
+describe('dispatch-worker: opencode --format json events', () => {
+  const ev = (type: string, extra: Record<string, unknown>) => `${JSON.stringify({ type, timestamp: 1, sessionID: 'ses_1', ...extra })}\n`
+  const OC_EVENTS = [
+    ev('step_start', { part: { type: 'step-start' } }),
+    ev('tool_use', { part: { type: 'tool', tool: 'read', state: { status: 'completed', input: { filePath: 'a.ts' } } } }),
+    ev('text', { part: { type: 'text', text: 'Audited the oracle; no issues.' } }),
+    ev('step_finish', { part: { type: 'step-finish', reason: 'stop' } }),
+  ]
+
+  it('collector joins assistant text events across split chunks and ignores activity events', async () => {
+    const lib = (await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'opencode-json-events.mjs')).href)) as {
+      createOpencodeResultCollector(): { push(c: string): void; text(): string }
+    }
+    const c = lib.createOpencodeResultCollector()
+    const all = OC_EVENTS.join('') + ev('text', { part: { type: 'text', text: 'Second block.' } }).trimEnd()
+    for (let i = 0; i < all.length; i += 7) c.push(all.slice(i, i + 7))
+    assert.equal(c.text(), 'Audited the oracle; no issues.\n\nSecond block.')
+    const err = lib.createOpencodeResultCollector()
+    err.push(ev('error', { error: { name: 'APIError', data: { message: 'rate limited' } } }))
+    assert.equal(err.text(), '[opencode error] rate limited')
+    const plain = lib.createOpencodeResultCollector()
+    plain.push('> build · model\nDone.\n')
+    assert.equal(plain.text(), '> build · model\nDone.\n', 'no JSON events -> raw stdout fallback')
+  })
+
+  it('spawns opencode with --format json, keeps raw JSONL in the log, and summarizes only assistant text', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kovo-dispatch-logs-'))
+    tmpRoots.push(dir)
+    const opts = { tier: 'security-adjacent' as const, fallback: 'opencode' as const, prompt: 'Audit oracle.' }
+    const { res, calls, stdout } = await dispatch(opts, { opencodeChunks: OC_EVENTS }, 0, { KOVO_DISPATCH_LOG_DIR: dir })
+    assert.equal(res.exitCode, 0)
+    assert.deepEqual(calls[0].args.slice(0, 4), ['run', '--format', 'json', '-m'])
+    assert.equal(calls[0].args[4], 'opencode-go/deepseek-v4.1-flash')
+    const logLines = readFileSync(String(res.logPath), 'utf8').split('\n').filter((l) => l.startsWith('{'))
+    assert.deepEqual(logLines, OC_EVENTS.map((l) => l.trimEnd()), 'raw JSONL is written to the log untouched')
+    assert.match(stdout, /^\[dispatch-worker\] DONE status=\S+ exit=0 .*model=opencode-go\/deepseek-v4\.1-flash /)
+    assert.ok(stdout.includes('--- result ---\nAudited the oracle; no issues.'))
+    assert.ok(!stdout.includes('"type":'), 'no raw opencode events in the summary')
+  })
+
+  it('registry model stays opencode-go/deepseek-v4.1-flash under --format json', async () => {
+    const seen: string[] = []
+    const { spawnImpl } = mockSpawn({ opencodeChunks: OC_EVENTS }, 0)
+    await mod.runDispatch(
+      { prompt: 'p', tier: 'standard', fallback: 'opencode', worktree: makeWorktree() },
+      {
+        spawnImpl, claudeBin: 'mock-claude', opencodeBin: 'mock-opencode', stdout: sink(), stderr: sink(), env: { PATH: '/usr/bin' },
+        killGraceMs: 50, transientRetryDelayMs: 0, onWorkerModel: (m: string) => seen.push(m),
+      } as never,
+    )
+    assert.deepEqual(seen, ['opencode-go/deepseek-v4.1-flash'])
   })
 })
 

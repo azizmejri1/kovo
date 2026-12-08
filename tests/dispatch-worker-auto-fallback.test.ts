@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(REPO_ROOT, 'scripts', 'dispatch-worker.mjs')
 const EXPECTED = 'claude-opus-5-5'
-const OPENCODE_ARGS_PREFIX = ['run', '-m', 'opencode-go/deepseek-v4.1-flash', '--auto', '--archived']
+const OPENCODE_ARGS_PREFIX = ['run', '--format', 'json', '-m', 'opencode-go/deepseek-v4.1-flash', '--auto', '--archived']
 const TASK = 'Implement the widget stream.'
 
 type Mode = 'implement' | 'review' | 'research'

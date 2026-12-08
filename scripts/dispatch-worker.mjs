@@ -18,7 +18,7 @@
  *    `usage.fallback_credit != null`, or a non-clean exit kills the child,
  *    preserves the worktree untouched, writes `.kovo-handoff.json`, and
  *    escalates (`--fallback handoff` -> exit 42; `--fallback opencode` ->
- *    `opencode run -m opencode-go/deepseek-v4.1-flash --auto --archived`).
+ *    `opencode run --format json -m opencode-go/deepseek-v4.1-flash --auto --archived`).
  *    Transient CLI/network failures (`is_error:*` other than refusal/safety/policy/max-turns,
  *    `claude-no-result-frame`, `claude-spawn-error:*`, `claude-exit:*`, all with safety_stops = 0)
  *    are retried ONCE after a 5s backoff before escalating; safety stops / refusals never retry.
@@ -84,6 +84,7 @@ import { buildScopeArgs, createMemCap, DEFAULT_WORKER_MEM_MAX, memCapToken, MEM_
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { appendSafetyStopLedger, buildSafetyStopEntry, withDefensiveQaBanner } from './check-worker-brief.mjs'
 import { createSubagentInvocationCounter, SUBAGENT_PARALLELISM_LINES } from './lib/dispatch-subagent-velocity.mjs'
+import { createOpencodeResultCollector } from './lib/opencode-json-events.mjs'
 import {
   HANDOFF_POSTCOMMIT_STATUS,
   postCommitStop,
@@ -104,6 +105,8 @@ export const DEFAULT_EXPECTED_MODEL = 'claude-opus-5-5'
 export const OPENCODE_MODEL = 'opencode-go/deepseek-v4.1-flash'
 export const NEXT_TIER = 'gemini-neon'
 export const TERTIARY_TIER = OPENCODE_MODEL
+/** Structured JSONL events (one per line) in the worker log, read by Pino's activity pane. */
+export const OPENCODE_FORMAT_ARGS = Object.freeze(['--format', 'json'])
 export const SECURITY_ADJACENT_REASON = 'pre-routed:security-adjacent'
 /** Model a dispatch actually starts on: security-adjacent + `--fallback opencode` never spawns claude. */
 export const startModel = (opts) =>
@@ -186,7 +189,7 @@ Options:
                                        the repo (default $TMPDIR/${RESEARCH_HANDOFF_DIRNAME}/) (default: implement).
   --fallback <handoff|opencode>        On violation: handoff -> write ${HANDOFF_FILENAME}, exit ${HANDOFF_EXIT_CODE};
                                        opencode -> write ${HANDOFF_FILENAME}, run
-                                       opencode run -m ${OPENCODE_MODEL} --auto --archived <prompt>
+                                       opencode run ${OPENCODE_FORMAT_ARGS.join(' ')} -m ${OPENCODE_MODEL} --auto --archived <prompt>
                                        (default: handoff).
   --auto-fallback <opencode|none>      Only with --tier standard --fallback handoff: on a GENUINE Opus stop
                                        (safety_stops / refusal / downgrade / fallback credit; never a
@@ -444,7 +447,7 @@ export function buildOpencodeInvocation({ worktree, prompt, mode = 'implement', 
   const text = mode === 'research' ? `${RESEARCH_OPENCODE_DIRECTIVE}${prompt}` : prompt
   return {
     command: opencodeBin,
-    args: ['run', '-m', OPENCODE_MODEL, '--auto', '--archived', text],
+    args: ['run', ...OPENCODE_FORMAT_ARGS, '-m', OPENCODE_MODEL, '--auto', '--archived', text],
     env: { ...baseEnv, ...workerEnv },
     envOverrides: {},
     workerEnv,
@@ -880,7 +883,7 @@ export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, veloc
         ? {
             command: opencodeBin,
             binAvailable: opencodeAvailable,
-            args: ['run', '-m', OPENCODE_MODEL, '--auto', '--archived', '<handoff note + prompt>'],
+            args: ['run', ...OPENCODE_FORMAT_ARGS, '-m', OPENCODE_MODEL, '--auto', '--archived', '<handoff note + prompt>'],
             onClean: { exitCode: 0, status: CLEAN_FALLBACK_STATUS },
             onFailure: { exitCode: HANDOFF_EXIT_CODE, status: 'handoff' },
           }
@@ -1095,7 +1098,7 @@ export function formatDispatchSummary({
 function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput, signal, memCap }) {
   const base = buildOpencodeInvocation({ worktree, prompt, mode, baseEnv: env, opencodeBin })
   const { inv, scope } = memCap?.wrap(base, 'opencode') ?? { inv: base, scope: null }
-  writeLine(stderr, `[dispatch-worker] tertiary: ${base.command} run -m ${OPENCODE_MODEL} --auto --archived <prompt> (cwd ${worktree}${scope ? `, scope ${scope.unit}` : ''})`)
+  writeLine(stderr, `[dispatch-worker] tertiary: ${base.command} run ${OPENCODE_FORMAT_ARGS.join(' ')} -m ${OPENCODE_MODEL} --auto --archived <prompt> (cwd ${worktree}${scope ? `, scope ${scope.unit}` : ''})`)
   return new Promise((resolvePromise) => {
     let settled = false
     const done = (code, sig = null) => {
@@ -1414,10 +1417,9 @@ export async function runDispatch(options, deps = {}) {
       `mem_cap=${memCapToken(memCap)} log=${log?.path ?? '-'}${quiet ? '' : ' (stream)'}`,
   )
 
-  let opencodeTail = ''
-  const captureOpencode = (chunk) => {
-    opencodeTail = `${opencodeTail}${String(chunk)}`.slice(-8000)
-  }
+  // Raw JSONL stays untouched in the log; only the summary/verifier read the parsed assistant text.
+  const opencodeResult = createOpencodeResultCollector()
+  const captureOpencode = (chunk) => opencodeResult.push(chunk)
   let claudeState = null
 
   const handoffBase = {
@@ -1458,7 +1460,7 @@ export async function runDispatch(options, deps = {}) {
     if (mem.oom) return fail('failed', `oom-kill:${mem.unit}`)
     if (deps.signal?.aborted) return fail('failed', 'dispatcher-aborted')
     if (oc.exitCode !== 0) return fail('failed', `opencode-exit:${oc.exitCode}`)
-    const check = verifyAutoFallbackOutcome({ mode: opts.mode, worktree, beforeHead, beforeDirty, resultText: opencodeTail })
+    const check = verifyAutoFallbackOutcome({ mode: opts.mode, worktree, beforeHead, beforeDirty, resultText: opencodeResult.text() })
     if (!check.ok) return fail('rejected', check.why)
     const autoFallback = { tool: 'opencode', model: OPENCODE_MODEL, outcome: CLEAN_FALLBACK_STATUS, stopClass, detail: check.why, head: check.head }
     writeHandoff(worktree, { ...record, autoFallback }, handoffPath)
@@ -1579,7 +1581,8 @@ export async function runDispatch(options, deps = {}) {
     }
   }
   const ranOpencode = res.action === 'handoff+opencode' || Boolean(res.autoFallback && res.autoFallback.outcome !== 'unavailable')
-  const resultText = res.action === 'handoff+opencode' ? opencodeTail.trim() : (ranOpencode && opencodeTail.trim()) || claudeState?.resultText
+  const opencodeText = ranOpencode ? opencodeResult.text().trim() : ''
+  const resultText = res.action === 'handoff+opencode' ? opencodeText : opencodeText || claudeState?.resultText
   const models = claudeState?.detectedModels ?? (res.action === 'handoff+opencode' ? [OPENCODE_MODEL] : [])
   const subagents = claudeState?.subagentInvocations ?? 0
   const summary = formatDispatchSummary({
