@@ -7,23 +7,27 @@
  * wall-clock. Never deadlocks: a timeout, crash, model downgrade, or malformed output degrades to
  * `DEGRADED_ASYNC` (exit 0) and is logged to the review queue for Tier 2 async post-merge review.
  *
- * Speed + exhaustiveness: each prompt carries a compact `git diff --stat` plus a `-U2` production diff shard
- * (<= 48 KB). Diffs that fit run as ONE shard (zero extra overhead); larger diffs are split on file boundaries into
- * balanced <= 48 KB shards reviewed IN PARALLEL (up to MAX_PARALLEL_SHARDS at once, all inside the single
- * `--timeout-sec` deadline) and every shard's findings are merged + deduplicated into ONE verdict, so no changed
- * production file is ever silently dropped. Only a single file whose own diff exceeds 48 KB is shown as an excerpt
- * (explicit notice). The reviewer verifies ONLY newly introduced exports/options/fields with `--max-turns 4`.
+ * Depth + exhaustiveness: each prompt carries a compact `git diff --stat` plus a `-U2` production diff shard. Shards
+ * are subsystem-coherent (<= ~280 KB, scripts/lib/opus-review-cache.mjs): a normal PR is ONE holistic session with
+ * full cross-file context; a large PR splits along directory subtrees into a few shards reviewed concurrently, and
+ * every shard's findings are merged + deduplicated into ONE verdict, so no changed production file is ever dropped.
+ * No turn cap: the reviewer reads callers to prove or falsify every candidate. Each shard has its own 300s
+ * no-output stall watchdog (claude `stream-json` frames are the liveness signal) and a 1800s runaway ceiling.
+ * P0-free shard verdicts are cached content-addressed (unchanged subsystems skip review next round), and a round
+ * that follows a BLOCK re-reviews only the delta diff plus the prior P0 list (stateful delta re-review).
  *
  * Review queue (shared with scripts/wave-post-review.mjs): `{ version: 1, entries: [...], waves: [...] }`. Both
  * tools read, normalize, and preserve BOTH arrays through updateReviewQueue (lock + atomic rename + bounded
  * history); legacy bare arrays and partial objects are normalized, corrupt files are never overwritten.
  *
- * Usage: node scripts/opus-diff-review.mjs --base <sha> [--head HEAD] [--cwd <dir>] [--timeout-sec 120]
- *          [--queue-file <path>] [--json]
+ * Usage: node scripts/opus-diff-review.mjs --base <sha> [--head HEAD] [--cwd <dir>] [--timeout-sec 1800]
+ *          [--stall-sec 300] [--queue-file <path>] [--json]
  * Env:   KOVO_OPUS_REVIEW_CMD     hermetic stub run via `bash -c` instead of `claude` (gets
  *                                KOVO_REVIEW_PROMPT_FILE / KOVO_REVIEW_BASE / KOVO_REVIEW_HEAD /
  *                                KOVO_REVIEW_SHARD=<i>/<n>), once per shard
  *        KOVO_REVIEW_QUEUE_FILE   audit queue (default ~/.config/kovo/review-queue.json)
+ *        KOVO_OPUS_REVIEW_CACHE_DIR  verdict + delta cache (default ~/.cache/kovo/opus-review; stub runs cache
+ *                                only into an explicit dir)
  * Exit:  0 PASS / DEGRADED_ASYNC / skipped, 1 BLOCK (un-overridden P0), 2 usage error.
  */
 import { spawn, spawnSync } from 'node:child_process'
@@ -31,12 +35,17 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, stat
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { CLAUDE_KILL_SWITCH_ENV, DEFAULT_EXPECTED_MODEL, REVIEW_TOOLS, isExpectedModel } from './dispatch-worker.mjs'
+import { CLAUDE_KILL_SWITCH_ENV, DEFAULT_EXPECTED_MODEL, REVIEW_TOOLS, createStreamParser, isExpectedModel } from './dispatch-worker.mjs'
+import {
+  RUNAWAY_CEILING_SEC, SHARD_DIFF_BYTES, STALL_TIMEOUT_SEC, armReviewWatchdog, cutAtLine, findDeltaState, planDeltaShard, planDiffShards,
+  readShardCache, resolveReviewCacheDir, reviewerIdentity, sha256, shardCacheKey, writeDeltaState, writeShardCache,
+} from './lib/opus-review-cache.mjs'
 import { writeFileAtomic } from './sync-priorities.mjs'
 
-export const DEFAULT_TIMEOUT_SEC = 120
-/** Hard turn ceiling passed to `claude --print --max-turns`: diff is inline, so a few targeted Greps suffice. */
-export const REVIEWER_MAX_TURNS = 4
+/** Per-shard runaway ceiling (`--timeout-sec`); merge-batch sizes its backstop from it. */
+export const DEFAULT_TIMEOUT_SEC = RUNAWAY_CEILING_SEC
+/** Per-shard no-output stall watchdog (`--stall-sec`). */
+export const DEFAULT_STALL_SEC = STALL_TIMEOUT_SEC
 export const REVIEW_MODEL = DEFAULT_EXPECTED_MODEL
 export const RULE_IDS = Object.freeze(['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8'])
 /** R8 (layer / god-file creep) is advisory: always P1, never blocks a merge. */
@@ -46,27 +55,26 @@ export const QUEUE_MAX_ENTRIES = 500
 export const QUEUE_MAX_WAVES = 200
 export const QUEUE_VERSION = 1
 /**
- * Inline production-diff ceiling per review shard. Larger diffs are sharded on file boundaries; only a single file
- * whose own diff exceeds it is cut at a line boundary into an excerpt with an explicit notice.
+ * Inline production-diff ceiling per subsystem review shard. Larger diffs are sharded along directory subtrees; only
+ * a single file whose own diff exceeds it is cut at a line boundary into an excerpt with an explicit notice.
  */
-export const MAX_PROMPT_DIFF_BYTES = 48 * 1024
-/** Review shards run concurrently (each is one `claude --print` session); extra shards queue behind them. */
-export const MAX_PARALLEL_SHARDS = 4
+export const MAX_PROMPT_DIFF_BYTES = SHARD_DIFF_BYTES
 /** Unified-diff context lines for the inline production diff. */
 export const PROMPT_DIFF_CONTEXT_LINES = 2
 /** `git diff --stat` ceiling in the prompt. */
 export const MAX_PROMPT_DIFF_STAT_BYTES = 6 * 1024
-/** Reviewer stdout ceiling (claude json envelope is a few KB; anything larger is malformed). */
+/** Raw (non-`stream-json`) reviewer stdout ceiling; stream frames are parsed incrementally and never buffered. */
 export const MAX_REVIEW_STDOUT_BYTES = 4 << 20
 export const MIN_OVERRIDE_REASON_CHARS = 8
 const QUEUE_LOCK_WAIT_MS = 2_000
 const QUEUE_LOCK_STALE_MS = 30_000
 
 export const USAGE = `Usage: node scripts/opus-diff-review.mjs --base <sha> [--head HEAD] [--cwd <dir>]
-         [--timeout-sec ${DEFAULT_TIMEOUT_SEC}] [--queue-file <path>] [--json]
+         [--timeout-sec ${DEFAULT_TIMEOUT_SEC}] [--stall-sec ${DEFAULT_STALL_SEC}] [--queue-file <path>] [--json]
 
 8-Rule Claude Opus Architecture & Seam Gate over <base>..<head>. Exit 0 PASS / DEGRADED_ASYNC,
-1 BLOCK (un-overridden P0 finding), 2 usage error. Override a rule with a commit trailer:
+1 BLOCK (un-overridden P0 finding), 2 usage error. --timeout-sec is the per-shard runaway ceiling,
+--stall-sec the per-shard no-output watchdog. Override a rule with a commit trailer:
   Review-override: R2 <concrete reason, >= ${MIN_OVERRIDE_REASON_CHARS} chars>
 `
 
@@ -125,6 +133,9 @@ export function buildPrompt({
   allFiles = files,
   shardIndex = 1,
   shardCount = 1,
+  priorP0 = [],
+  deltaFrom = '',
+  deltaFiles = [],
 }) {
   const truncated = truncatedFiles.length > 0
   const sharded = shardCount > 1
@@ -133,11 +144,10 @@ Review ONLY the production diff below (${base}..${head}). Report real architectu
 nitpicks, naming opinions, or speculative concerns. Never quote raw probe/exploit strings in proofs; refer to
 them by class.
 
-SPEED CONTRACT (hard limit: ${REVIEWER_MAX_TURNS} turns, then you are cut off and the review is lost):
-- The diff is inline below; do NOT re-read changed files that are already shown in full.
-- Verify ONLY symbols NEWLY introduced by this diff (exports, tools, options, return fields): at most one or two
-  targeted Grep calls for their callers in src/ and worker/. Do not wander into unrelated files or modules.
-- Then emit your JSON verdict IMMEDIATELY. A candidate you could not confirm within budget is NOT reported.
+VERIFICATION CONTRACT (full depth, no turn budget):
+- Use Read/Grep/Glob as much as you need: read callers, callees and the surrounding module of every symbol the
+  diff introduces or changes, and PROVE or FALSIFY each candidate against the code before deciding.
+- Report only findings you verified; drop a candidate only after you falsified it.
 
 EXHAUSTIVE CONTRACT (one pass, no follow-up rounds):
 - Check EVERY rule R1-R8 against EVERY file in the diff below, file by file. Do not stop after the first one or
@@ -180,24 +190,27 @@ ${files.map((f) => `- ${f}`).join('\n')}
 ` : ''}
 Diff stat (whole range):
 ${diffStat.trim() || '(empty)'}
-${truncated ? `
+${priorP0.length ? `
+PRIOR P0 FINDINGS (an earlier round of this review blocked on these; verify EACH against the current code):
+${priorP0.map((f) => `- ${f.ruleId} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.proof}`).join('\n')}
+Report a prior finding again (same ruleId + file) when it still holds; omit it only when you verified it is fixed.
+` : ''}${deltaFrom ? `
+DELTA RE-REVIEW: the diff below is ONLY the delta ${deltaFrom}..${head} of this shard (${deltaFiles.length} changed file(s));
+the rest of the shard was reviewed last round and was clean apart from the prior findings above. Check every
+rule R1-R8 exhaustively against the delta; do not re-audit unchanged code beyond what verifying them needs.
+` : ''}${truncated ? `
 DIFF EXCERPT: showing ${diffBytes} of ${totalDiffBytes} bytes (per-file cap ${MAX_PROMPT_DIFF_BYTES}). The diff of each file below
 alone exceeds the cap and is shown as a leading excerpt; Grep them ONLY for the newly introduced symbols named
 in the stat/diff, never Read them whole:
 ${truncatedFiles.map((f) => `- ${f}`).join('\n')}
 ` : ''}
-Production diff (-U${PROMPT_DIFF_CONTEXT_LINES}):
+${deltaFrom ? `Delta diff ${deltaFrom}..${head}` : 'Production diff'} (-U${PROMPT_DIFF_CONTEXT_LINES}):
 ${diff}
 `
 }
 
-/** Cut `text` to at most `maxBytes` UTF-8 bytes, ending on a line boundary. */
-function cutAtLine(text, maxBytes) {
-  if (maxBytes <= 0) return ''
-  const head = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8')
-  const nl = head.lastIndexOf('\n')
-  return nl >= 0 ? head.slice(0, nl + 1) : ''
-}
+/** Review-contract version for the verdict cache: any prompt/contract edit invalidates every cached verdict. */
+export const REVIEW_CONTRACT_VERSION = sha256([buildPrompt.toString(), MAX_PROMPT_DIFF_BYTES, REVIEW_MODEL].join('\n')).slice(0, 16)
 
 /** Compact `git diff --stat` over the whole range, bounded by MAX_PROMPT_DIFF_STAT_BYTES. */
 export function collectDiffStat(cwd, base, head) {
@@ -214,47 +227,7 @@ export function collectFileDiffs(cwd, base, head, files) {
   })
 }
 
-/**
- * Split per-file diffs into balanced review shards of <= `maxBytes` each, never splitting or dropping a file.
- * A diff that fits in `maxBytes` is ONE shard. Otherwise files are packed largest-first into the least-loaded
- * shard that still fits (starting from ceil(total / maxBytes) shards, opening another only when none fits), and
- * each shard lists its files in the original order. A single file whose own diff exceeds `maxBytes` is cut at a
- * line boundary into an excerpt with an explicit marker and reported in that shard's `truncatedFiles`.
- * Returns `[{ files, diff, truncatedFiles, diffBytes, totalDiffBytes }]` (empty input -> one empty shard).
- */
-export function planDiffShards(fileDiffs, maxBytes = MAX_PROMPT_DIFF_BYTES) {
-  const items = fileDiffs.map(({ file, diff, bytes = Buffer.byteLength(diff) }, order) => {
-    if (bytes <= maxBytes) return { file, order, text: diff, bytes, truncated: false }
-    const marker = `[... ${file}: diff excerpt, ${bytes} bytes exceed the ${maxBytes}-byte per-file cap ...]\n`
-    const text = `${cutAtLine(diff, maxBytes - Buffer.byteLength(marker))}${marker}`
-    return { file, order, text, bytes, truncated: true }
-  })
-  const cost = (it) => Buffer.byteLength(it.text)
-  const total = items.reduce((n, it) => n + cost(it), 0)
-  const bins = Array.from({ length: Math.max(1, Math.ceil(total / maxBytes)) }, () => ({ items: [], bytes: 0 }))
-  for (const it of [...items].sort((a, b) => cost(b) - cost(a) || a.order - b.order)) {
-    let best = null
-    for (const bin of bins) if (bin.bytes + cost(it) <= maxBytes && (!best || bin.bytes < best.bytes)) best = bin
-    if (!best) bins.push((best = { items: [], bytes: 0 }))
-    best.items.push(it)
-    best.bytes += cost(it)
-  }
-  const shards = bins
-    .filter((bin) => bin.items.length)
-    .map((bin) => bin.items.sort((a, b) => a.order - b.order))
-    .sort((a, b) => a[0].order - b[0].order)
-    .map((its) => {
-      const diff = its.map((it) => it.text).join('')
-      return {
-        files: its.map((it) => it.file),
-        diff,
-        truncatedFiles: its.filter((it) => it.truncated).map((it) => it.file),
-        diffBytes: Buffer.byteLength(diff),
-        totalDiffBytes: its.reduce((n, it) => n + it.bytes, 0),
-      }
-    })
-  return shards.length ? shards : [{ files: [], diff: '', truncatedFiles: [], diffBytes: 0, totalDiffBytes: 0 }]
-}
+export { planDiffShards }
 
 /** `collectFileDiffs` + `planDiffShards`: the review shards for `files` over base..head. */
 export function collectDiffShards(cwd, base, head, files, maxBytes = MAX_PROMPT_DIFF_BYTES) {
@@ -317,21 +290,6 @@ export function mergeShardFindings(findingLists) {
     }
   })
   return out
-}
-
-/** Run `fn(item, index)` over `items` with at most `limit` in flight; results keep input order. */
-async function mapWithConcurrency(items, limit, fn) {
-  const results = new Array(items.length)
-  let next = 0
-  const worker = async () => {
-    while (next < items.length) {
-      const i = next
-      next += 1
-      results[i] = await fn(items[i], i)
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
-  return results
 }
 
 /** Downgrade overridden rule findings; BLOCK iff an un-overridden P0 remains. */
@@ -420,13 +378,26 @@ export function appendQueue(queueFile, entries) {
   }
 }
 
-/** Read-only, pinned-model, turn-capped `claude --print` argv for the reviewer. */
+/**
+ * Read-only, pinned-model `claude --print` argv for the reviewer. No turn cap: liveness comes from the
+ * `stream-json` frames (partial messages included) that feed the stall watchdog.
+ */
 export function claudeReviewArgs() {
-  return ['-p', '--safe-mode', '--tools', REVIEW_TOOLS, '--no-session-persistence', '--model', REVIEW_MODEL, '--max-turns', String(REVIEWER_MAX_TURNS), '--output-format', 'json']
+  return [
+    '-p', '--safe-mode', '--tools', REVIEW_TOOLS, '--no-session-persistence', '--model', REVIEW_MODEL,
+    '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+  ]
 }
 
-/** Run the reviewer (claude or the KOVO_OPUS_REVIEW_CMD stub) with a hard timeout that kills the process group. */
-export function runReviewer({ cwd, prompt, promptFile, base, head, timeoutSec, env = process.env, shard = '1/1' }) {
+/**
+ * Run the reviewer (claude or the KOVO_OPUS_REVIEW_CMD stub) under the per-shard watchdog: `stallSec` without any
+ * stdout/stderr output, or `ceilingSec` in total, kills the process group. `stream-json` frames are inspected live
+ * (pinned model, error / refusal results) and the final `result` text is returned; a stub's plain stdout is
+ * returned as-is.
+ */
+export function runReviewer({
+  cwd, prompt, promptFile, base, head, stallSec = DEFAULT_STALL_SEC, ceilingSec = DEFAULT_TIMEOUT_SEC, env = process.env, shard = '1/1',
+}) {
   const stub = env.KOVO_OPUS_REVIEW_CMD || ''
   const childEnv = {
     ...env,
@@ -436,33 +407,94 @@ export function runReviewer({ cwd, prompt, promptFile, base, head, timeoutSec, e
     KOVO_REVIEW_HEAD: head,
     KOVO_REVIEW_SHARD: shard,
   }
-  const [cmd, args] = stub
-    ? ['bash', ['-c', stub]]
-    : ['claude', claudeReviewArgs()]
+  const [cmd, args] = stub ? ['bash', ['-c', stub]] : ['claude', claudeReviewArgs()]
   return new Promise((done) => {
     let settled = false
     let out = ''
     let overflow = false
-    const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); done(r) } }
-    const child = spawn(cmd, args, { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'ignore'], detached: true })
-    const timer = setTimeout(() => {
-      try { process.kill(-child.pid, 'SIGKILL') } catch { /* already exited */ }
-      finish({ ok: false, reason: `timeout after ${timeoutSec}s` })
-    }, timeoutSec * 1000)
-    child.stdout.on('data', (c) => { if (out.length + c.length > MAX_REVIEW_STDOUT_BYTES) overflow = true; else out += c })
+    let watchdog = null
+    const stream = createStreamParser(REVIEW_MODEL)
+    const finish = (r) => { if (!settled) { settled = true; watchdog?.clear(); done(r) } }
+    const child = spawn(cmd, args, { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], detached: true })
+    watchdog = armReviewWatchdog({ child, stallSec, ceilingSec, onTimeout: (reason) => finish({ ok: false, reason }) })
+    child.stdout.on('data', (c) => {
+      watchdog.touch()
+      stream.push(c)
+      if (out.length + c.length > MAX_REVIEW_STDOUT_BYTES) overflow = true
+      else out += c
+    })
+    child.stderr.on('data', () => watchdog.touch())
     child.stdin.on('error', () => { /* reviewer stub that never reads stdin: EPIPE is expected */ })
     child.on('error', (err) => finish({ ok: false, reason: `spawn-error: ${err.code || err.message}` }))
     child.on('close', (code, signal) => {
-      if (overflow) finish({ ok: false, reason: `reviewer stdout exceeded ${MAX_REVIEW_STDOUT_BYTES} bytes` })
-      else if (code !== 0) finish({ ok: false, reason: `reviewer exit ${code ?? signal}` })
+      const violation = stream.end()
+      const { sawResult, resultText } = stream.state
+      if (code !== 0) finish({ ok: false, reason: `reviewer exit ${code ?? signal}${violation ? ` (${violation.reason})` : ''}` })
+      else if (violation) finish({ ok: false, reason: `reviewer stream violation: ${violation.reason}` })
+      else if (sawResult && typeof resultText === 'string') finish({ ok: true, stdout: resultText })
+      else if (sawResult) finish({ ok: false, reason: 'reviewer result frame has no text' })
+      else if (overflow) finish({ ok: false, reason: `reviewer stdout exceeded ${MAX_REVIEW_STDOUT_BYTES} bytes` })
       else finish({ ok: true, stdout: out })
     })
     child.stdin.end(prompt)
   })
 }
 
+/** `git merge-base --is-ancestor a b`; an unknown / pruned commit is "not an ancestor" (full review), with a note. */
+function isAncestor(cwd, a, b) {
+  const r = spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd, encoding: 'utf8' })
+  if (r.status === 0 || r.status === 1) return r.status === 0
+  process.stderr.write(`opus-diff-review: ancestry check ${a.slice(0, 8)}..${b.slice(0, 8)} failed (${r.status}); full review\n`)
+  return false
+}
+
+/**
+ * Review one shard: content-addressed cache hit, else delta re-review (prior P0s + delta diff) when a prior BLOCK
+ * of this lineage exists, else a full shard review. Returns `{ shard, label, parsed, reason, source }`.
+ */
+async function reviewShard({ shard, i, shardCount, ctx }) {
+  const { cwd, baseSha, headSha, files, diffStat, tmp, cacheDir, contract, delta, stallSec, timeoutSec, env } = ctx
+  const label = `${i + 1}/${shardCount}`
+  const key = shardCacheKey({ fileDiffs: shard.fileDiffs, ...contract })
+  const cached = readShardCache(cacheDir, key)
+  if (cached) return { shard, label, parsed: cached, reason: '', source: 'cache' }
+  const plan = delta ? planDeltaShard({ shard, delta, deltaFileDiffs: collectFileDiffs(cwd, delta.priorHead, headSha, shard.files) }) : null
+  if (plan?.reuse) return { shard, label, parsed: plan.reuse, reason: '', source: 'delta-unchanged' }
+  const useDelta = Boolean(plan) && plan.diffBytes <= MAX_PROMPT_DIFF_BYTES
+  const promptFile = join(tmp, `prompt-${i + 1}.md`)
+  const prompt = buildPrompt({
+    base: baseSha,
+    head: headSha,
+    allFiles: files,
+    diffStat,
+    shardIndex: i + 1,
+    shardCount,
+    ...shard,
+    priorP0: plan?.priorP0 ?? [],
+    ...(useDelta ? { diff: plan.diff, diffBytes: plan.diffBytes, totalDiffBytes: plan.diffBytes, truncatedFiles: [] } : {}),
+    ...(useDelta ? { deltaFrom: delta.priorHead, deltaFiles: plan.deltaFiles } : {}),
+  })
+  writeFileSync(promptFile, prompt, { mode: 0o600 })
+  const rr = await runReviewer({
+    cwd, prompt, promptFile, base: baseSha, head: headSha, stallSec, ceilingSec: timeoutSec, env, shard: label,
+  })
+  if (!rr.ok) return { shard, label, parsed: null, reason: rr.reason, source: 'review' }
+  let parsed
+  try {
+    parsed = parseReviewOutput(rr.stdout, { cwd })
+  } catch (err) {
+    return { shard, label, parsed: null, reason: `malformed reviewer output: ${err.message}`, source: 'review' }
+  }
+  // A P0-free verdict (full or delta) means the whole shard content is clean: reusable next round.
+  writeShardCache(cacheDir, key, { parsed, files: shard.files })
+  return { shard, label, parsed, reason: '', source: useDelta ? 'delta' : 'review' }
+}
+
 /** Full review over base..head. Never throws for reviewer failures (those degrade); git/usage errors do throw. */
-export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), timeoutSec = DEFAULT_TIMEOUT_SEC, queueFile = defaultQueueFile(), env = process.env, now = Date.now }) {
+export async function runReview({
+  base, head = 'HEAD', cwd = process.cwd(), timeoutSec = DEFAULT_TIMEOUT_SEC, stallSec = DEFAULT_STALL_SEC, queueFile = defaultQueueFile(),
+  env = process.env, now = Date.now,
+}) {
   const t0 = now()
   const baseSha = git(cwd, ['rev-parse', '--verify', `${base}^{commit}`]).trim()
   const headSha = git(cwd, ['rev-parse', '--verify', `${head}^{commit}`]).trim()
@@ -474,35 +506,21 @@ export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), time
   for (const r of rejected) process.stderr.write(`opus-diff-review: ignoring Review-override ${r.ruleId} on ${r.commit.slice(0, 8)} (reason must be concrete, >= ${MIN_OVERRIDE_REASON_CHARS} chars)\n`)
   const tmp = mkdtempSync(join(tmpdir(), 'kovo-opus-review-'))
   try {
-    const diffStat = collectDiffStat(cwd, baseSha, headSha)
+    const cacheDir = resolveReviewCacheDir(env)
+    const contract = { reviewer: reviewerIdentity(env, REVIEW_MODEL), contractVersion: REVIEW_CONTRACT_VERSION }
+    const delta = findDeltaState(cacheDir, { base: baseSha, head: headSha, ...contract, isAncestor: (a, b) => isAncestor(cwd, a, b) })
     const shards = collectDiffShards(cwd, baseSha, headSha, files)
-    // One wall-clock ceiling for the whole review: shards queued behind MAX_PARALLEL_SHARDS get the time left.
-    const deadline = Date.now() + timeoutSec * 1000
-    const results = await mapWithConcurrency(shards, MAX_PARALLEL_SHARDS, async (shard, i) => {
-      const label = `${i + 1}/${shards.length}`
-      const remainingSec = (deadline - Date.now()) / 1000
-      if (remainingSec <= 0) return { shard, label, parsed: null, reason: `timeout after ${timeoutSec}s (shard not started)` }
-      const promptFile = join(tmp, `prompt-${i + 1}.md`)
-      const prompt = buildPrompt({
-        base: baseSha,
-        head: headSha,
-        allFiles: files,
-        diffStat,
-        shardIndex: i + 1,
-        shardCount: shards.length,
-        ...shard,
-      })
-      writeFileSync(promptFile, prompt, { mode: 0o600 })
-      const rr = await runReviewer({ cwd, prompt, promptFile, base: baseSha, head: headSha, timeoutSec: remainingSec, env, shard: label })
-      if (!rr.ok) return { shard, label, parsed: null, reason: rr.reason }
-      try {
-        return { shard, label, parsed: parseReviewOutput(rr.stdout, { cwd }), reason: '' }
-      } catch (err) {
-        return { shard, label, parsed: null, reason: `malformed reviewer output: ${err.message}` }
-      }
-    })
+    const diffStat = collectDiffStat(cwd, baseSha, headSha)
+    const ctx = { cwd, baseSha, headSha, files, diffStat, tmp, cacheDir, contract, delta, stallSec, timeoutSec, env }
+    // Every shard starts at once with its own watchdog: no shared deadline, no unstarted shard.
+    const results = await Promise.all(shards.map((shard, i) => reviewShard({ shard, i, shardCount: shards.length, ctx })))
     const ok = results.filter((r) => r.parsed)
     const failed = results.filter((r) => !r.parsed)
+    const stats = {
+      shards: shards.length,
+      cachedShards: results.filter((r) => r.source === 'cache').length,
+      ...(delta ? { deltaFrom: delta.priorHead } : {}),
+    }
     const reason =
       shards.length === 1
         ? failed.map((r) => r.reason).join('')
@@ -512,7 +530,7 @@ export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), time
       : []
     if (!ok.length) {
       appendQueue(queueFile, degradedEntries)
-      return done({ verdict: 'DEGRADED_ASYNC', reason, findings: [], overrides, shards: shards.length })
+      return done({ verdict: 'DEGRADED_ASYNC', reason, findings: [], overrides, ...stats })
     }
     const applied = applyOverrides(mergeShardFindings(ok.map((r) => r.parsed.findings)), overrides)
     const usedOverrides = overrides.filter((o) => applied.findings.some((f) => f.overridden && f.ruleId === o.ruleId))
@@ -521,6 +539,10 @@ export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), time
       ...applied.findings.filter((f) => f.severity === 'P1' && !f.overridden).map((f) => ({ type: 'P1_FINDING', base: baseSha, head: headSha, ...f, ts })),
       ...applied.findings.filter((f) => f.overridden).map((f) => ({ type: 'OVERRIDE', base: baseSha, head: headSha, ...f, ts })),
     ])
+    // Only a COMPLETE review anchors the next round's delta re-review (a failed shard was never reviewed).
+    if (!failed.length) {
+      writeDeltaState(cacheDir, { base: baseSha, head: headSha, ...contract, p0: applied.blocking, findings: applied.findings })
+    }
     const reviewerVerdict = ok.some((r) => r.parsed.reviewerVerdict === 'BLOCK') ? 'BLOCK' : 'PASS'
     // A partially failed review still BLOCKs on a confirmed P0; otherwise the unreviewed shards degrade it.
     const verdict = failed.length && applied.verdict !== 'BLOCK' ? 'DEGRADED_ASYNC' : applied.verdict
@@ -531,7 +553,7 @@ export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), time
       findings: applied.findings,
       blocking: applied.blocking,
       overrides: usedOverrides,
-      shards: shards.length,
+      ...stats,
     })
   } finally {
     rmSync(tmp, { recursive: true, force: true })
@@ -539,7 +561,10 @@ export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), time
 }
 
 export function parseArgs(argv) {
-  const o = { base: '', head: 'HEAD', cwd: process.cwd(), timeoutSec: DEFAULT_TIMEOUT_SEC, queueFile: '', json: false, help: false }
+  const o = {
+    base: '', head: 'HEAD', cwd: process.cwd(), timeoutSec: DEFAULT_TIMEOUT_SEC, stallSec: DEFAULT_STALL_SEC,
+    queueFile: '', json: false, help: false,
+  }
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]
     const [flag, inline] = a.startsWith('--') && a.includes('=') ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a, undefined]
@@ -552,6 +577,9 @@ export function parseArgs(argv) {
     else if (flag === '--timeout-sec') {
       o.timeoutSec = Number(val())
       if (!Number.isFinite(o.timeoutSec) || o.timeoutSec <= 0) throw new Error('--timeout-sec must be a positive number')
+    } else if (flag === '--stall-sec') {
+      o.stallSec = Number(val())
+      if (!Number.isFinite(o.stallSec) || o.stallSec <= 0) throw new Error('--stall-sec must be a positive number')
     } else if (flag === '--json') o.json = true
     else throw new Error(`unknown argument: ${a}`)
   }
@@ -562,8 +590,9 @@ export function parseArgs(argv) {
 export function formatText(r) {
   const status = `${r.verdict}${r.skipped ? ` (skipped: ${r.reason})` : r.reason ? ` (${r.reason})` : ''}`
   const range = `${r.base.slice(0, 8)}..${r.head.slice(0, 8)}`
-  const shardNote = r.shards > 1 ? ` shards=${r.shards}` : ''
-  const head = `opus-diff-review: ${status} ${range} files=${r.files.length}${shardNote} in ${(r.elapsedMs / 1000).toFixed(1)}s`
+  const shardNote = `${r.shards > 1 ? ` shards=${r.shards}` : ''}${r.cachedShards ? ` cached=${r.cachedShards}` : ''}`
+  const deltaNote = r.deltaFrom ? ` delta-from=${r.deltaFrom.slice(0, 8)}` : ''
+  const head = `opus-diff-review: ${status} ${range} files=${r.files.length}${shardNote}${deltaNote} in ${(r.elapsedMs / 1000).toFixed(1)}s`
   const lines = r.findings.map((f) => `  ${f.overridden ? 'OVERRIDDEN ' : ''}${f.severity} ${f.ruleId} ${f.file}${f.line ? `:${f.line}` : ''} — ${f.proof}`)
   return `${[head, ...lines].join('\n')}\n`
 }
@@ -573,7 +602,8 @@ async function main(argv) {
   try { o = parseArgs(argv) } catch (e) { process.stderr.write(`opus-diff-review: ${e.message}\n${USAGE}`); return 2 }
   if (o.help) { process.stdout.write(USAGE); return 0 }
   let r
-  try { r = await runReview({ base: o.base, head: o.head, cwd: o.cwd, timeoutSec: o.timeoutSec, queueFile: o.queueFile || defaultQueueFile() }) } catch (e) {
+  const { base, head, cwd, timeoutSec, stallSec } = o
+  try { r = await runReview({ base, head, cwd, timeoutSec, stallSec, queueFile: o.queueFile || defaultQueueFile() }) } catch (e) {
     process.stderr.write(`opus-diff-review: ${e.message}\n`)
     return 2
   }
