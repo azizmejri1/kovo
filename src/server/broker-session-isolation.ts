@@ -3,6 +3,7 @@ import type { MintedPersonaSession } from './boundary/custody/vault.ts'
 import { getPrincipalCustodyStore } from './boundary/custody/principal.ts'
 import type { NamedSecret } from './redact.ts'
 import type { BoundaryStore as Store } from './core/ports/boundary-storage.ts'
+import type { BrokerReauthHandler, BrokerReauthOptions } from './boundary/transport/broker-types.ts'
 
 export interface IsolatedPersonaSession {
   headers: Record<string, string>
@@ -449,11 +450,16 @@ export async function refreshBrokerPersonaHeadersForRetry(params: {
   isolatedKey: string | null
   isolatedSessions: IsolatedSessionCache
   mintIsolatedSession?: MintIsolatedSessionHandler
-  reauthHandler?: (personaHandle: string, runId?: string, origin?: string) => Promise<boolean | void>
+  reauthHandler?: BrokerReauthHandler
+  /** Caller-bound exchange signal: the re-auth settles `{ ok: false }` once it (or the re-auth deadline) aborts. */
+  callerSignal?: AbortSignal | undefined
+  /** Pool credential generation the caller's persona headers were served under (single-flight generation dedup). */
+  observedGeneration?: number | undefined
   rebuildSharedHeaders: () => Record<string, string> | null
   clearJarCookies: (rebuilt: Record<string, string> | null) => void
 }): Promise<{ ok: boolean; rebuilt?: Record<string, string> }> {
-  const { runId, reauthRunId, initialOrigin, urlOrigin, personaHandle, isolatedKey, isolatedSessions, mintIsolatedSession, reauthHandler, rebuildSharedHeaders, clearJarCookies } = params
+  const { runId, reauthRunId, initialOrigin, urlOrigin, personaHandle, isolatedKey, isolatedSessions, mintIsolatedSession } = params
+  const { reauthHandler, callerSignal, observedGeneration, rebuildSharedHeaders, clearJarCookies } = params
   if (isolatedKey && mintIsolatedSession) {
     isolatedSessions.evictEntry(runId, isolatedKey, personaHandle, initialOrigin)
     const reminted = await isolatedSessions.getOrMint({ runId, sessionKey: isolatedKey, personaHandle, origin: initialOrigin }, mintIsolatedSession)
@@ -461,10 +467,31 @@ export async function refreshBrokerPersonaHeadersForRetry(params: {
     clearJarCookies(reminted.headers)
     return { ok: true, rebuilt: reminted.headers }
   }
-  if (!reauthHandler) return { ok: false }
-  const refreshed = await reauthHandler(personaHandle, reauthRunId, urlOrigin).catch(() => false)
-  if (refreshed === false) return { ok: false }
+  if (!reauthHandler || callerSignal?.aborted) return { ok: false }
+  const signal = brokerReauthSignal(callerSignal)
+  const options: BrokerReauthOptions = { signal, ...(observedGeneration !== undefined ? { observedGeneration } : {}) }
+  const pending = reauthHandler(personaHandle, reauthRunId, urlOrigin, options).catch(() => false)
+  if ((await settleBeforeAbort(pending, signal)) === false || signal.aborted) return { ok: false }
   const rebuilt = rebuildSharedHeaders()
   clearJarCookies(rebuilt)
   return { ok: true, ...(rebuilt ? { rebuilt } : {}) }
+}
+
+/** Wall-clock ceiling of one broker-triggered persona re-auth (browser re-login included), beside the caller signal. */
+export const BROKER_REAUTH_DEADLINE_MS = 15_000
+
+/** Abort signal bounding one broker-triggered re-auth: the caller's signal (when bound) plus the re-auth deadline. */
+function brokerReauthSignal(callerSignal?: AbortSignal): AbortSignal {
+  const deadline = AbortSignal.timeout(BROKER_REAUTH_DEADLINE_MS)
+  return callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline
+}
+
+/** Settle with `pending`, or with `false` once `signal` aborts first (the abort listener is always removed). */
+function settleBeforeAbort<T>(pending: Promise<T>, signal: AbortSignal | undefined): Promise<T | false> {
+  if (!signal) return pending
+  return new Promise<T | false>(resolve => {
+    const onAbort = (): void => resolve(false)
+    signal.addEventListener('abort', onAbort, { once: true })
+    void pending.then(resolve).finally(() => signal.removeEventListener('abort', onAbort))
+  })
 }

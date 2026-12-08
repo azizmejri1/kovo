@@ -390,6 +390,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     personaHandle: string
     isolatedKey: string | null
     jar: SessionJar | undefined
+    callerSignal: AbortSignal | undefined
   }) {
     const { req, grant, initialOrigin, urlOrigin, personaHandle, isolatedKey, jar } = params
     const reauthRunId = req.runId ?? grant.scopePolicy?.runId ?? undefined
@@ -405,6 +406,8 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
         ? { mintIsolatedSession: this.mintIsolatedSessionHandler }
         : {}),
       ...(this.reauthHandler !== undefined ? { reauthHandler: this.reauthHandler } : {}),
+      callerSignal: params.callerSignal,
+      observedGeneration: grant.personas?.get(personaHandle)?.session?.generation,
       rebuildSharedHeaders: () => {
         const p = grant.personas?.get(personaHandle)
         return p ? buildPersonaHeader(p, initialOrigin) : null

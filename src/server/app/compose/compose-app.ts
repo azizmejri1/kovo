@@ -73,16 +73,23 @@ function wireOwnedBroker(
   storage: Store,
   personaAuth: PersonaAuthManager,
 ): RequestBroker {
-  broker.setReauth(async (personaHandle, runId) => {
-    if (!runId) return personaAuth.requestReauth(personaHandle)
+  // The broker's caller signal and observed pool generation bound every re-auth (abort + single-flight dedup).
+  broker.setReauth(async (personaHandle, runId, _origin, options) => {
+    const { signal, observedGeneration } = options ?? {}
+    if (!runId)
+      return personaAuth.requestReauth(personaHandle, observedGeneration, undefined, signal)
     if (personaAuth.sessions.has(personaHandle, runId))
-      return personaAuth.requestReauth(personaHandle, undefined, runId)
-    if (await personaAuth.requestReauth(personaHandle, undefined, runId)) return true
+      return personaAuth.requestReauth(personaHandle, observedGeneration, runId, signal)
+    if (await personaAuth.requestReauth(personaHandle, observedGeneration, runId, signal))
+      return true
     const probe = personaAuth.cloneSession(personaHandle)
     if (!probe) return false
     const isUnscoped = !probe.runId
     probe.dispose()
-    return isUnscoped ? personaAuth.requestReauth(personaHandle) : false
+    // The observed generation belongs to the run-scoped entry: never dedup the unscoped fallback against it.
+    return isUnscoped
+      ? personaAuth.requestReauth(personaHandle, undefined, undefined, signal)
+      : false
   })
   broker.setMintIsolatedSession(({ personaHandle, runId, origin }) =>
     personaAuth.mintIsolatedPersonaSession(personaHandle, runId, { storage, origin }),
