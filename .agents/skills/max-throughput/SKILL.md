@@ -35,10 +35,13 @@ runs and **how wide**, not what counts as acceptance.
 ## 1. General multi-node remote compute pool (`1 → N` workers)
 
 **The pool.** The registry is `KOVO_COMPUTE_POOL` (JSON or a comma list), else
-`~/.config/kovo/compute-pool.json`, else `local` + `kovo-worker-1`. Remote
+`~/.config/kovo/compute-pool.json`, else the 3-node default (`local` +
+`kovo-worker-1` + `kovo-worker-2`, `scripts/lib/pool-profiles.mjs`). Remote
 nodes are reached over Tailscale SSH with `BatchMode=yes` (never interactive
-prompts). Reference node:
-`kovo-worker-1` — 32 CPUs / 91 GB RAM / 1.8 TB NVMe / `/dev/kvm` / Docker. Treat
+prompts). Topology: `local` is the interactive desktop; `kovo-worker-1` and
+`kovo-worker-2` are headless 96-core / `/dev/kvm` / Docker workers, each hosting
+4 warm-farm targets (4+4 split in `~/.config/kovo/warm-farm-topology.json`:
+`appToNode` + per-node `maxStandingContainers`). Treat
 every node as a **general compute pool**, not a single-purpose benchmark box:
 anything heavy that is not the coordinator's own reasoning is a candidate.
 
@@ -64,7 +67,7 @@ hosts by hand, and do not set a static `--max-parallel N` to guess capacity.
 
 - **Pre-flight pool check (mandatory before every heavy batch/scan/gate):**
   run `node scripts/pool-scheduler.mjs status` (`--json` for structured output)
-  and route to the highest-headroom node (`local` vs `kovo-worker-1`, using
+  and route to the highest-headroom node (`local`, `kovo-worker-1`, `kovo-worker-2`; using
   `--remote-gate auto` / `--pool auto`) so no box spikes while another sits
   idle. It prints load1/5, cores, free RAM, headroom, heavy-process count,
   capabilities (`claude`, `docker`, `kvm`), and next placement per job kind;
@@ -80,7 +83,7 @@ hosts by hand, and do not set a static `--max-parallel N` to guess capacity.
   `--pool local` pins to this host. `--pool remote` uses remote nodes only.
   An explicit `--max-parallel N` alone keeps the legacy static mode; with
   `--pool auto` it acts as a hard ceiling.
-- **Reserves:** `local` keeps 25% of cores + 16 GiB for the operator's
+- **Reserves:** `local` keeps 40% of cores + 16 GiB for the operator's
   desktop, IDE, browser, and other rooms. Headless nodes keep 15% + 6 GiB
   (up to 85% utilization).
 - **Backpressure:** when every eligible node is below 15% headroom or the job
@@ -96,6 +99,13 @@ hosts by hand, and do not set a static `--max-parallel N` to guess capacity.
   commands or ships credentials itself.
 - **Offline nodes** (SSH timeout or error) drop out of placement. They are
   never fatal. Playbook F of the hygiene skill flags them each night.
+- **Cluster bar (`scripts/parallel-pulse.sh`, `cluster` in `--json`):**
+  `jobsByNode` (live placement leases), `headlessSkew` ((max − min) / max over
+  the headless workers), `queueWaitMs` p50/p95, `containersByApp`, and remote
+  PSI, read from `pool-leases.json` + `pool-events.jsonl`
+  (`scripts/lib/pool-events.mjs`). `ACTION CLUSTER_SKEW` / `CLUSTER_QUEUE_WAIT` /
+  `CONTAINERS_OVER_CAP` / `CONTAINERS_UNCAPPED` / `UNLEASED_PLACEMENTS` mean
+  placement is drifting; fix the routing, never add a static cap.
 
 **Transport & security invariant (non-negotiable):**
 

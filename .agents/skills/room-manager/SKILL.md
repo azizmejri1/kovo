@@ -258,7 +258,7 @@ review all start here (`--tier standard`, the default): Claude Code pinned to
 `claude-opus-5-5`, dispatched only through **`scripts/kovo-dispatch.mjs`** — the
 one declarative cluster dispatcher for single jobs AND batches. It places
 EVERY job (a single job too) through `scripts/pool-scheduler.mjs` on the node
-with the most headroom (`local` vs `kovo-worker-1`, never piling onto `local`
+with the most headroom (`local`, `kovo-worker-1`, `kovo-worker-2`; never piling onto `local`
 by default) and runs `scripts/dispatch-worker.mjs` there (hard no-silent-fallback
 watchdog: kill-switch env vars, live model pinning, exit `42` +
 `.kovo-handoff.json` on any downgrade / refusal / `safety_stops > 0`, 12G
@@ -537,8 +537,8 @@ Operator-approved and permanent; they override any slower default above.
 1. **Dynamic Pool Saturation (zero static concurrency caps) & phase overlap.** Auto-saturate without
    waiting for `/max-throughput`: whenever a batch finishes or a plan is approved, run
    `node scripts/pool-scheduler.mjs status` and dispatch **ALL** disjoint approved streams from the roadmap
-   in **one** `node scripts/kovo-dispatch.mjs --pool auto --batch <jobs.json>` call across `local` +
-   `kovo-worker-1`. Never invent a width (`>=3`, `4–6`, `6–10`, a guessed `--max-parallel`); back off
+   in **one** `node scripts/kovo-dispatch.mjs --pool auto --batch <jobs.json>` call across the 3-node
+   cluster (`local` + headless `kovo-worker-1` / `kovo-worker-2`). Never invent a width (`>=3`, `4–6`, `6–10`, a guessed `--max-parallel`); back off
    ONLY when `pool-scheduler.mjs` reports real constraint (`POOL_WAIT` / `<15%` headroom — its admission
    backpressure queues the excess for you) or zero disjoint approved streams remain (see
    [`max-throughput` §1/§3](../max-throughput/SKILL.md)). Never serialize Phase N+1 coding behind
@@ -658,7 +658,7 @@ Operator-approved defaults; trigger automatically without pausing for permission
 1. **The "0-TP / Stall" Auto-Workflow Reflex:** Whenever any live mutated OSS scan or held-out benchmark finishes with `0` TP, `< 50%` recall, or a new reject cluster `>= 10`, automatically launch a parallel read-only `run_workflow` autopsy within 60s (1 agent per missed mutation + 1 per top reject cluster + boundary audit) instead of serial `node -e` poking.
 2. **The "2-Strike Architecture" Reflex:** If 2 consecutive fix waves fail to move the headline TP/recall metric, stop stacking point patches automatically and trigger a first-principles multi-seat diagnosis (`run_workflow` / `council-plan`) to hunt for structural inversions.
 3. **"Fan Out All Safe Tracks at Once" (Fewer Permission Menus):** When multiple diagnostic or disjoint implementation tracks have zero file conflict, low cost, and fit within `pool-scheduler` headroom, launch all of them immediately and bring the user the ranked results. Reserve `<pino-action>` cards strictly for real tradeoffs (flag flips, spend caps, releases, architecture forks).
-4. **Auto-Rebalance & Pre-Flight Pool Check:** Run `node scripts/pool-scheduler.mjs status` before every heavy batch/scan/gate and route to the highest-headroom node (`local` vs `kovo-worker-1`, using `--remote-gate auto` / `--pool auto`; `scripts/kovo-dispatch.mjs` does this for every Claude Code job automatically) — never let one box spike while another sits idle.
+4. **Auto-Rebalance & Pre-Flight Pool Check:** Run `node scripts/pool-scheduler.mjs status` before every heavy batch/scan/gate and route to the highest-headroom node (`local`, `kovo-worker-1`, `kovo-worker-2`; using `--remote-gate auto` / `--pool auto`; `scripts/kovo-dispatch.mjs` does this for every Claude Code job automatically) — never let one box spike while another sits idle. `parallel-pulse.sh` prints the cluster bar (`jobsByNode`, `headlessSkew`, `queueWaitMs`); act on any `ACTION CLUSTER_SKEW`.
 5. **Always Include a "Do All of the Above" Option in `<pino-action>` Cards (When Non-Exclusive):** Whenever presenting a `<pino-action>` card whose options can safely run together in parallel, always include an explicit "Do all of the above" option (and mark it `recommended` when all tracks are disjoint and fit within pool headroom).
 6. **Audit → Action Plan (Always Include a First-Principles Structural Option, Never Incremental-Only):** After ANY audit or workflow hunt (micro-caps, TP-killers, retro, vestigial sweep), NEVER leave findings as unactioned prose AND NEVER propose only incremental tweaks (bumping arbitrary constants, adding another regex denylist). Always either auto-dispatch the obvious disjoint fixes immediately (Reflex 3) or emit a `<pino-action>` card that includes a **first-principles / radical architectural fix** eliminating the failure class (e.g., streaming priority queues instead of hard caps, behavioral attestation instead of name regexes) alongside any temporary unblocker — plus a "Do all of the above" option when non-exclusive (Reflex 5).
 7. **End-to-End Plan Completion & `priorities.md` Follow-Through:** A plan is owed until its exit gate is checked, not until its first wave merges.

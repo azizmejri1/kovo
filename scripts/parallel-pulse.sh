@@ -522,55 +522,12 @@ r310_json="$(node -e '
 # Autonomous lease (room-manager SKILL §6 "Autonomous Lease & Non-Parking Invariant"):
 # an active timed/goal-boxed lease with 0 live workers/jobs is an idle-parking violation.
 LEASE_STATE_DIR="${KOVO_STATE_DIR:-${KOVO_GATE_STATE_DIR:-${HOME}/.config/kovo}}"
-lease_proc_jobs=0
-if [[ "${KOVO_PULSE_SKIP_PROC_SCAN:-0}" != "1" ]]; then
-  lease_proc_jobs="$(ps -eo args 2>/dev/null | grep -E 'dispatch-worker\.mjs|run-batch\.mjs|kovo-redblue|kernel-redblue-loop|kovo-bench|benchmark-(realistic|recall|reason)|floor-repeat|oss-dogfood-vm' | grep -vc grep || true)"
-  case "$lease_proc_jobs" in ''|*[!0-9]*) lease_proc_jobs=0;; esac
-fi
-lease_json="$(node -e '
-  const { existsSync, readFileSync, readdirSync, statSync } = require("node:fs");
-  const { join } = require("node:path");
-  const [dir, nowEpochArg, procJobsArg] = process.argv.slice(1);
-  const nowMs = (Number(nowEpochArg) || Math.floor(Date.now() / 1000)) * 1000;
-  const out = { state: "none", reason: null, goal: null, untilIso: null, remainingMinutes: null, queued: 0, nextItem: null,
-    activeWorkers: 0, activeJobMarkers: 0, activeProcJobs: Number(procJobsArg) || 0, idleViolation: false };
-  const leasePath = join(dir, "autonomous-lease.json");
-  if (!existsSync(leasePath)) { console.log(JSON.stringify(out)); process.exit(0); }
-  let lease;
-  try { lease = JSON.parse(readFileSync(leasePath, "utf8")); } catch (e) { lease = null; }
-  const untilMs = lease && typeof lease.untilIso === "string" ? Date.parse(lease.untilIso) : NaN;
-  if (!lease || typeof lease !== "object" || Array.isArray(lease) || !Number.isFinite(untilMs)) {
-    out.state = "invalid";
-    out.reason = !lease || typeof lease !== "object" || Array.isArray(lease) ? "unparseable JSON object" : "missing/invalid untilIso";
-    console.log(JSON.stringify(out)); process.exit(0);
-  }
-  const queue = Array.isArray(lease.nextQueue) ? lease.nextQueue.filter((q) => typeof q === "string" && q.trim()) : [];
-  Object.assign(out, { goal: typeof lease.goal === "string" ? lease.goal : null, untilIso: lease.untilIso, queued: queue.length, nextItem: queue[0] ?? null });
-  const cap = Number(lease.spendCapUsd), spent = Number(lease.spentUsd);
-  if (lease.goalMet === true) { out.reason = "goal met"; }
-  else if (nowMs >= untilMs) { out.reason = "expired"; }
-  else if (Number.isFinite(cap) && Number.isFinite(spent) && spent >= cap) { out.reason = "budget exhausted"; }
-  else if (typeof lease.blocker === "string" && lease.blocker.trim()) { out.state = "blocked"; out.reason = "external blocker"; }
-  else { out.state = "active"; }
-  if (out.state === "none") { console.log(JSON.stringify(out)); process.exit(0); }
-  out.remainingMinutes = Math.max(0, Math.floor((untilMs - nowMs) / 60000));
-  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e && e.code === "EPERM"; } };
-  try {
-    const reg = JSON.parse(readFileSync(join(dir, "worker-registry.json"), "utf8"));
-    for (const w of Object.values((reg && reg.workers) || {})) {
-      if (w && w.status === "running" && Number.isInteger(w.pid) && w.pid > 0 && alive(w.pid)) out.activeWorkers++;
-    }
-  } catch {}
-  // Remote/benchmark job markers: any file under active-jobs/ touched within the last 2h.
-  try {
-    for (const name of readdirSync(join(dir, "active-jobs"))) {
-      const st = statSync(join(dir, "active-jobs", name));
-      if (st.isFile() && nowMs - st.mtimeMs < 2 * 3600 * 1000) out.activeJobMarkers++;
-    }
-  } catch {}
-  out.idleViolation = out.state === "active" && out.activeWorkers + out.activeJobMarkers + out.activeProcJobs === 0;
-  console.log(JSON.stringify(out));
-' "$LEASE_STATE_DIR" "$now_epoch" "$lease_proc_jobs" 2>/dev/null || echo '{"state":"invalid","reason":"lease check failed"}')"
+# Liveness (registry workers, job markers, live pool leases, local job procs incl. remote-only
+# kovo-dispatch / recall-feeder / remote-exec) + the CLUSTER-LB cluster bar: scripts/lib/pulse-cluster.mjs.
+PULSE_CLUSTER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/pulse-cluster.mjs"
+pulse_skip_proc=(); [[ "${KOVO_PULSE_SKIP_PROC_SCAN:-0}" == "1" ]] && pulse_skip_proc=(--skip-proc-scan)
+pulse_cluster_json="$(node "$PULSE_CLUSTER" pulse --state-dir "$LEASE_STATE_DIR" --now-epoch "$now_epoch" "${pulse_skip_proc[@]}" 2>/dev/null \
+  || echo '{"lease":{"state":"invalid","reason":"lease check failed"},"cluster":null}')"
 
 # priorities.md follow-through (room-manager SKILL §6 Proactive Reflex #7): every `## Plan ...`
 # checklist that has started (>=1 `[x]`, or a follow-up wave unblocked) but whose exit gate is not
@@ -661,7 +618,7 @@ if (( json )); then
     const rows=process.argv[1].trim();
     const nq=process.argv[4].trim();
     const extra=JSON.parse(require("node:fs").readFileSync(0,"utf8")||"{}");
-    let lease={state:"invalid"}; try { lease=JSON.parse(process.argv[9]||"{}"); } catch {}
+    let pc={lease:{state:"invalid"},cluster:null}; try { pc=JSON.parse(process.argv[9]||"{}"); } catch {}
     let followThrough={present:false,plans:[],due:[]}; try { followThrough=JSON.parse(process.argv[10]||"{}"); } catch {}
     const parse=s=>s? s.split("\n").map(l=>{const p=l.split("|");return {branch:p[0],commitsAhead:Number(p[1]),state:p[2],lastCommitAge:p[3],worktree:p[4]}}):[];
     const parseNq=s=>s? s.split("\n").map(l=>{const p=l.split("|");return {sha:p[0],subject:p[1],reason:p[2]}}):[];
@@ -677,10 +634,11 @@ if (( json )); then
       deletionDebt:extra.deletionDebt??{path:"plans/STREAM-BACKLOG.md",open:0,overdue:0,retired:0,entries:[]},
       netServerLoc:extra.netServerLoc??{baseRef:null,window:8,totalAdded:0,totalDeleted:0,totalNet:0,streams:[]},
       shallowHistory:extra.shallowHistory??{shallow:false,skippedBoundaryCommits:[]},
-      autonomousLease:lease,
-      followThrough
+      autonomousLease:pc.lease,
+      followThrough,
+      cluster:pc.cluster
     },null,1));
-  ' "$rows" "$now" "$main_rev" "$non_queue_rows" "$ci_state" "$ci_conclusion" "$ci_run_id" "$ci_head_sha" "$lease_json" "$followthrough_json"
+  ' "$rows" "$now" "$main_rev" "$non_queue_rows" "$ci_state" "$ci_conclusion" "$ci_run_id" "$ci_head_sha" "$pulse_cluster_json" "$followthrough_json"
   json_status=$?
   if (( json_status != 0 )); then
     printf 'parallel-pulse: --json emitter failed (exit %s); refusing to report success with empty output\n' "$json_status" >&2
@@ -764,23 +722,7 @@ if (( active < 3 && ready_count > 0 )); then
   printf 'ACTION UNDER-PARALLELIZED: %d active stream(s), %d ready backlog task(s) — dispatch disjoint work now\n' "$active" "$ready_count"
 fi
 
-node -e '
-  let l = {};
-  try { l = JSON.parse(process.argv[1] || "{}"); } catch {}
-  if (l.state === "active" || l.state === "blocked") {
-    const tag = l.state === "active" ? "ACTIVE" : "BLOCKED";
-    const jobs = (l.activeWorkers || 0) + (l.activeJobMarkers || 0) + (l.activeProcJobs || 0);
-    console.log(`autonomous_lease=${tag} (until=${l.untilIso}, remaining=${l.remainingMinutes}m, queued=${l.queued}, live_workers=${jobs})`);
-    if (l.idleViolation) {
-      console.log("ACTION LEASE_IDLE_VIOLATION: active autonomous lease has 0 active workers — dispatch next bottleneck from nextQueue immediately");
-      console.log(l.nextItem ? `  next: ${l.nextItem}` : "  nextQueue empty — dispatch the top kovo-why reject");
-    }
-  } else if (l.state === "invalid") {
-    console.log(`autonomous_lease=invalid (${l.reason || "unknown"}) — fix autonomous-lease.json`);
-  } else {
-    console.log(l.reason ? `autonomous_lease=none (${l.reason})` : "autonomous_lease=none");
-  }
-' "$lease_json"
+printf '%s' "$pulse_cluster_json" | node "$PULSE_CLUSTER" render || printf 'cluster: unavailable (render failed)\n'
 
 node -e '
   let f = {};
