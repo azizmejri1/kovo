@@ -67,6 +67,9 @@ live room:
    handles.
 5. **1-hop ceiling.** Pino never auto-relays a reply to an already-relayed
    `[From @…]` message, which prevents room-to-room ping-pong loops.
+   **One exception (`DELEGATE: b`):** a reply to `[From @<room>]` may relay back
+   to that same room only. It is delivered as `[Reply from @<sender>]: …`, and a
+   reply to a `[Reply from @…]` message never relays.
 
 ### Spinning off a room (`<pino-room>`, `ROOM-UX: a`)
 
@@ -108,6 +111,50 @@ p95 < 120 ms in `pino-room-switch-perf.test.mjs`; PR on `agents/switcher-perf`.
 - **One block per proposed room.** Never put it in a code fence, which is shown as code and not parsed. Never wrap a `<pino-action>` around it.
 - **After Create:** the new room shows "↩ from <this room>", linking back to the card. Don't re-propose the same room. If the card reads *Created*, hand further work to it with an `@<slug>` paragraph.
 
+### Delegating implementation to `@coordinator` (`DELEGATE: b`)
+
+Every room except the coordinator itself hands **all implementation work** to the
+coordinator room instead of dispatching its own workers. The room owns the *what*
+(spec, the user's intent, acceptance checks, the report to the user); the
+coordinator owns the *how* (triage ladder, worker dispatch, retries, merge,
+deploy) and sees the whole cluster's load.
+
+1. **Write a full brief as an `@coordinator` handoff** (the relay saves a
+   multi-line section to a private brief file and the coordinator reads it, see
+   [Cross-room handoffs](#cross-room-handoffs-room)). Start the section with a
+   line `@coordinator` followed by a heading `## <STREAM-TAG> — <one-line goal>`.
+   The brief MUST carry everything this room knows and a worker would need:
+   - `> [User]: "<verbatim prompt>"` for every user message behind the task
+     (plus any `DECISION:` lines);
+   - **Repo and branch base:** e.g. `~/dev-aux` `main` @ `<sha>`, worker branch
+     `agents/<stream>`;
+   - **Scope:** the exact files/modules in play, root cause with `file:line` if
+     known, and what's out of scope;
+   - **Constraints:** standing rules from this room's memory (e.g. no POST/send
+     to live `:8787`, per-file test runs under `MemoryMax=3G`, agy probes only
+     on `tmux -L`, never type into live panes);
+   - **Done when:** the acceptance checks, the exact test files/commands, and
+     the screenshots required (paths, phone + desktop sizes);
+   - **Merge + deploy recipe** for the repo (e.g. dev-aux: `merge --no-ff`,
+     typecheck/build, commit dist, push, restart `kovo-priorities.service`);
+   - **Report back:** "when merged and deployed, reply with one
+     `@<this-room>` section: SHAs, what changed, test evidence, screenshot
+     paths, anything left open."
+2. **Don't babysit.** Stay available for the user. When the coordinator's
+   `[Reply from @coordinator]` report arrives, review it (open the screenshots,
+   spot-check the diff with `git show --stat <sha>`), then report to the user. If
+   something is wrong, send a follow-up `@coordinator` brief, not a fix of your
+   own.
+3. **Still done in the room:** answering questions, read-only investigation
+   that shapes a brief (a quick `grep`, `git log`, read-only GETs, screenshots),
+   and the [trivial-edit escape hatch](#2-role-thin-orchestrator) (≤ 2 files,
+   ≤ ~30 lines, mechanical). Anything bigger goes to the coordinator.
+4. **Fallback:** if `@coordinator` isn't a live room, or the user explicitly says
+   to do it here, run the [triage ladder](#3-3-tier-room-triage-ladder) yourself
+   and say why in the report.
+5. **The coordinator room itself** runs the ladder directly. This section
+   doesn't apply to it.
+
 ## 2. Role: thin orchestrator
 
 **The room manager DOES:**
@@ -116,6 +163,10 @@ p95 < 120 ms in `pino-room-switch-perf.test.mjs`; PR on `agents/switcher-perf`.
 - Decompose work into streams with **strictly disjoint file leases** (one writer
   per file) and write concise neutral briefs: objective, exact lease,
   verification command, "commit locally, do not push, report SHA + summary".
+- **Outside the coordinator room:** hand implementation to `@coordinator` (see
+  [Delegating implementation](#delegating-implementation-to-coordinator-delegate-b));
+  the bullets below on dispatch, merge and deploy then describe the coordinator's
+  side of the work.
 - Review **structured summaries** returned by workers (SHAs, test counts,
   metrics, `file:line` root causes).
 - Merge verified branches:

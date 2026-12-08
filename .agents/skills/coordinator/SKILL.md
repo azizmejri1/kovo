@@ -54,6 +54,21 @@ moving — **not** doing hands-on codebase digging or editing yourself.
 - Sleep zero-cost with `swarm_wait(since=<last_seq>)` while workers run
   (see [Quiet Wakeups & Change-Only Updates](#quiet-wakeups--change-only-updates)).
 
+- **Run implementation handed off by other rooms** (`DELEGATE: b`). A
+  `[From @<room>]: … Read full handoff brief: <path>` turn is a work order:
+  read the brief file, then run it like your own stream (triage ladder, disjoint
+  lease, worktree on the repo the brief names, merge + deploy with the brief's
+  recipe and gates). Keep the room's acceptance checks and constraints verbatim
+  in the worker brief, including its standing rules and the user's quote.
+  - **No acknowledgement relay:** don't start a reply with `@<room>` just to say
+    "on it". That would wake the room for nothing.
+  - **Report back once, when done:** after the merge and deploy (or on a real
+    blocker), end the reply with one `@<room>` section: SHAs, what changed, test
+    evidence, screenshot paths, open questions. The relay delivers it as
+    `[Reply from @coordinator]`, and the room's answer to that never relays back.
+  - **Follow-up briefs:** if the room sends a fix-up brief for the same stream,
+    reuse its worktree and branch.
+
 ### What the coordinator NEVER DOES
 - **Never deep-dive `read_file` across source code** to investigate bugs, trace
   code paths, or inspect large files (quick `grep`/`rg`/`git grep` lookups are
