@@ -14,6 +14,8 @@ import {
   isSemanticSuccess,
 } from '../protocol/operation-ir.ts'
 import { isPlainObj, parseJsonSafe } from '../protocol/slot-codec-framings.ts'
+import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
+import type { LiveDynamicDenialWitness } from '../verify/inline/live-dynamic-role-premises.ts'
 import { CSRF_HEADER_NAMES } from './captured-wire-vault.ts'
 
 export const LIVE_DENIAL_LEDGER_PAIRS_RECORDED = 'rbac.live_denial_ledger.pairs_recorded'
@@ -32,6 +34,9 @@ export interface LiveRoleDenialExchange {
   readonly requestBody?: string | null
   readonly responseHeaders?: Readonly<Record<string, string>>
   readonly responseBody?: string | null
+  readonly routeModuleId?: string
+  readonly routeExclusiveVerified?: boolean
+  readonly sharedScopeIds?: readonly string[]
 }
 export type LiveRoleDenialKind = 'operation_denial' | 'page_denial'
 export interface LiveRoleDenialPair {
@@ -69,10 +74,25 @@ interface Classified {
   readonly credKey: string
   readonly tenant: string
   readonly member: MemberClass | null
+  readonly snapshot: RecordedRequestExchange
+  readonly routeModuleId?: string
+  readonly routeExclusiveVerified?: boolean
+  readonly sharedScopeIds?: readonly string[]
 }
 interface AliveEvent {
   readonly seq: number
   readonly exchangeId: string
+  readonly snapshot: RecordedRequestExchange
+}
+interface LedgerRecord {
+  readonly pair: LiveRoleDenialPair
+  readonly memberSeq: number
+  readonly ownerSnapshot: RecordedRequestExchange
+  readonly memberSnapshot: RecordedRequestExchange
+  readonly aliveSnapshot: RecordedRequestExchange | null
+  readonly routeModuleId?: string
+  readonly routeExclusiveVerified?: boolean
+  readonly sharedScopeIds?: readonly string[]
 }
 /** Credential-carrying + anti-forgery + broker-owned framing headers: excluded from the request-header parity check. */
 const PARITY_EXCLUDED: ReadonlySet<string> = new Set([
@@ -132,27 +152,80 @@ function parityOf(headers: Readonly<Record<string, string>> | undefined): string
       .join('\n'),
   )
 }
-/** Typed principal identity record: `id`|`userId` (string/number) AND `email`|`username` (string), top-level or under ONE key. */
+/** Typed principal identity record: `id`|`userId`|`memberId` AND `email`|`username`, top-level or under `user`/`data`/`data.user`. */
 function isPrincipalShaped(body: string | null | undefined): boolean {
   const parsed = parseJsonSafe(body ?? undefined)
   if (!parsed.ok || !isPlainObj(parsed.value)) return false
   const shaped = (o: Record<string, unknown>): boolean =>
-    ['id', 'userId'].some(k => typeof o[k] === 'string' || typeof o[k] === 'number') &&
+    ['id', 'userId', 'memberId'].some(k => typeof o[k] === 'string' || typeof o[k] === 'number') &&
     ['email', 'username'].some(k => typeof o[k] === 'string')
+  if (shaped(parsed.value)) return true
   const keys = Object.keys(parsed.value),
     only = keys.length === 1 ? parsed.value[keys[0]!] : undefined
-  return shaped(parsed.value) || (isPlainObj(only) && shaped(only))
+  if (isPlainObj(only) && shaped(only)) return true
+  const data = parsed.value.data
+  if (isPlainObj(data) && isPlainObj(data.user) && shaped(data.user)) return true
+  const user = parsed.value.user
+  return isPlainObj(user) && shaped(user)
+}
+const REDIRECT_HEADERS: ReadonlySet<string> = new Set([
+  'location',
+  'x-nextjs-redirect',
+  'x-action-redirect',
+])
+function redirectHeaderOf(headers: Readonly<Record<string, string>> | undefined): string {
+  for (const [k, v] of Object.entries(headers ?? {})) {
+    if (REDIRECT_HEADERS.has(k.toLowerCase()) && v.trim()) return v.trim()
+  }
+  return ''
 }
 function isNonSelfRedirect(ex: LiveRoleDenialExchange): boolean {
   const base = `${ex.origin}${ex.pathAndQuery}`
-  const loc = (
-    Object.entries(ex.responseHeaders ?? {}).find(([k]) => k.toLowerCase() === 'location')?.[1] ??
-    ''
-  ).trim()
+  const rawLoc = redirectHeaderOf(ex.responseHeaders)
+  const low = rawLoc.toLowerCase()
+  const loc = low.endsWith(';replace')
+    ? rawLoc.slice(0, -8).trim()
+    : low.endsWith(';push')
+      ? rawLoc.slice(0, -5).trim()
+      : rawLoc
   if (!loc || !URL.canParse(base) || !URL.canParse(loc, base)) return false
   const from = new URL(base),
     to = new URL(loc, base)
   return to.origin !== from.origin || to.pathname !== from.pathname
+}
+const SNAPSHOT_STRIPPED_HEADERS: ReadonlySet<string> = new Set([
+  ...BROKER_OWNED_HEADERS,
+  ...CSRF_HEADER_NAMES,
+  'x-antiforgery-token',
+])
+function toWitnessSnapshot(
+  ex: LiveRoleDenialExchange,
+  origin: string,
+  method: string,
+  credKey: string,
+  seq: number,
+): RecordedRequestExchange {
+  const reqHeaders: Record<string, string> = {}
+  for (const [k, v] of Object.entries(ex.requestHeaders ?? {})) {
+    if (!SNAPSHOT_STRIPPED_HEADERS.has(k.trim().toLowerCase())) reqHeaders[k] = v
+  }
+  const reqParsed = parseJsonSafe(ex.requestBody ?? undefined)
+  const resParsed = parseJsonSafe(ex.responseBody ?? undefined)
+  return {
+    exchangeId: ex.exchangeId,
+    origin,
+    method,
+    pathAndQuery: ex.pathAndQuery,
+    persona: credKey,
+    status: ex.status,
+    requestHeaders: reqHeaders,
+    ...(typeof ex.requestBody === 'string' ? { requestBody: ex.requestBody } : {}),
+    ...(reqParsed.ok ? { requestJson: reqParsed.value } : {}),
+    responseHeaders: { ...(ex.responseHeaders ?? {}) },
+    ...(typeof ex.responseBody === 'string' ? { responseBody: ex.responseBody } : {}),
+    ...(resParsed.ok ? { responseJson: resParsed.value } : {}),
+    timestampMs: seq,
+  }
 }
 
 export class LiveRoleDenialLedger {
@@ -161,9 +234,10 @@ export class LiveRoleDenialLedger {
   private readonly index = new Map<string, Classified[]>()
   private readonly entryKeys = new Set<string>()
   private readonly pairKeys = new Set<string>()
-  private readonly records: Array<{ pair: LiveRoleDenialPair; memberSeq: number }> = []
+  private readonly records: LedgerRecord[] = []
   private readonly lastDenialSeq = new Map<string, number>()
   private readonly alive = new Map<string, AliveEvent[]>()
+  private readonly aliveTargets = new Map<string, string>()
   private seq = 0
 
   constructor(opts: LiveRoleDenialLedgerOptions = {}) {
@@ -176,6 +250,47 @@ export class LiveRoleDenialLedger {
   }
   pairs(): readonly LiveRoleDenialPair[] {
     return Object.freeze(this.records.map(r => r.pair))
+  }
+
+  /** Observed principal-shaped GET endpoint for `(credKey, origin)` (used to re-check session liveness post-denial). */
+  aliveProbeTarget(credKey: string, origin: string): string | null {
+    const key = `${credKey.trim()}|${origin.trim().toLowerCase().replace(/\/+$/, '')}`
+    return this.aliveTargets.get(key) ?? null
+  }
+
+  /** Plain-data denial witnesses (`owner`, `member`, `memberAlive` exchanges) for dynamic kernel premise resolution. */
+  witnesses(filter?: {
+    readonly origin?: string
+    readonly tenant?: string
+    readonly memberCredKey?: string
+  }): readonly LiveDynamicDenialWitness[] {
+    const wantOrigin = filter?.origin?.trim().toLowerCase().replace(/\/+$/, '')
+    const wantTenant = filter?.tenant?.trim().toLowerCase()
+    const wantMember = filter?.memberCredKey?.trim().toLowerCase()
+    const out: LiveDynamicDenialWitness[] = []
+    for (const r of this.records) {
+      if (wantOrigin && r.pair.origin !== wantOrigin) continue
+      if (wantTenant && r.pair.tenant !== wantTenant) continue
+      if (wantMember && r.pair.memberCredKey.toLowerCase() !== wantMember) continue
+      out.push(
+        Object.freeze({
+          kind: r.pair.kind,
+          origin: r.pair.origin,
+          method: r.pair.method,
+          pathAndQuery: r.pair.pathAndQuery,
+          tenant: r.pair.tenant,
+          ownerExchange: r.ownerSnapshot,
+          memberExchange: r.memberSnapshot,
+          memberAliveExchange: r.aliveSnapshot,
+          ...(r.routeModuleId ? { routeModuleId: r.routeModuleId } : {}),
+          ...(r.routeExclusiveVerified !== undefined
+            ? { routeExclusiveVerified: r.routeExclusiveVerified }
+            : {}),
+          ...(r.sharedScopeIds?.length ? { sharedScopeIds: r.sharedScopeIds } : {}),
+        }),
+      )
+    }
+    return Object.freeze(out)
   }
 
   recordExchange(ex: LiveRoleDenialExchange): void {
@@ -204,7 +319,14 @@ export class LiveRoleDenialLedger {
   }
 
   dispose(): void {
-    for (const m of [this.index, this.lastDenialSeq, this.alive, this.entryKeys, this.pairKeys])
+    for (const m of [
+      this.index,
+      this.lastDenialSeq,
+      this.alive,
+      this.aliveTargets,
+      this.entryKeys,
+      this.pairKeys,
+    ])
       m.clear()
     this.records.length = 0
   }
@@ -214,9 +336,15 @@ export class LiveRoleDenialLedger {
     const credKey = (ex.credKey ?? '').trim()
     if (!credKey || ANON_CRED_KEYS.has(credKey.toLowerCase())) return null
     const seq = (this.seq += 1),
-      method = ex.method.trim().toUpperCase()
-    if (method === 'GET' && is2xx(ex.status) && isPrincipalShaped(ex.responseBody))
-      this.noteAlive(credKey, ex.exchangeId, seq)
+      method = ex.method.trim().toUpperCase(),
+      origin = ex.origin.trim().toLowerCase().replace(/\/+$/, '')
+    const snapshot = toWitnessSnapshot(ex, origin, method, credKey, seq)
+    if (method === 'GET' && is2xx(ex.status) && isPrincipalShaped(ex.responseBody)) {
+      const targetKey = `${credKey}|${origin}`
+      if (this.aliveTargets.has(targetKey) || this.aliveTargets.size < B.maxIndexedKeys)
+        this.aliveTargets.set(targetKey, ex.pathAndQuery)
+      this.noteAlive(credKey, ex.exchangeId, seq, snapshot)
+    }
     const tenant = (ex.tenant ?? '').trim().toLowerCase()
     if (!tenant) return null
     const body = ex.responseBody ?? ''
@@ -232,6 +360,11 @@ export class LiveRoleDenialLedger {
     )
     let member: MemberClass | null
     if (
+      (ex.status >= 300 && ex.status < 400 && isNonSelfRedirect(ex)) ||
+      (is2xx(ex.status) && redirectHeaderOf(ex.responseHeaders) !== '' && isNonSelfRedirect(ex))
+    )
+      member = 'redirect_away'
+    else if (
       is2xx(ex.status) &&
       isSemanticSuccess(dRes) &&
       dRes.hasSubstantiveData &&
@@ -241,10 +374,8 @@ export class LiveRoleDenialLedger {
     else if (is2xx(ex.status) && isSemanticDenial(dRes)) member = 'typed_denied'
     else if (ex.status === 403) member = 'forbidden'
     else if (ex.status === 401) member = 'unauth'
-    else if (ex.status >= 300 && ex.status < 400 && isNonSelfRedirect(ex)) member = 'redirect_away'
     else return null
     if (member !== null) this.noteDenial(credKey, seq)
-    const origin = ex.origin.trim().toLowerCase().replace(/\/+$/, '')
     const key = `${origin}|${method}|${ex.pathAndQuery}|${sha(canonicalBody(ex.requestBody))}`
     const { exchangeId, pathAndQuery, status } = ex,
       parity = parityOf(ex.requestHeaders)
@@ -260,6 +391,12 @@ export class LiveRoleDenialLedger {
       credKey,
       tenant,
       member,
+      snapshot,
+      ...(ex.routeModuleId ? { routeModuleId: ex.routeModuleId } : {}),
+      ...(ex.routeExclusiveVerified !== undefined
+        ? { routeExclusiveVerified: ex.routeExclusiveVerified }
+        : {}),
+      ...(ex.sharedScopeIds?.length ? { sharedScopeIds: ex.sharedScopeIds } : {}),
     }
   }
 
@@ -286,9 +423,18 @@ export class LiveRoleDenialLedger {
       return false
     }
     this.pairKeys.add(pairKey)
-    const aliveId = (this.alive.get(m.credKey) ?? []).find(a => a.seq > m.seq)?.exchangeId ?? null
+    const aliveHit = (this.alive.get(m.credKey) ?? []).find(a => a.seq > m.seq) ?? null
+    const routeModuleId = m.routeModuleId ?? o.routeModuleId
+    const routeExclusiveVerified = m.routeExclusiveVerified ?? o.routeExclusiveVerified
+    const sharedScopeIds = m.sharedScopeIds ?? o.sharedScopeIds
     this.records.push({
       memberSeq: m.seq,
+      ownerSnapshot: o.snapshot,
+      memberSnapshot: m.snapshot,
+      aliveSnapshot: aliveHit?.snapshot ?? null,
+      ...(routeModuleId ? { routeModuleId } : {}),
+      ...(routeExclusiveVerified !== undefined ? { routeExclusiveVerified } : {}),
+      ...(sharedScopeIds?.length ? { sharedScopeIds } : {}),
       pair: Object.freeze({
         kind,
         origin: o.origin,
@@ -300,7 +446,7 @@ export class LiveRoleDenialLedger {
         ownerExchangeId: o.exchangeId,
         memberExchangeId: m.exchangeId,
         memberStatus: m.status,
-        memberAliveExchangeId: aliveId,
+        memberAliveExchangeId: aliveHit?.exchangeId ?? null,
       }),
     })
     this.count(LIVE_DENIAL_LEDGER_PAIRS_RECORDED)
@@ -314,7 +460,12 @@ export class LiveRoleDenialLedger {
   }
 
   /** First principal-shaped GET 2xx per denial window of `credKey`; back-fills that member's alive-less earlier pairs. */
-  private noteAlive(credKey: string, exchangeId: string, seq: number): void {
+  private noteAlive(
+    credKey: string,
+    exchangeId: string,
+    seq: number,
+    snapshot: RecordedRequestExchange,
+  ): void {
     const denied = this.lastDenialSeq.get(credKey),
       events = this.alive.get(credKey) ?? []
     if (denied === undefined || (events.at(-1)?.seq ?? -1) > denied) return
@@ -322,7 +473,7 @@ export class LiveRoleDenialLedger {
       (events.length === 0 && this.alive.size >= B.maxIndexedKeys) ||
       events.length >= B.maxEntriesPerKey
     if (full) return this.count(LIVE_DENIAL_LEDGER_TRUNCATED)
-    this.alive.set(credKey, [...events, { seq, exchangeId }])
+    this.alive.set(credKey, [...events, { seq, exchangeId, snapshot }])
     for (const [i, r] of this.records.entries()) {
       if (
         r.pair.memberCredKey !== credKey ||
@@ -331,7 +482,8 @@ export class LiveRoleDenialLedger {
       )
         continue
       this.records[i] = {
-        memberSeq: r.memberSeq,
+        ...r,
+        aliveSnapshot: snapshot,
         pair: Object.freeze({ ...r.pair, memberAliveExchangeId: exchangeId }),
       }
     }

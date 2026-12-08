@@ -372,6 +372,40 @@ async function runPreSwarmStageBody(
   session.entityFactory.learnFromVault({
     listTemplates: () => vault.listTemplates(),
   })
+  // Seed Plane-1 capture (so vault `ids.owner` resolves into the transcript) and the live role-denial ledger.
+  for (const frame of vault.listReplayable()) {
+    if (!frame.hostExchangeId || frame.responseBodyTruncated) continue
+    capture.seed({
+      exchangeId: frame.hostExchangeId,
+      origin: frame.origin,
+      method: frame.method.toUpperCase(),
+      pathAndQuery: frame.pathAndQuery,
+      ...(frame.persona && frame.persona !== 'anon' ? { persona: frame.persona } : {}),
+      requestHeaders: { ...frame.requestHeaders },
+      ...(frame.rawRequestBody !== null ? { requestBody: frame.rawRequestBody } : {}),
+      status: frame.status,
+      responseHeaders: { ...frame.responseHeaders },
+      responseBody: frame.rawResponseBody ?? '',
+      timestampMs: Date.now(),
+    })
+    const pRec = session.personas.get(frame.persona)
+    const tenant =
+      pRec?.tenantRef ?? session.personaLedger.personaIdentity(frame.persona)?.tenant ?? null
+    if (!tenant) continue
+    session.liveRoleDenialLedger.recordExchange({
+      exchangeId: frame.hostExchangeId,
+      origin: frame.origin,
+      method: frame.method,
+      pathAndQuery: frame.pathAndQuery,
+      status: frame.status,
+      credKey: frame.persona,
+      tenant,
+      requestHeaders: frame.requestHeaders,
+      requestBody: frame.rawRequestBody,
+      responseHeaders: frame.responseHeaders,
+      responseBody: frame.rawResponseBody,
+    })
+  }
 
   const replay =
     vault.listReplayable().length > 0
@@ -396,6 +430,8 @@ async function runPreSwarmStageBody(
           transport,
           personas: session.personas,
           hostRolePremises: session.hostRolePremises,
+          entityFactory: session.entityFactory,
+          liveRoleDenialLedger: session.liveRoleDenialLedger,
           credentialProvenance: graph.credentialProvenance,
           custodyLease: graph.tenantCustodyLease,
           signal,
@@ -507,6 +543,7 @@ async function runPreSwarmStageBody(
     confirmed: confirm.confirmed.length,
     dossiers: session.autorizeDossiers.length,
     rejected: confirm.rejected,
+    setupWriteExchanges: autorizeConfirm?.setupWriteExchanges ?? 0,
     choreographedExchanges: autorizeConfirm?.choreographedExchanges ?? 0,
     fixtureMintsOk: factoryCounters['fixture.mints_ok'],
     fixtureRecipesLearned: factoryCounters['fixture.recipes_learned'],
@@ -535,6 +572,7 @@ async function runPreSwarmStageBody(
       remainingLeads: leadsProduced.length,
       autorizeDossiers: session.autorizeDossiers.length,
       liveDenialPairs: session.liveRoleDenialLedger.pairsRecorded,
+      dynamicPremisesEvaluated: autorizeConfirm?.dynamicPremisesEvaluated ?? 0,
     },
   )
   return { sweep: result, confirm, telemetry, handoff: handoff(result) }
