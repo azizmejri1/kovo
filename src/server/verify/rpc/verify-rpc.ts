@@ -45,6 +45,7 @@ import {
 } from '../script/verify-support.ts'
 import type { ParsedCapabilityArg } from '../script/verify-support.ts'
 import { asRecord } from '../../verify-claims.ts'
+import { applySyntheticWireTarget, stripSyntheticOperationFragment, SyntheticWireTargetError } from '../../protocol/wire-target.ts'
 import type { VerifyTranscriptRequest, VerifyTranscriptRecord } from '../../verify-claims.ts'
 import type { ProveHttpExchangeResult } from '../../verify-prove-handlers.ts'
 import { buildLocalAttemptFactory } from '../script/verify-runner.ts'
@@ -234,7 +235,8 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
         let parsedUrl: URL
         try { parsedUrl = new URL(trimmedUrl) } catch { throw new Error('Request URL is malformed.') }
         originArg = originArg ?? parsedUrl.origin
-        rawPathInput = parsedUrl.pathname + parsedUrl.search
+        const frag = stripSyntheticOperationFragment(parsedUrl.hash) // keep a synthetic opKey suffix for wire translation
+        rawPathInput = parsedUrl.pathname + parsedUrl.search + (!frag.ok || frag.suffix ? parsedUrl.hash : '')
       } else {
         rawPathInput = trimmedUrl
       }
@@ -259,6 +261,9 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     }
     if (typeof args.body === 'string' && args.json !== undefined) throw new Error('Pass either body or json, not both.'); const body = typeof args.body === 'string' ? args.body : args.json !== undefined ? JSON.stringify(args.json) : undefined; if (typeof args.body !== 'string' && body !== undefined && !Object.keys(headers).some(k => /^content-type$/i.test(k))) headers['content-type'] = 'application/json'
     if (body !== undefined && Buffer.byteLength(body) > 2 * 1024 * 1024) throw new Error('Request body exceeds 2 MiB.')
+    const wire = applySyntheticWireTarget({ method, path: rawPath, headers, body: body ?? null }) // opKey suffix off the wire
+    if (!wire.ok) throw new SyntheticWireTargetError(wire)
+    Object.assign(headers, wire.headers); const wirePath = wire.path
     const rawPersona = (typeof args.persona === 'string' && args.persona.trim()) || (typeof args.as === 'string' && args.as.trim()) || undefined
     let liftedCap: ParsedCapabilityArg | null = null
     let effectiveRawPersona = rawPersona
@@ -279,7 +284,7 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     const hostRawWirePath = (args as Record<PropertyKey, unknown>)[HOST_RAW_WIRE_PATH] === true
     const hostSessionDestructive = (args as Record<PropertyKey, unknown>)[HOST_SESSION_DESTRUCTIVE] === true
     const brokerRequest: BrokerHttpRequest = {
-      origin, method: method as BrokerHttpRequest['method'], pathAndQuery: rawPath,
+      origin, method: method as BrokerHttpRequest['method'], pathAndQuery: wirePath,
       ...(Object.keys(headers).length ? { headers } : {}),
       ...(body !== undefined ? { body } : {}),
       ...(persona ? { persona } : {}), ...(session ? { session } : {}),
@@ -297,7 +302,7 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     return {
       brokerRequest, liftedCap,
       requestMeta: {
-        origin, method, pathAndQuery: rawPath, headers, bodyBytes: initialReqDig.bodyBytes, bodySha256: initialReqDig.bodySha256,
+        origin, method, pathAndQuery: wirePath, headers, bodyBytes: initialReqDig.bodyBytes, bodySha256: initialReqDig.bodySha256,
         personaHandle: persona ?? null, sessionRole: role ?? null, actorRoleLabel: personaObj?.roleLabel ?? null,
         ...(personaObj?.tenantRef !== undefined ? { actorTenant: personaObj.tenantRef } : {}),
         ...(personaObj?.privilege !== undefined ? { actorPrivilege: personaObj.privilege } : {}), nonce: this.nonce,

@@ -19,6 +19,11 @@ import {
 import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { evaluateRequestBudget, unwrapOrThrow } from '../core/fx/index.ts'
 import type { HostFactLog } from '../host-fact-log.ts'
+import {
+  applySyntheticWireTarget,
+  stripSyntheticOperationFragment,
+  SyntheticWireTargetError,
+} from '../protocol/wire-target.ts'
 import { classifyPersonaMetadata } from '../persona-privilege.ts'
 import type { NamedSecret } from '../redact.ts'
 import { BudgetExceededError } from '../runtime/llm/provider.ts'
@@ -127,6 +132,36 @@ function buildPathAndQuery(path: string, query?: Readonly<Record<string, string>
   for (const [k, v] of Object.entries(query)) u.searchParams.set(k, String(v))
   return `${u.pathname}${u.search}`
 }
+/**
+ * GraphQL opId -> transport mount observed on this origin's captured wire exemplars (`POST /metadata#gql:query:x` was
+ * served at `/metadata`). An opId seen on two mounts is ambiguous and never re-routes (the caller's base path wins).
+ */
+function graphqlMountIndexOf(
+  catalog: WireTemplateCatalog | undefined,
+  origin: string,
+): ReadonlyMap<string, string> | undefined {
+  if (!catalog || !URL.canParse(origin)) return undefined
+  const index = new Map<string, string>()
+  const ambiguous = new Set<string>()
+  for (const ex of catalog.list({ origin: new URL(origin).origin })) {
+    const key = ex.operationKey ?? ''
+    const split = stripSyntheticOperationFragment(key.slice(key.indexOf(' ') + 1))
+    if (!split.ok || split.suffix?.protocol !== 'gql') continue
+    const mount = ex.path.split('?', 1)[0] ?? ''
+    const opId = split.suffix.opId
+    for (const k of new Set([opId, opId.slice(opId.indexOf(':') + 1)])) {
+      if (ambiguous.has(k)) continue
+      const prior = index.get(k)
+      if (prior === undefined) index.set(k, mount)
+      else if (prior !== mount) {
+        index.delete(k)
+        ambiguous.add(k)
+      }
+    }
+  }
+  return index.size > 0 ? index : undefined
+}
+
 const hasHeaderCI = (h: Readonly<Record<string, string>>, targetLower: string): boolean =>
   Object.keys(h).some(k => k.toLowerCase() === targetLower)
 
@@ -158,7 +193,7 @@ export function assertRunLimit(
 }
 
 export function toBrokerRequest(
-  e: Pick<V9EgressCtx, 'run' | 'assignmentId' | 'grant' | 'secrets'>,
+  e: Pick<V9EgressCtx, 'run' | 'assignmentId' | 'grant' | 'secrets' | 'wireCatalog'>,
   req: V9EngineHttpRequest,
   onRaw: (raw: RawResponseCapture) => void,
   timeoutMs?: number,
@@ -166,8 +201,21 @@ export function toBrokerRequest(
   const persona = req.principalId ? e.grant.personas?.get(req.principalId) : undefined
   const usePersona = Boolean(req.principalId && !req.capabilityId && persona)
   const method = normalizeHttpMethod(req.method)
+  // Synthetic opKey suffixes (`#gql:` / `#next-action:` / ...) never reach the wire, with or without a query record.
+  const rawPath = typeof req.path === 'string' ? req.path : ''
+  const mounts = rawPath.includes('#gql:')
+    ? graphqlMountIndexOf(e.wireCatalog, req.origin)
+    : undefined
+  const wire = applySyntheticWireTarget({
+    method,
+    path: rawPath,
+    headers: req.headers,
+    body: req.body ?? null,
+    ...(mounts ? { graphqlMountIndex: mounts } : {}),
+  })
+  if (!wire.ok) throw new SyntheticWireTargetError(wire)
   const headers: Record<string, string> = Object.fromEntries(
-    Object.entries(req.headers).filter(
+    Object.entries(wire.headers).filter(
       ([k]) => !usePersona || !PERSONA_OWNED_HEADERS.has(k.toLowerCase()),
     ),
   )
@@ -177,7 +225,7 @@ export function toBrokerRequest(
     usePersona ? req.principalId : undefined,
     headers,
   )
-  const pathAndQuery = buildPathAndQuery(req.path, req.query)
+  const pathAndQuery = buildPathAndQuery(wire.path, req.query)
   // Zero-FP: a persona naming another tenant's scan persona in a create/replace write is refused (0 egress).
   assertNoCrossTenantSelfGrant(selfGrantGuardIndexFor(e.grant.personas), {
     personaHandle: usePersona ? req.principalId : null,
@@ -243,10 +291,12 @@ export async function executeV9BrokerWebSocket(
     usePersona ? req.principalId : undefined,
     headers,
   )
+  const wsPath = stripSyntheticOperationFragment(req.path)
+  if (!wsPath.ok) throw new SyntheticWireTargetError(wsPath)
   return wsFn(
     {
       origin: req.origin,
-      pathAndQuery: buildPathAndQuery(req.path, req.query),
+      pathAndQuery: buildPathAndQuery(wsPath.path, req.query),
       originHeader: req.originHeader ?? req.origin,
       headers,
       ...(usePersona && req.principalId ? { persona: req.principalId } : {}),
