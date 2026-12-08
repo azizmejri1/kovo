@@ -7,6 +7,11 @@
  * node the moment its upstreams succeed (no wave barriers); a failure skips only its transitive
  * dependents (`skipped-upstream-failed`) while independent branches finish.
  *
+ * Leases: a job may declare `lease: string[]` (repo-relative file globs). Two jobs with no dependency path
+ * between them whose lease globs can overlap are rejected at parse time (one writer per file); after a
+ * green implement node, `auditNodeLease` fails the node (DAG_LEASE_VIOLATION, dependents skipped) when its
+ * commits touched a file outside its lease.
+ *
  * Red main: a node whose worker exited 0 but whose merge hit `blocked-red-main` waits (bounded by
  * `--red-lock-wait-sec`, `DAG_WAIT_RED_MAIN`) for `main-red.lock` to clear, then re-merges, instead of
  * failing and skipping every dependent. `cmd` nodes honor `--timeout-sec`; SIGINT/SIGTERM aborts the DAG
@@ -39,6 +44,7 @@ import {
   buildOpusReviewRepairPrompt,
 } from './kovo-dispatch-velocity.mjs'
 import { opusFindingsOf, p0Findings } from './kovo-dispatch-velocity.mjs'
+import { fileInLease, leaseGlobsOverlap } from './kovo-dispatch-greening.mjs'
 
 export const DAG_SKIPPED = 'skipped-upstream-failed'
 export const DAG_ABORTED = 'skipped-aborted'
@@ -50,10 +56,30 @@ const CMD_KILL_GRACE_MS = 3000
 export const DEFAULT_AUTO_REPAIR = 2
 export const MAX_AUTO_REPAIR = 10
 export const REPAIR_BASE_REF = 'main'
-const DAG_KEYS = new Set(['id', 'dependsOn', 'autoMerge', 'cmd'])
+const DAG_KEYS = new Set(['id', 'dependsOn', 'autoMerge', 'cmd', 'lease'])
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 /** Reasons a clean rebase alone resolves (re-merge without a worker). */
 const REBASE_ONLY = new Set(['conflict', 'base-moved'])
+
+const LEASE_BAD_RE = /[[\]!\\]|^\/|(^|\/)\.\.(\/|$)/
+
+/** Validate a job `lease` (repo-relative globs, see kovo-dispatch-greening.mjs) -> trimmed unique globs. */
+export function parseLease(lease, where, UsageError = Error) {
+  const bad = g => typeof g !== 'string' || !g.trim() || LEASE_BAD_RE.test(g.trim())
+  if (!Array.isArray(lease) || lease.length === 0 || lease.some(bad)) {
+    throw new UsageError(
+      `${where}: lease must be a non-empty array of repo-relative globs (no [], !, .., /x)`,
+    )
+  }
+  for (const g of lease) {
+    try {
+      leaseGlobsOverlap(g, g) // compiles every brace alternative
+    } catch (err) {
+      throw new UsageError(`${where}: ${err.message}`)
+    }
+  }
+  return [...new Set(lease.map(g => g.trim()))]
+}
 
 function parseDagEntry(raw, where, { baseDir, normalizeJob, UsageError }) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw))
@@ -72,7 +98,7 @@ function parseDagEntry(raw, where, { baseDir, normalizeJob, UsageError }) {
     if (typeof raw.id !== 'string' || !ID_RE.test(raw.id)) {
       throw new UsageError(`${where}: a cmd job needs an id ([A-Za-z0-9._-], max 64)`)
     }
-    if (Object.keys(jobFields).length || raw.autoMerge !== undefined) {
+    if (Object.keys(jobFields).length || raw.autoMerge !== undefined || raw.lease !== undefined) {
       throw new UsageError(`${where} (${raw.id}): a cmd job takes only id, dependsOn and cmd`)
     }
     return { id: raw.id, kind: 'cmd', cmd: raw.cmd, dependsOn: [...new Set(dependsOn)] }
@@ -81,7 +107,76 @@ function parseDagEntry(raw, where, { baseDir, normalizeJob, UsageError }) {
   const id = raw.id ?? job.stream
   if (typeof id !== 'string' || !ID_RE.test(id))
     throw new UsageError(`${where}: invalid id ${JSON.stringify(id)}`)
-  return { id, kind: 'job', job, autoMerge: raw.autoMerge, dependsOn: [...new Set(dependsOn)] }
+  const lease =
+    raw.lease === undefined ? undefined : parseLease(raw.lease, `${where} (${id})`, UsageError)
+  const deps = [...new Set(dependsOn)]
+  return {
+    id,
+    kind: 'job',
+    job,
+    autoMerge: raw.autoMerge,
+    dependsOn: deps,
+    ...(lease ? { lease } : {}),
+  }
+}
+
+/** Reject two leased jobs with no dependency path between them whose lease globs can overlap. */
+export function assertDisjointConcurrentLeases(nodes, UsageError = Error) {
+  const byId = new Map(nodes.map(n => [n.id, n]))
+  const anc = new Map()
+  const ancestors = id => {
+    if (anc.has(id)) return anc.get(id)
+    const set = new Set()
+    for (const d of byId.get(id).dependsOn) for (const x of [d, ...ancestors(d)]) set.add(x)
+    anc.set(id, set)
+    return set
+  }
+  const leased = nodes.filter(n => n.lease)
+  for (let i = 0; i < leased.length; i++) {
+    for (let k = i + 1; k < leased.length; k++) {
+      const [a, b] = [leased[i], leased[k]]
+      if (ancestors(a.id).has(b.id) || ancestors(b.id).has(a.id)) continue
+      for (const x of a.lease) {
+        const y = b.lease.find(g => leaseGlobsOverlap(x, g))
+        if (y === undefined) continue
+        throw new UsageError(
+          `--dag: concurrent jobs ${a.id} and ${b.id} have overlapping leases ${JSON.stringify(x)} ~ ` +
+            `${JSON.stringify(y)} (serialize them with dependsOn or narrow the globs)`,
+        )
+      }
+    }
+  }
+  return nodes
+}
+
+/** Post-run lease audit: `{ ok, outOfLease }` for the files a completed job touched (no lease -> ok). */
+export function auditLeaseFiles(node, touchedFiles) {
+  if (!node?.lease) return { ok: true, outOfLease: [] }
+  const outOfLease = [...new Set(touchedFiles)].filter(f => f && !fileInLease(f, node.lease)).sort()
+  return { ok: outOfLease.length === 0, outOfLease }
+}
+
+/** Files committed on `branch` since `baseSha` (non-merge commits) via git, or null when git fails. */
+export function branchTouchedFiles({ repoRoot, baseSha, branch, spawnSync = nodeSpawnSync }) {
+  const args = [
+    '-C',
+    repoRoot,
+    'log',
+    '--no-merges',
+    '--format=',
+    '--name-only',
+    `${baseSha}..refs/heads/${branch}`,
+  ]
+  const r = spawnSync('git', args, { encoding: 'utf8' })
+  if (r.status !== 0) return null
+  return [
+    ...new Set(
+      String(r.stdout)
+        .split('\n')
+        .map(l => l.trim())
+        .filter(Boolean),
+    ),
+  ]
 }
 
 /** Fail fast on a missing `dependsOn` reference or a cycle (reported as `a -> b -> a`). */
@@ -130,7 +225,7 @@ export function parseDagManifest(list, { baseDir, normalizeJob, UsageError = Err
     }
     if (n.job) streams.add(n.job.stream)
   }
-  return validateDag(nodes, UsageError)
+  return assertDisjointConcurrentLeases(validateDag(nodes, UsageError), UsageError)
 }
 
 /** Topological waves (display only; the runner never waits on a wave barrier). */
@@ -147,9 +242,12 @@ export function dagWaves(nodes) {
 }
 
 function describeNode(n, autoMerge) {
-  if (n.kind === 'cmd') return `${n.id} [cmd] ${n.cmd}`
+  const [first, ...more] = n.kind === 'cmd' ? n.cmd.split('\n') : []
+  if (n.kind === 'cmd')
+    return `${n.id} [cmd] ${first}${more.length ? ` (+${more.length} lines)` : ''}`
   const merge = (n.autoMerge ?? autoMerge) && n.job.mode === 'implement' ? ' auto-merge' : ''
-  return `${n.id} [${n.job.mode}/${n.job.model}${merge}]`
+  const lease = n.lease ? ` lease=${n.lease.join(',')}` : ''
+  return `${n.id} [${n.job.mode}/${n.job.model}${merge}]${lease}`
 }
 
 /** Human `--dag --dry-run` plan: one line per wave, then each job's dependencies. */
@@ -561,6 +659,27 @@ export async function waitRedMainThenRemerge(row, deps) {
 }
 
 /**
+ * Post-run lease audit of one finished implement node (lease declared): every file its non-merge commits
+ * since the plan base touched must match `node.lease`. Fails closed (unreadable branch history is a
+ * violation). A rebased auto-repair attributes upstream commits to the range and is reported, never dropped.
+ */
+export function auditNodeLease(node, plan, touchedFiles = branchTouchedFiles) {
+  if (!node.lease || node.job?.mode !== 'implement') return null
+  const branch = plan?.jobs?.[0]?.branch
+  const files = branch
+    ? touchedFiles({ repoRoot: plan.repoRoot, baseSha: plan.baseSha, branch })
+    : null
+  if (!files)
+    return { ok: false, outOfLease: [], note: `lease-audit-unreadable branch=${branch ?? '-'}` }
+  const r = auditLeaseFiles(node, files)
+  const shown = r.outOfLease.slice(0, 20).join(', ')
+  return {
+    ...r,
+    note: r.ok ? null : `lease-violation (${r.outOfLease.length} file(s) outside lease): ${shown}`,
+  }
+}
+
+/**
  * `--dag` CLI body. Host callbacks: `planFor(opts)` -> dispatch plan at the CURRENT HEAD (so downstream
  * jobs start from the merged upstream), `executePlan(plan, opts)` -> `{ exitCode, rows }`, `poolOk()`.
  */
@@ -610,14 +729,19 @@ export async function runDagDispatch(opts, host) {
     }
     if (abort.aborted) return { exit: ABORT_EXIT_CODE, detail: 'aborted' }
     const nodeOpts = { ...opts, jobs: [node.job], autoMerge: node.autoMerge ?? opts.autoMerge }
-    let { exitCode, rows } = await executePlan(planFor(nodeOpts), nodeOpts)
+    const plan = planFor(nodeOpts)
+    let { exitCode, rows } = await executePlan(plan, nodeOpts)
     if (rows[0]?.detail === BLOCKED_RED_MAIN && remerge) {
       const row = await waitRedMainThenRemerge(rows[0], redWait)
       rows = [row, ...rows.slice(1)]
       exitCode = finalExitCode(rows.map(r => r.exit))
     }
     stdout.write(formatSummary(rows, exitCode))
-    return { exit: exitCode, repaired: rows[0]?.repaired ?? 0, detail: rows[0]?.detail ?? null }
+    const detail = rows[0]?.detail ?? null
+    const audit = exitCode === 0 ? auditNodeLease(node, plan, host.leaseTouchedFiles) : null
+    if (audit && !audit.ok) say(`[kovo-dispatch] DAG_LEASE_VIOLATION id=${node.id} ${audit.note}`)
+    if (audit && !audit.ok) return { exit: 1, repaired: rows[0]?.repaired ?? 0, detail: audit.note }
+    return { exit: exitCode, repaired: rows[0]?.repaired ?? 0, detail }
   }
   let results
   try {

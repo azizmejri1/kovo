@@ -171,6 +171,33 @@ and the bounce costs a full wave. Every council DAG MUST either:
 The blueprint's DAG ([Step 4](#step-4--triangulate-into-one-flagship-blueprint-artifact)
 item 8) names which option each Wave-0 stream uses.
 
+This rule and `room-manager` pace rule 6 (aggressive all-at-once) agree:
+every disjoint stream still **launches** at once; Zero-Bounce only decides where
+it **lands** (`main` for a wired vertical slice, else `agents/c<N>-cutover`,
+the one integration-branch name both skills use).
+
+**Zero-Bounce pre-handoff verification (no full-gate loops).** A worker proves
+its branch before handoff with targeted `node --test <touched tests>` +
+`npx tsc --noEmit --incremental --tsBuildInfoFile .kovo/tsc.tsbuildinfo` +
+`bash scripts/worker-gate.sh --preflight` + `bash scripts/sim-gate.sh`, and
+NEVER loops the full `scripts/worker-gate.sh`: the single authoritative full
+gate runs once, on the merged tree (`merge-stream.sh` / `merge-batch.mjs`; for a
+cutover wave, once on `agents/c<N>-cutover`). The same rule lives in
+`room-manager` pace rule 7.
+
+**`<= 15m` wave slices + split-on-timeout.** Size every DAG stream to finish in
+`<= 15` minutes (one seam, `<= 2` files, one milestone) and give it a
+`"lease": ["<glob>", …]` in the `--dag` manifest — `kovo-dispatch --dag`
+rejects concurrent jobs with overlapping lease globs and fails a job whose
+commits leave its lease (`DAG_LEASE_VIOLATION`). A stream that hits
+`--timeout-sec` (exit `124`) or exits `42` without a new commit is split into
+`<= 15m` slices (disjoint leases, or a `dependsOn` chain when they share files),
+never re-run whole with a longer timeout. A red merged-tree gate greens via
+`node scripts/kovo-dispatch-greening.mjs --gate-log <log> [--opus-json <p0.json>]
+--out <dag.json> [--base-ref agents/c<N>-cutover]` (disjoint leased micro-repairs
++ one serialized `ratchet` node), dispatched with `kovo-dispatch.mjs --dag`
+(see `room-manager` pace rule 8).
+
 ---
 
 ## Step-by-Step Procedure
@@ -315,7 +342,17 @@ Write `<artifactDir>/<slug>-architecture.md` with `ArtifactMetadata: { UserFacin
 5. **Architecture Diagram (`mermaid`):** One clean `flowchart LR` showing the replacement system end-to-end.
 6. **Top 5–6 Ranked Concrete Moves:** Exact modules to create/edit **AND** exact legacy paths/hacks to **delete** (striving for net complexity reduction), plus explicit safety/review gates.
 7. **Generalization & Anti-Overfitting Check:** Verify the design doesn't overindex on one language/framework/app, and define a held-out evaluation set.
-8. **Aggressive All-At-Once Dependency DAG & Falsifiable Gates (Operator Directive):** Partition strictly by **hard file-lease / import / cutover dependencies** — NEVER by conservative calendar phases. Put **every** disjoint stream across the whole blueprint into Wave 0 (launched simultaneously in one `--batch`), and auto-chain only hard-dependent / atomic-cutover streams into Wave 1+ the instant their blocker merges. Only separate a wave behind an experimental gate when a concrete, named falsifying unknown genuinely makes downstream code speculative. Every wave carries hard numeric exit criteria. Apply the [Zero-Bounce rule](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard): each Wave-0 stream is either a self-contained wired vertical slice reachable from a real `main` entrypoint, or lands on the shared `agents/c<N>-cutover` integration branch gated by one merged-tree `worker-gate` + Opus pre-merge review — never an unwired producer merged to `main` alone.
+8. **Aggressive All-At-Once Dependency DAG & Falsifiable Gates (Operator Directive):** Partition strictly by **hard
+   file-lease / import / cutover dependencies** — NEVER by conservative calendar phases. Put **every** disjoint stream
+   across the whole blueprint into Wave 0 (launched simultaneously in one `--batch`), and auto-chain only hard-dependent
+   / atomic-cutover streams into Wave 1+ the instant their blocker merges. Only separate a wave behind an experimental
+   gate when a concrete, named falsifying unknown genuinely makes downstream code speculative. Every wave carries hard
+   numeric exit criteria, and every stream is a `<= 15m` slice with a declared file `lease`
+   ([§4](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard)). Apply the [Zero-Bounce
+   rule](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard): each Wave-0 stream is either a self-contained
+   wired vertical slice reachable from a real `main` entrypoint, or lands on the shared `agents/c<N>-cutover` integration
+   branch gated by one merged-tree `worker-gate` + Opus pre-merge review — never an unwired producer merged to `main`
+   alone.
 9. **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover:** Merge and de-duplicate the seats' tables into one, resolving every owner conflict to a single stream from item 8. Then run the [completeness check](#anti-debt-protocol-canonical-planning-spec). Any gap means the blueprint is still a draft.
 
 ---
