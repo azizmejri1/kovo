@@ -182,7 +182,6 @@
     "src/server/verify/inline/exec-verify-replay.ts": 2,
     "src/server/verify/inline/exec-verify.ts": 6,
     "src/server/verify/inline/live-tenancy-verifier.ts": 6,
-    "src/server/verify/inline/matrix-tenancy-corroborator.ts": 1,
     "src/server/verify/inline/verify-auto-choreograph.ts": 6,
     "src/server/verify/inline/verify-prove-handlers-oob-race.ts": 2,
     "src/server/verify/leads/lead-escrow.ts": 1,

@@ -17,8 +17,8 @@
  *   deleted keys (`unset`) prune their annotations.
  *
  * The SuperJSON meta restorers live above the core layer, so callers bind them through `SuperJsonMetaPort`.
- * Structured live-trace counters: `fork.captured_frame_resolved` (every fork), `fork.autorize_entity_rebound`
- * (Autorize rebinds). Pure structural logic: zero app-specific vocabulary.
+ * Structured live-trace counter: `fork.captured_frame_resolved` (every fork). Pure structural logic: zero app-specific
+ * vocabulary.
  */
 import { isSensitiveHttpHeaderName } from '../../secret-redaction.ts'
 import {
@@ -39,7 +39,6 @@ import {
 } from './slot-codec-framings.ts'
 
 export const FORK_CAPTURED_FRAME_RESOLVED = 'fork.captured_frame_resolved'
-export const FORK_AUTORIZE_ENTITY_REBOUND = 'fork.autorize_entity_rebound'
 // kovo-cap: render:leaf slot paths echoed in an unresolved fork patch error
 const MAX_HINT_SLOTS = 24
 // kovo-cap: physical:nested fork patch flatten depth guard

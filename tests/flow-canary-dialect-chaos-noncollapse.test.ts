@@ -1,36 +1,15 @@
 /**
- * Council Option C — falsifiable non-collapse E2E over the Dialect Transform Suite (hermetic loopback, <5s, test-only).
- *
- * With `KOVO_CHAOS_FAIL_PROPOSERS=matrix-sweep,world-builder,choreo` forcing EVERY deterministic proposer to die, the
- * Rail-2 direct `flow_canary` proof still runs end to end against each wire dialect (tRPC superjson, GraphQL nested,
- * RSC Flight, form+CSRF):
+ * Council Option C — Rail-2 direct `flow_canary` proof over the Dialect Transform Suite (hermetic loopback, <5s,
+ * test-only), run end to end against each wire dialect (tRPC superjson, GraphQL nested, RSC Flight, form+CSRF):
  *
  *   host-minted `tenancy_seed` canary -> victim 2xx seed write -> cross-tenant attacker probe -> anonymous replay of
  *   the probe bytes (public-resource veto) -> `evaluateV11Claim` (host adjudicator) and `evaluateFlowCanary` (kernel).
  *
- * Vulnerable builds confirm in 4/4 dialects, clean twins reject in 4/4 (0 FP), and every faulted proposer surfaces as a
- * structured `HelperFaultEvent` + takeover ticket (no silent catch, no unhandled throw, proposer bodies never run).
+ * Vulnerable builds confirm in 4/4 dialects, clean twins reject in 4/4 (0 FP), with no unhandled throw.
  */
 import assert from 'node:assert/strict'
 import { after, before, describe, test } from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import { confirmAutorizeAnomalies } from '../src/server/engine/autorize-confirm.ts'
-import type { AutorizeAnomaly } from '../src/server/engine/autorize-diff.ts'
-import type {
-  AutorizeReplayRequest,
-  AutorizeReplayTransport,
-} from '../src/server/engine/autorize-replay.ts'
-import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
-import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
-import {
-  DETERMINISTIC_PROPOSER_IDS,
-  parseChaosFailProposers,
-  runProposerSandboxed,
-  type HelperFaultEvent,
-  type LlmTakeoverTicket,
-} from '../src/server/engine/proposer-sandbox.ts'
-import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
-import { getRunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
 import { HostFactLog, type HostExchangeFact } from '../src/server/host-fact-log.ts'
 import { createKernel, type HostCanaryMintRecord } from '../src/server/kernel/index.ts'
 import {
@@ -54,9 +33,7 @@ import {
   type WireDialect,
   type WireRequest,
 } from './lib/dialect-transform-proxy.ts'
-import { withEnv } from './helpers/with-env.ts'
 
-const CHAOS = 'matrix-sweep,world-builder,choreo'
 /** Credential-bearing request headers: never recorded as custody bytes, stripped for the anonymous control. */
 const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set([
   'authorization',
@@ -71,14 +48,11 @@ const onUnhandled = (reason: unknown) => {
 const onUncaught = (error: unknown) => {
   unhandled.push(error)
 }
-let chaosEnv: Disposable | undefined
 before(() => {
   process.on('unhandledRejection', onUnhandled)
   process.on('uncaughtException', onUncaught)
-  chaosEnv = withEnv({ KOVO_CHAOS_FAIL_PROPOSERS: CHAOS })
 })
 after(() => {
-  chaosEnv?.[Symbol.dispose]()
   process.off('unhandledRejection', onUnhandled)
   process.off('uncaughtException', onUncaught)
   assert.equal(
@@ -239,239 +213,20 @@ async function runFlowCanaryProof(suite: Suite, dialect: WireDialect): Promise<F
   }
 }
 
-// --- Product-wired deterministic proposer: matrix-sweep-confirm aimed at the real dialect proxy ----------------------
-
-const sweepPrincipals = (suite: Suite): GridPrincipal[] => [
-  {
-    id: 'bob',
-    role: 'owner',
-    tenantId: suite.target.personas.bob.tenant,
-    privilegeTier: 'high',
-    authState: 'active',
-    multiTenant: false,
-  },
-  {
-    id: 'alice',
-    role: 'owner',
-    tenantId: suite.target.personas.alice.tenant,
-    privilegeTier: 'high',
-    authState: 'active',
-    multiTenant: false,
-  },
-  {
-    id: 'anon',
-    role: 'anon',
-    tenantId: 'public',
-    privilegeTier: 'anon',
-    authState: 'unverified',
-    multiTenant: false,
-  },
-]
-
-const SWEEP_STAGE_FAULTS = [
-  ['matrix-sweep-confirm', 'cross_tenant_reads', 'chaos_injected_throw'],
-  ['matrix-sweep-confirm', 'cross_tenant_writes', 'chaos_injected_throw'],
-] as const
-
-async function runChaosMatrixSweep(
-  suite: Suite,
-  dialect: WireDialect,
-  faults: HelperFaultEvent[],
-  tickets: LlmTakeoverTicket[],
-) {
-  const origin = suite.proxies.get(dialect)!.url
-  const wire = await createDialectClient(dialect, origin).encode(
-    'note.get',
-    { id: suite.target.noteIds.bob },
-    suite.target.personas.alice,
-  )
-  const opKey = `${dialect}:note.get`
-  const pathTemplate = wire.path.split('?')[0] ?? wire.path
-  const sent: AutorizeReplayRequest[] = []
-  const transport: AutorizeReplayTransport = async req => {
-    sent.push(req)
-    const res = await fetch(`${req.origin}${req.pathAndQuery}`, {
-      method: req.method,
-      headers: req.headers,
-      body: req.body,
-    })
-    return {
-      status: res.status,
-      hostExchangeId: `sweep_${sent.length}`,
-      responseHeaders: {},
-      responseBody: await res.text(),
-    }
-  }
-  const principals = sweepPrincipals(suite)
-  const vault = new CapturedWireVault()
-  const frame = vault.record({
-    origin,
-    method: wire.method,
-    path: wire.path,
-    requestHeaders: nonCredential(wire.headers),
-    ...(wire.body !== undefined ? { requestBody: wire.body } : {}),
-    responseStatus: 200,
-    responseHeaders: { 'content-type': 'application/json' },
-    responseBody: '{}',
-    personaLabel: 'bob',
-    hostExchangeId: 'o0',
-  })
-  const anomaly: AutorizeAnomaly = {
-    kind: 'ANOMALY_CROSS_TENANT_READ',
-    captureId: frame!.captureId,
-    origin,
-    method: wire.method,
-    pathAndQuery: wire.path,
-    pathTemplate,
-    transport: frame!.transport,
-    operationKey: opKey,
-    isMutation: false,
-    ownerPersona: 'bob',
-    attackerPersona: 'alice',
-    attackerRole: 'owner',
-    victimTenant: suite.target.personas.bob.tenant,
-    attackerTenant: suite.target.personas.alice.tenant,
-    hostExchangeIds: { owner: 'o0', variant: 'v0', anon: 'a0' },
-    variantObservation: {
-      arm: 'cross_victim_ctx',
-      persona: 'alice',
-      tenant: suite.target.personas.alice.tenant,
-      role: 'owner',
-      method: wire.method,
-      pathAndQuery: wire.path,
-      requestHeaders: nonCredential(wire.headers),
-      status: 200,
-      responseHeaders: {},
-      responseBody: '{}',
-      hostExchangeId: 'v0',
-    },
-    anonObservation: {
-      arm: 'anon_ctrl',
-      persona: 'anon',
-      tenant: 'public',
-      role: 'anon',
-      method: wire.method,
-      pathAndQuery: wire.path,
-      requestHeaders: nonCredential(wire.headers),
-      status: 401,
-      responseHeaders: {},
-      responseBody: '{}',
-      hostExchangeId: 'a0',
-    },
-    summary: 'dts chaos anomaly',
-  }
-  const canaryRunId = `run-chaos-${dialect}`
-  const entityFactory = getRunCanaryRegistry(canaryRunId).createFactory({
-    ledger: new PersonaObjectLedger({ principals }),
-    allowedOrigins: [origin],
-    transport: async () => ({ status: 0, exchangeId: '', headers: {}, bodyText: '' }),
-  })
-  const res = await confirmAutorizeAnomalies({
-    anomalies: [anomaly],
-    vault,
-    principals,
-    transport,
-    entityFactory,
-    canaryRunId,
-    onHelperFault: f => faults.push(f),
-    onTakeoverLead: t => tickets.push(t),
-  })
-  return { res, sent }
-}
-
 // --- Suites ------------------------------------------------------------------------------------------------------------
 
 for (const vulnerable of [true, false]) {
   const label = vulnerable ? 'vulnerable (4/4 confirm)' : 'clean twin (4/4 reject, 0 FP)'
-  describe(`DTS flow_canary non-collapse under total proposer chaos — ${label}`, () => {
+  describe(`DTS flow_canary Rail-2 proof — ${label}`, () => {
     let suite: Suite
     const runs = new Map<WireDialect, FlowRun>()
-    const faults: HelperFaultEvent[] = []
-    const tickets: LlmTakeoverTicket[] = []
-    const bodiesRun: string[] = []
 
     before(async () => {
       suite = await startDialectTransformSuite({ vulnerable })
+      for (const dialect of WIRE_DIALECTS)
+        runs.set(dialect, await runFlowCanaryProof(suite, dialect))
     })
     after(() => suite.close())
-
-    test('chaos switch is live and kills all three deterministic proposers', () => {
-      assert.equal(process.env.KOVO_CHAOS_FAIL_PROPOSERS, CHAOS)
-      assert.deepEqual(
-        [...parseChaosFailProposers(process.env.KOVO_CHAOS_FAIL_PROPOSERS).entries()],
-        DETERMINISTIC_PROPOSER_IDS.map(id => [id, 'throw']),
-      )
-    })
-
-    test('every dialect: deterministic proposers fault into structured events, then the Rail-2 flow_canary proof runs', async () => {
-      for (const dialect of WIRE_DIALECTS) {
-        const opKey = `${dialect}:note.get`
-        // Sandboxed proposers read chaos from process.env (no env override) exactly as the product does.
-        for (const proposer of DETERMINISTIC_PROPOSER_IDS) {
-          const r = await runProposerSandboxed({
-            proposer,
-            opKey,
-            stage: 'flow_canary_propose',
-            fn: () => {
-              bodiesRun.push(`${proposer}@${dialect}`)
-              return [`candidate:${proposer}`]
-            },
-            onHelperFault: f => faults.push(f),
-            onTakeoverLead: t => tickets.push(t),
-          })
-          assert.equal(r.ok, false, `${proposer}@${dialect} must be chaos-faulted`)
-          assert.equal(r.value, null)
-          assert.equal(r.faultSinkError, null)
-        }
-        const sweep = await runChaosMatrixSweep(suite, dialect, faults, tickets)
-        assert.equal(
-          sweep.sent.length,
-          0,
-          `${dialect}: chaos-killed matrix sweep never touches the wire`,
-        )
-        assert.equal(sweep.res.confirmed.length, 0)
-        // Two cross-tenant personas, no same-tenant member: the read + write stages run (and die); RBAC has no actor.
-        assert.deepEqual(
-          sweep.res.helperFaults?.map(f => [f.proposer, f.stage, f.reasonCode]),
-          SWEEP_STAGE_FAULTS,
-        )
-
-        runs.set(dialect, await runFlowCanaryProof(suite, dialect))
-      }
-      assert.deepEqual(bodiesRun, [], 'no chaos-killed proposer body ever ran')
-    })
-
-    test('every faulted proposer is a structured HelperFaultEvent + takeover ticket (zero silent catches)', () => {
-      const direct = faults.filter(f => f.stage === 'flow_canary_propose')
-      assert.equal(direct.length, WIRE_DIALECTS.length * DETERMINISTIC_PROPOSER_IDS.length)
-      for (const dialect of WIRE_DIALECTS) {
-        assert.deepEqual(
-          new Set(direct.filter(f => f.opKey === `${dialect}:note.get`).map(f => f.proposer)),
-          new Set(DETERMINISTIC_PROPOSER_IDS),
-          dialect,
-        )
-      }
-      assert.equal(
-        faults.length,
-        WIRE_DIALECTS.length * (DETERMINISTIC_PROPOSER_IDS.length + SWEEP_STAGE_FAULTS.length),
-        'direct + per-stage matrix-sweep faults',
-      )
-      for (const f of faults) {
-        assert.deepEqual(Object.keys(f).sort(), [
-          'detail',
-          'opKey',
-          'proposer',
-          'reasonCode',
-          'stage',
-        ])
-        assert.equal(f.reasonCode, 'chaos_injected_throw')
-        assert.ok(f.detail.length > 0, 'detail is never empty')
-      }
-      assert.equal(tickets.length, faults.length, 'one agentic takeover ticket per fault')
-      assert.ok(
-        tickets.every(t => t.kind === 'llm_takeover' && t.reasonCode === 'chaos_injected_throw'),
-      )
-    })
 
     test('victim seed is 2xx and the anonymous control stays dark in every dialect', () => {
       assert.equal(runs.size, WIRE_DIALECTS.length)

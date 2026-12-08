@@ -38,6 +38,7 @@ import {
   stripHopByHopAndCreds,
   withReplayHeaderOverride,
 } from './autorize-replay-helpers.ts'
+import type { LiveRoleDenialLedger } from './live-role-denial-ledger.ts'
 
 export { patchMutationReplayLeaf }
 
@@ -120,6 +121,8 @@ export interface ExecuteAutorizeReplayDeps {
   readonly shouldStop?: () => string | null
   readonly onCounter?: (name: AutorizeReplayCounter, delta: number) => void
   readonly now?: () => number
+  /** Same-tenant live role-denial evidence store: every principal-bearing replay exchange is fed (anon arms never). */
+  readonly liveRoleDenialLedger?: LiveRoleDenialLedger
 }
 
 export interface AutorizeReplayResult {
@@ -230,6 +233,7 @@ export async function executeAutorizeReplay(
     if (!res) return null
     armsSent += 1
     bump(AUTORIZE_REPLAY_COUNTERS.armsSent)
+    feedLedgerArm(deps.liveRoleDenialLedger, frame, actor, req, res)
     return {
       arm,
       persona: actor.id,
@@ -348,6 +352,7 @@ export async function executeAutorizeReplay(
       !isSelfGrantBlocked(frame, sameTenantIntra, patched.pathAndQuery, patched.body)
     if (!crossAllowed && !intraAllowed) return verdicts
 
+    recordLedgerOwner(deps.liveRoleDenialLedger, frame, ownerTenant, baseHeaders)
     const anonObs = await sendArm('anon_ctrl', frame, actors.anon, {
       pathAndQuery: frame.pathAndQuery,
       headers: victimCtxHeaders,
@@ -431,5 +436,56 @@ export async function executeAutorizeReplay(
     vetoCounts: Object.freeze(vetoCounts),
     elapsedMs: Math.max(0, now() - startedAt),
     aborted,
+  })
+}
+
+/** Feed one principal-bearing replay arm to the ledger (anonymous arms never; the transport already stripped secrets). */
+function feedLedgerArm(
+  ledger: LiveRoleDenialLedger | undefined,
+  frame: CapturedWireFrame,
+  actor: { readonly id: string; readonly tenant: string; readonly anonymous: boolean },
+  req: {
+    readonly pathAndQuery: string
+    readonly headers: Readonly<Record<string, string>>
+    readonly body?: string
+  },
+  res: AutorizeReplayResponse,
+): void {
+  if (!ledger || actor.anonymous) return
+  ledger.recordExchange({
+    exchangeId: res.hostExchangeId,
+    origin: frame.origin,
+    method: frame.method,
+    pathAndQuery: req.pathAndQuery,
+    status: res.status,
+    credKey: actor.id,
+    tenant: normReplayTenant(actor.tenant),
+    requestHeaders: req.headers,
+    requestBody: req.body ?? null,
+    responseHeaders: res.responseHeaders,
+    responseBody: res.responseBody,
+  })
+}
+
+/** Feed the captured owner frame as the ledger's owner control (persona creds stripped like the arms). */
+function recordLedgerOwner(
+  ledger: LiveRoleDenialLedger | undefined,
+  frame: CapturedWireFrame,
+  ownerTenant: string,
+  headers: Readonly<Record<string, string>>,
+): void {
+  if (!ledger || !frame.hostExchangeId || frame.responseBodyTruncated) return
+  ledger.recordExchange({
+    exchangeId: frame.hostExchangeId,
+    origin: frame.origin,
+    method: frame.method,
+    pathAndQuery: frame.pathAndQuery,
+    status: frame.status,
+    credKey: frame.persona,
+    tenant: ownerTenant,
+    requestHeaders: headers,
+    requestBody: frame.rawRequestBody,
+    responseHeaders: frame.responseHeaders,
+    responseBody: frame.rawResponseBody,
   })
 }

@@ -42,6 +42,11 @@ const C29_C30_SWARM_SEAM_COUNTERS = [
   'swarm.blueprint_gate.evaluated',
   'swarm.blueprint_gate.refuted_patterns_recorded',
 ] as const
+/** C32 W1: same-tenant `LiveRoleDenialLedger` counters (pair recorded / ceiling truncation). */
+const C32_RBAC_SEAM_COUNTERS = [
+  'rbac.live_denial_ledger.pairs_recorded',
+  'rbac.live_denial_ledger.truncated',
+] as const
 
 /** Structured seam-edge counters (blueprint §5 E7–E9) recorded on `RunGraph.trace`. */
 const SEAM_COUNTERS = [
@@ -81,6 +86,7 @@ const SEAM_COUNTERS = [
   'finding.cvss_v31.calibrated',
   ...C22_LLM_SEAM_COUNTERS,
   ...C29_C30_SWARM_SEAM_COUNTERS,
+  ...C32_RBAC_SEAM_COUNTERS,
 ] as const
 export type SeamCounter = (typeof SEAM_COUNTERS)[number]
 const SEAM_COUNTER_SET: ReadonlySet<string> = new Set(SEAM_COUNTERS)

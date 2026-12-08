@@ -30,13 +30,11 @@ import { tsPrismaTypeormAdapter } from '../src/server/discovery/audit/orm-adapte
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import { confirmAutorizeAnomalies } from '../src/server/engine/autorize-confirm.ts'
 import {
   executeAutorizeReplay,
   type AutorizeReplayTransport,
 } from '../src/server/engine/autorize-replay.ts'
 import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
-import { getRunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
 import { CODE_AUDITOR_ROLE } from '../src/server/engine/code-auditor-worker.ts'
 import { maybeRunV9Option7Engine, type V9Option7ExecutionSeam } from '../src/server/engine/index.ts'
 import type {
@@ -379,35 +377,25 @@ async function preSwarmHandoff(
     allowedOrigins,
     transport,
   })
-  const canaryRunId = 'run-v11-preswarm-test'
-  const entityFactory = getRunCanaryRegistry(canaryRunId).createFactory({
-    ledger,
-    allowedOrigins,
-    transport: async () => ({ status: 0, exchangeId: '', headers: {}, bodyText: '' }),
-  })
-  const confirm = await confirmAutorizeAnomalies({
-    anomalies: replay.anomalies,
-    vault,
-    principals,
-    transport,
-    entityFactory,
-    hostRolePremises: seam.hostRolePremises,
-    canaryRunId,
-  })
+  assert.equal(
+    replay.anomalies.length,
+    0,
+    'the fake 200 transport yields no Plane-1 anomalies to adjudicate',
+  )
   return {
     matrixSweep: {
       sweepId: 'autorize_v11_test',
       slotsPlanned: fallback.requestsSent + replay.framesConsidered,
       slotsExecuted: fallback.requestsSent + replay.armsSent,
       anomaliesFound: replay.anomalies.length,
-      confirmedCount: confirm.confirmed.length,
+      confirmedCount: 0,
       leadsProduced: [],
       aborted: replay.aborted,
-      elapsedMs: fallback.elapsedMs + replay.elapsedMs + confirm.elapsedMs,
+      elapsedMs: fallback.elapsedMs + replay.elapsedMs,
       enrichedRoutesCount: routes.length,
     },
-    confirmed: confirm.confirmed.map(outcome => ({ outcome, findingId: null })),
-    autorizeDossiers: confirm.dossiers,
+    confirmed: [],
+    autorizeDossiers: [],
   }
 }
 

@@ -55,7 +55,8 @@ import {
   hydratePersonaLedgerFromStorage,
   type PersonaObjectLedger,
 } from '../engine/persona-object-ledger.ts'
-import type { AutorizeAnomalyDossier } from '../engine/autorize-confirm.ts'
+import type { AutorizeAnomalyDossier } from '../engine/autorize-dossier.ts'
+import { LiveRoleDenialLedger } from '../engine/live-role-denial-ledger.ts'
 import { loadRuntimeServerActionsFromStorage } from '../engine/probing-helpers.ts'
 import { closeRunSession } from './run-session-close.ts'
 import { createRunSessionLeadEscrow, observeLeadConfirmed } from './run-session-leads.ts'
@@ -243,6 +244,7 @@ export function openRunSession(
   const emitTenantHeaders = createTenantHeaderEmitter(graph, run.id, assignment.id, personaLedger)
   emitTenantHeaders()
   const autorizeDossiers: AutorizeAnomalyDossier[] = []
+  const liveRoleDenialLedger = new LiveRoleDenialLedger({ count: name => trace.count(name) })
   const coverage = createV9CoverageLedger(graph, run, assignment.id)
   const findingSink = graph.findingSink.bind({
     assignment,
@@ -311,6 +313,20 @@ export function openRunSession(
     unsubscribeVault()
     emitVaultTiers(graph, run.id, assignment.id, 'closed')
     statics.release()
+    try {
+      storage.event(
+        run.id,
+        'rbac.live_denial_ledger.summary',
+        'Same-tenant live role-denial ledger closed.',
+        {
+          assignmentId: assignment.id,
+          pairsRecorded: liveRoleDenialLedger.pairsRecorded,
+        },
+      )
+    } catch {
+      /* ignore if closed */
+    }
+    liveRoleDenialLedger.dispose()
     closeRunSession(session, input, disposeClones, releaseLiveClaim)
   }
   const session: RunSession = {
@@ -344,6 +360,7 @@ export function openRunSession(
     sinkHypotheses: statics.sinkHypotheses,
     reviewLeadEscrow,
     autorizeDossiers,
+    liveRoleDenialLedger,
     sdlOperations,
     turnSource: source.kind,
     get closed() {

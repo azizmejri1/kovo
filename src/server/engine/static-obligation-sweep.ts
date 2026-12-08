@@ -5,7 +5,7 @@
  * uncovered operation set against Plane-1 `CapturedWireVault.listTemplates()` (`coveredOps`),
  * seeding ONLY uncovered operations — static REST collection/detail routes, GraphQL SDL queries,
  * tRPC GET procedures, and paired Next.js Server Actions — directly into `CapturedWireVault` +
- * `PersonaObjectLedger` so `executeAutorizeReplay` + `confirmAutorizeAnomalies` run over ONE store.
+ * `PersonaObjectLedger` so `executeAutorizeReplay` + `verifyPlane1Anomalies` run over ONE store.
  *
  * C32 W1: the static surface is the session's (held route projection + already-built route IR; no synchronous repo
  * re-walk), seed probes run under the caller's bounded child `AbortSignal` over ONE workload-scaled request ceiling

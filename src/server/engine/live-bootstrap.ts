@@ -27,7 +27,8 @@ import type { createFindingSink, FindingSink } from '../verify/finding-sink.ts'
 import type { IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import type { TenantCustodyLease } from '../verify/inline/tenant-custody-lease.ts'
 import type { ReviewLeadEscrow } from '../verify/leads/lead-escrow.ts'
-import type { AutorizeAnomalyDossier } from './autorize-confirm.ts'
+import type { AutorizeAnomalyDossier } from './autorize-dossier.ts'
+import type { LiveRoleDenialLedger } from './live-role-denial-ledger.ts'
 import type { AssetFrontierStoreOptions, CrownJewelAsset } from './engine-types.ts'
 import type { RunCanaryRegistry, RunEntityFactory } from './entity-factory.ts'
 import type { HostTimeoutBreaker } from './host-timeout-breaker.ts'
@@ -136,6 +137,8 @@ export interface LiveRunSession {
   readonly hostRolePremises: readonly IntraTenantRolePremise[]
   readonly reviewLeadEscrow: ReviewLeadEscrow // C19 W1: silent lead escrow
   readonly autorizeDossiers: AutorizeAnomalyDossier[] // C24 Pass 1: shared $0 Autorize replay/confirm dossiers
+  /** C32 W1: same-tenant live role-denial evidence (Plane-1 replay + swarm egress taps; both modes share it). */
+  readonly liveRoleDenialLedger: LiveRoleDenialLedger
   close(input: LiveRunSessionClose): void
 }
 

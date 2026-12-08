@@ -316,6 +316,7 @@ export function buildV9LiveSeam(session: LiveSeamSession, handoff: LiveSeamHando
   const egress: V9EgressCtx = {
     host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta,
     nonProbeArms, principalTiers, deadlineMs, breaker, factLog, personaLedger, wireCatalog, hostMintLedger, credentialProvenance,
+    liveRoleDenialLedger: session.liveRoleDenialLedger,
   }
   const v9Transport = createV9BrokerTransport(egress)
   const v9RaceTransport = createV9BrokerRaceTransport(egress)
