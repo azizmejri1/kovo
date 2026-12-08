@@ -9,13 +9,15 @@ import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 import type { RouteGuardIRRecord, RouteIRResult } from '../src/server/discovery/route-ir/index.ts'
 import { planCodeAuditorMissions } from '../src/server/engine/code-auditor-missions.ts'
 
-const run = (files: Record<string, string>): RouteIRResult => extractRouteGuardIR({ files: new Map(Object.entries(files)) })
+const run = (files: Record<string, string>): RouteIRResult =>
+  extractRouteGuardIR({ files: new Map(Object.entries(files)) })
 const find = (res: RouteIRResult, opKey: string): RouteGuardIRRecord => {
   const hit = res.records.find(r => r.opKey === opKey)
   assert.ok(hit, `missing ${opKey}; have: ${res.records.map(r => r.opKey).join(', ')}`)
   return hit
 }
-const origins = (r: RouteGuardIRRecord) => (r.guardOrigins ?? []).map(o => `${o.label}@${o.file}:${o.line}`)
+const origins = (r: RouteGuardIRRecord) =>
+  (r.guardOrigins ?? []).map(o => `${o.label}@${o.file}:${o.line}`)
 
 describe('NestJS resolver classes behind composed decorators', () => {
   const files = {
@@ -24,10 +26,14 @@ describe('NestJS resolver classes behind composed decorators', () => {
       "import { Resolver } from '@nestjs/graphql'",
       'export const MetadataResolver = () => applyDecorators(Resolver())',
     ].join('\n'),
-    'src/engine/guards/workspace-auth.guard.ts': ['', 'export class WorkspaceAuthGuard {', '  canActivate() { return true }', '}'].join(
-      '\n',
-    ),
-    'src/engine/guards/admin-panel.guard.ts': 'export class AdminPanelGuard {\n  canActivate() { return true }\n}',
+    'src/engine/guards/workspace-auth.guard.ts': [
+      '',
+      'export class WorkspaceAuthGuard {',
+      '  canActivate() { return true }',
+      '}',
+    ].join('\n'),
+    'src/engine/guards/admin-panel.guard.ts':
+      'export class AdminPanelGuard {\n  canActivate() { return true }\n}',
     'src/engine/guards/index.ts': "export * from './admin-panel.guard'",
     'src/engine/metadata/field.resolver.ts': [
       "import { UseGuards } from '@nestjs/common'",
@@ -39,14 +45,15 @@ describe('NestJS resolver classes behind composed decorators', () => {
       '@MetadataResolver()',
       '@UseGuards(WorkspaceAuthGuard)',
       'export class FieldMetadataResolver {',
-      '  @UseGuards(AdminPanelGuard, AuthGuard(\'jwt\'))',
+      "  @UseGuards(AdminPanelGuard, AuthGuard('jwt'))",
       '  @Mutation(() => Boolean)',
       "  deleteOneField(@Args('id') id: string) { return true }",
-      '  @Query(() => [String], { name: \'fields\' })',
+      "  @Query(() => [String], { name: 'fields' })",
       '  list() { return [] }',
       '}',
     ].join('\n'),
-    'src/engine/plain.service.ts': 'export class PlainService {\n  @Cached()\n  load() { return 1 }\n}',
+    'src/engine/plain.service.ts':
+      'export class PlainService {\n  @Cached()\n  load() { return 1 }\n}',
   }
 
   test('@Mutation / @Query methods make a resolver class; guards resolve to their declaring files', () => {
@@ -66,9 +73,14 @@ describe('NestJS resolver classes behind composed decorators', () => {
   })
 
   test('guardOrigins light up Code Auditor Tier-A trust missions', () => {
-    const plan = planCodeAuditorMissions({ entries: [] }, { routeIr: run(files).records, sinkHypotheses: [] })
+    const plan = planCodeAuditorMissions(
+      { entries: [] },
+      { routeIr: run(files).records, sinkHypotheses: [] },
+    )
     assert.ok(plan.byTier.A >= 1)
-    const trustFiles = plan.missions.filter(m => m.tier === 'A').flatMap(m => m.targets.map(t => t.file))
+    const trustFiles = plan.missions
+      .filter(m => m.tier === 'A')
+      .flatMap(m => m.targets.map(t => t.file))
     assert.ok(trustFiles.includes('src/engine/guards/workspace-auth.guard.ts'))
     assert.ok(trustFiles.includes('src/engine/guards/admin-panel.guard.ts'))
   })
@@ -76,7 +88,8 @@ describe('NestJS resolver classes behind composed decorators', () => {
 
 describe('Next.js App Router + tRPC', () => {
   const files = {
-    'src/lib/auth.ts': 'export function withAuth(h: unknown) { return h }\nexport const authActionClient = {}',
+    'src/lib/auth.ts':
+      'export function withAuth(h: unknown) { return h }\nexport const authActionClient = {}',
     'app/api/projects/route.ts': [
       "import { withAuth } from '../../../src/lib/auth'",
       "export const POST = withAuth(async (req: Request) => new Response('ok'))",
@@ -104,7 +117,10 @@ describe('Next.js App Router + tRPC', () => {
     const remove = find(res, 'trpc:MUTATION #trpc:remove')
     assert.equal(remove.guardOrigins?.length, remove.guardChain.length)
     assert.equal(remove.guardOrigins?.[0]?.file, 'src/server/trpc.ts')
-    const plan = planCodeAuditorMissions({ entries: [] }, { routeIr: res.records, sinkHypotheses: [] })
+    const plan = planCodeAuditorMissions(
+      { entries: [] },
+      { routeIr: res.records, sinkHypotheses: [] },
+    )
     assert.ok(plan.byTier.A >= 1)
   })
 
@@ -117,7 +133,8 @@ describe('Next.js App Router + tRPC', () => {
         'app.use(requireUser)',
         "app.get('/me', (req, res) => res.json({}))",
       ].join('\n'),
-      'mw.ts': 'export function requireUser(req: unknown, res: unknown, next: () => void) { next() }',
+      'mw.ts':
+        'export function requireUser(req: unknown, res: unknown, next: () => void) { next() }',
       'app/health/route.ts': "export async function GET() { return new Response('ok') }",
     })
     assert.deepEqual(origins(find(res, 'http:GET /me')), ['requireUser@server.ts:4'])

@@ -19,13 +19,17 @@ const LABEL_ROOT = /^([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?(?=$|[.(<])/
 function declarationLines(sf: ts.SourceFile): Map<string, number> {
   const out = new Map<string, number>()
   const lineOf = (n: ts.Node): number => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
-  const set = (name: string, n: ts.Node): void => { if (!out.has(name)) out.set(name, lineOf(n)) }
+  const set = (name: string, n: ts.Node): void => {
+    if (!out.has(name)) out.set(name, lineOf(n))
+  }
   for (const st of sf.statements) {
     if (ts.isClassDeclaration(st) || ts.isFunctionDeclaration(st) || ts.isEnumDeclaration(st)) {
       if (st.name) set(st.name.text, st)
-      if ((ts.getModifiers(st) ?? []).some(m => m.kind === ts.SyntaxKind.DefaultKeyword)) set('default', st)
+      if ((ts.getModifiers(st) ?? []).some(m => m.kind === ts.SyntaxKind.DefaultKeyword))
+        set('default', st)
     } else if (ts.isVariableStatement(st)) {
-      for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name)) set(d.name.text, d)
+      for (const d of st.declarationList.declarations)
+        if (ts.isIdentifier(d.name)) set(d.name.text, d)
     } else if (ts.isExportAssignment(st) && !st.isExportEquals) set('default', st)
   }
   return out
@@ -36,7 +40,9 @@ function declarationLines(sf: ts.SourceFile): Map<string, number> {
  * already carry origins (HTTP mount chains, Socket.IO) are returned unchanged.
  */
 export function resolveAllGuardOrigins(
-  records: readonly RouteGuardIRRecord[], graph: ImportGraph, sources: readonly ParsedSource[],
+  records: readonly RouteGuardIRRecord[],
+  graph: ImportGraph,
+  sources: readonly ParsedSource[],
 ): RouteGuardIRRecord[] {
   const sfByFile = new Map(sources.map(s => [s.path, s.sf] as const))
   const declsByFile = new Map<string, Map<string, number>>()
@@ -63,7 +69,8 @@ export function resolveAllGuardOrigins(
   return records.map(r => {
     if (r.guardOrigins || r.guardChain.length === 0) return r
     const guardOrigins: RouteIRGuardOrigin[] = r.guardChain.map(label => ({
-      label, ...(resolve(label, r.sourceFile) ?? { file: r.sourceFile, line: r.line }),
+      label,
+      ...(resolve(label, r.sourceFile) ?? { file: r.sourceFile, line: r.line }),
     }))
     return { ...r, guardOrigins }
   })
