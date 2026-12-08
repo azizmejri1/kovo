@@ -12,6 +12,7 @@ export {
   extractEntityCollectionTargets, findCollectionArrayMatch, hasDuplicateJsonKey, inferEconomicEquationFromJson,
   NON_TERMINAL_ENTITY_STATUSES, TERMINAL_ENTITY_STATUSES, type CollectionArrayMatch, type ValidEconomicEquation,
 } from '../trace-proof-compiler.ts'
+import { stripSyntheticOperationFragment } from '../protocol/wire-target.ts'
 
 export type MintedCapabilityKind = 'session' | 'scoped_token' | 'api_key' | 'signing_key'
 export type GridCapabilityTransport = { readonly kind: 'bearer' } | { readonly kind: 'cookie' } | { readonly kind: 'header'; readonly headerName?: string } | { readonly kind: 'signing_key' }
@@ -316,13 +317,18 @@ export function normalizeHttpOriginAndPath(
   if (typeof rawPath !== 'string') return errP('http_send requires path to be a string.', 'Pass a relative path starting with / (e.g. /v1/orgs).')
   const encodedPath = hasControlChars(rawPath.trim()) ? null : encodeQueryWhitespace(rawPath.trim())
   if (encodedPath === null) return errP(`Path contains whitespace or control characters: ${summarizeText(rawPath.trim())}`, 'URL-encode spaces and remove control characters; pass a clean relative /path.')
+  // Synthetic opKey suffixes (`#gql:` / `#next-action:` / ...) stay on the path as operation identity; the wire egress
+  // (`translateSyntheticWireTarget`) turns them into a clean request-target + protocol header. Malformed ones fail here.
+  const synthetic = stripSyntheticOperationFragment(encodedPath)
+  if (!synthetic.ok) return errP(synthetic.message, synthetic.hint)
+  const keptSuffix = synthetic.suffix ? `#${synthetic.suffix.protocol}:${synthetic.suffix.opId}` : ''
   let trimmedPath = encodedPath
   if (trimmedPath.length === 0) trimmedPath = '/'
   else if (trimmedPath.startsWith('http://') || trimmedPath.startsWith('https://')) {
     try {
-      const full = new URL(trimmedPath)
+      const full = new URL(synthetic.path)
       if (full.origin.toLowerCase() !== parsedOrigin.origin.toLowerCase()) return errP(`Full URL path origin '${full.origin}' does not match origin '${parsedOrigin.origin}'.`, 'Put scheme+host in origin and pass only the relative /path in path.')
-      trimmedPath = `${full.pathname}${full.search}`
+      trimmedPath = `${full.pathname}${full.search}${keptSuffix}`
     } catch { return errP(`Path URL is malformed: ${summarizeText(trimmedPath)}`, 'Pass a relative path starting with / (e.g. /v1/resource).') }
   } else if (trimmedPath.startsWith('//')) return errP(`Protocol-relative path is not allowed: ${summarizeText(trimmedPath)}`, 'Pass a single-slash relative path like /v1/resource.')
   else if (!trimmedPath.startsWith('/')) trimmedPath = `/${trimmedPath}`
