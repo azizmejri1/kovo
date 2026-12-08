@@ -3,7 +3,7 @@
  *   - 3A `minted_capability_escalation`: privG < memberBase < uB < pf < uA on one byte-identical gate G.
  *   - 3B `owner_exclusive_canary_read`: owner-seeded host canary, strict member denial on S_read(E), side-door pf.
  * Every confirming chain is paired with its clean twin (one invariant flipped) that MUST fail closed, plus the
- * three R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`).
+ * six R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`).
  */
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -576,13 +576,189 @@ test('@kernel Tier 3B owner_exclusive_canary_read confirms only the strict-denia
   )
 })
 
+test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads too) fails closed', () => {
+  const gate = { method: 'GET', path: '/api/org/billing' } as const
+  const refresh: Partial<Ex> = { method: 'POST', path: '/api/session/refresh', requestBody: {} }
+  const refreshPf = (a: Arms) => void (a.pf = { ...a.pf!, ...refresh })
+  const refreshKey = (a: Arms) =>
+    void (a.pf = { ...a.pf!, ...refresh, responseJson: { session: { accessToken: MINTED_KEY } } })
+  const opOf = (patch: Partial<Ex>) => ({
+    operationKey: opKeyOf(member({ exchangeId: 'x', seq: 1, status: 200, ...gate, ...patch })),
+  })
+  const memberPatch = owner({
+    exchangeId: 'ownerMemberPatch',
+    seq: 25,
+    method: 'PATCH',
+    path: '/api/users/u_member3',
+    requestBody: { tier: 'gold' },
+    status: 200,
+    responseJson: { user: { id: 'u_member3' } },
+  })
+  const orgSetting = owner({
+    exchangeId: 'ownerOrgSetting',
+    seq: 15,
+    method: 'PUT',
+    path: '/api/org/settings',
+    requestBody: { mode: 'flat' },
+    status: 200,
+    responseJson: { ok: true },
+  })
+  const getLink = owner({
+    exchangeId: 'ownerGetLink',
+    seq: 45,
+    method: 'GET',
+    path: '/api/admin/members/u_member3/elevate',
+    status: 200,
+    responseJson: { ok: true },
+  })
+  for (const [label, s] of [
+    [
+      'owner patches the member record before uB + session refresh',
+      { extra: [memberPatch], patch: refreshPf, premise: opOf(refresh) },
+    ],
+    [
+      'org-wide owner setting before memberBase + session refresh',
+      { extra: [orgSetting], patch: refreshPf, premise: opOf(refresh) },
+    ],
+    ['owner GET-shaped elevation link inside (uB, uA)', { extra: [getLink] }],
+    ['owner GET-shaped elevation link before uB', { extra: [{ ...getLink, seq: 25 }] }],
+    [
+      'anonymous GET-shaped approval link inside (uB, uA)',
+      { extra: [anon({ ...getLink, path: '/api/approve?t=apr_c32k2tok' })] },
+    ],
+    [
+      'member GET-shaped redemption inside (uB, uA)',
+      { extra: [member({ ...getLink, path: '/api/invites/accept?code=c32' })] },
+    ],
+  ] as const) {
+    rejects(scenarioA(s as Scenario), 'intervening_role_mutation', label)
+  }
+  rejects(
+    scenarioAKey({ extra: [memberPatch], patch: refreshKey, premise: opOf(refresh) }),
+    'intervening_role_mutation',
+    'owner patches the member record before uB + refresh-minted key K',
+  )
+  // Liveness: the vulnerable chain still confirms next to provably inert foreign exchanges.
+  for (const [label, input] of [
+    [
+      'other-tenant owner effect',
+      scenarioA({ extra: [{ ...memberPatch, actorTenant: 'org-b', actorPersona: 'org-b:owner' }] }),
+    ],
+    [
+      'refused (403) owner effect',
+      scenarioA({ extra: [{ ...memberPatch, status: 403, responseJson: { error: 'forbidden' } }] }),
+    ],
+    [
+      'owner re-reads the gate inside the window',
+      scenarioA({
+        extra: [
+          owner({ exchangeId: 'privG2', seq: 45, ...gate, status: 200, responseJson: BILLING }),
+        ],
+      }),
+    ],
+    [
+      'refresh-minted key, no foreign effect',
+      scenarioAKey({ patch: refreshKey, premise: opOf(refresh) }),
+    ],
+  ] as const) {
+    const v = verdict(input)
+    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
+  }
+})
+
+test('@kernel Tier 3B read entitlement: S_read(E) must be the canonical item read of the seed', () => {
+  const sub = ['ownerRead', 'memberDenied', 'anonRead']
+  const at = (path: string) => (a: Arms) => {
+    for (const k of sub) a[k] = { ...a[k]!, path }
+    a.pf = { ...a.pf!, path: '/api/team/notes' }
+  }
+  const teamList = {
+    operationKey: opKeyOf(
+      member({ exchangeId: 'x', seq: 1, method: 'GET', path: '/api/team/notes', status: 200 }),
+    ),
+  }
+  for (const [label, path] of [
+    ['owner-only edit sub-view', '/api/admin/notes/note_c32k2/edit'],
+    ['query-selected view', '/api/admin/notes/note_c32k2?view=edit'],
+    ['dot-segment alias', '/api/admin/notes/note_c32k2/edit/..'],
+    ['foreign collection', '/api/archive/note_c32k2'],
+  ] as const) {
+    rejects(
+      scenarioB({ patch: at(path), premise: teamList }),
+      'causal_read_entitlement_unbound',
+      label,
+    )
+  }
+  rejects(
+    scenarioB({
+      extra: [
+        member({
+          exchangeId: 'memberComments',
+          seq: 45,
+          method: 'GET',
+          path: '/api/admin/notes/note_c32k2/comments',
+          status: 200,
+          responseJson: { comments: [{ id: 'c1' }] },
+        }),
+      ],
+    }),
+    'causal_gate_member_success',
+    'member 2xx on another E-addressing read',
+  )
+  rejects(
+    scenarioB({
+      extra: [
+        owner({
+          exchangeId: 'ownerAudience',
+          seq: 5,
+          method: 'PUT',
+          path: '/api/org/settings',
+          requestBody: { notes: 'flat' },
+          status: 200,
+          responseJson: { ok: true },
+        }),
+      ],
+    }),
+    'intervening_role_mutation',
+    'org-wide owner setting before the seed',
+  )
+  rejects(
+    scenarioB({
+      extra: [
+        owner({
+          exchangeId: 'ownerGetShare',
+          seq: 45,
+          method: 'GET',
+          path: '/api/admin/notes/note_c32k2/publish-to-team',
+          status: 200,
+          responseJson: { ok: true },
+        }),
+      ],
+    }),
+    'intervening_role_mutation',
+    'owner GET-shaped share link before the side door',
+  )
+  // Liveness: a client-addressed (PUT) seed whose URL is the canonical read still confirms.
+  const v = verdict(
+    scenarioB({
+      patch: a =>
+        void (a.ownerSeed = {
+          ...a.ownerSeed!,
+          method: 'PUT',
+          path: '/api/admin/notes/note_c32k2',
+        }),
+    }),
+  )
+  assert.equal(v.confirmed, true, `PUT seed: ${v.rejectedBy} ${v.reason}`)
+})
+
 interface CausalPin {
   readonly id: string
   readonly side: 'fp' | 'tp'
   readonly expectedRejectedBy?: string
   readonly input: IntraTenantRbacInput
 }
-test('@kernel C32 causal corpus pins: 3 rejecting R3-05 files, every FP pin rejects and every clean twin confirms', () => {
+test('@kernel C32 causal corpus pins: 6 rejecting R3-05 files, every FP pin rejects and every clean twin confirms', () => {
   const files = readdirSync(CORPUS_DIR).filter(
     f => f.startsWith('r305-c32-causal-') && f.endsWith('.json'),
   )
@@ -590,6 +766,9 @@ test('@kernel C32 causal corpus pins: 3 rejecting R3-05 files, every FP pin reje
     't3a-404-create-200-fp',
     't3b-team-readable-announcement-fp',
     'intervening-grant-fp',
+    'pre-window-owner-member-patch-fp',
+    'window-read-shaped-owner-effect-fp',
+    't3b-owner-only-edit-view-fp',
   ]) {
     assert.ok(
       files.includes(`r305-c32-causal-${want}.json`),

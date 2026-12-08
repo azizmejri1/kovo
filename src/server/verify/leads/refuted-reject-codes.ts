@@ -116,6 +116,7 @@ export const REFUTED_KERNEL_REJECT_CODES: Readonly<Record<string, true>> = Objec
   causal_mutation_not_effective: true,
   causal_mutation_targets_gate_object: true,
   causal_owner_read_not_ok: true,
+  causal_read_entitlement_unbound: true,
   causal_privileged_gate_not_ok: true,
   causal_sequence_invalid: true,
   causal_side_door_addresses_entity: true,
