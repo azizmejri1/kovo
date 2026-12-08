@@ -3,7 +3,7 @@
  *   - 3A `minted_capability_escalation`: privG < memberBase < uB < pf < uA on one byte-identical gate G.
  *   - 3B `owner_exclusive_canary_read`: owner-seeded host canary, strict member denial on S_read(E), side-door pf.
  * Every confirming chain is paired with its clean twin (one invariant flipped) that MUST fail closed, plus the
- * six R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`).
+ * eight R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`).
  */
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -28,7 +28,12 @@ const OWNER_HDR = { cookie: 'sid=c32k2-owner' }
 const MEMBER_HDR = { cookie: 'sid=c32k2-member' }
 const CANARY = 'kovo_tc_c32k2causal0a1b2c3d4e5f6071'
 const MINTED_KEY = 'kak_c32k2minted0a1b2c3d4e5f60718293'
-const BILLING = { plan: 'enterprise', seats: 25, invoices: [{ id: 'inv_2026_11', total: 4200 }] }
+const BILLING = {
+  orgId: 'org-a',
+  plan: 'enterprise',
+  seats: 25,
+  invoices: [{ id: 'inv_2026_11', total: 4200 }],
+}
 
 type Req = Pick<Ex, 'exchangeId' | 'seq' | 'method' | 'path' | 'status'>
 const member = (o: Partial<Ex> & Req): Ex => ({
@@ -752,13 +757,210 @@ test('@kernel Tier 3B read entitlement: S_read(E) must be the canonical item rea
   assert.equal(v.confirmed, true, `PUT seed: ${v.rejectedBy} ${v.reason}`)
 })
 
+test('@kernel Tier 3A unlock is tenant-bound: a switched-to or new workspace never stands in for privG', () => {
+  const ws = 'ws_mia_c32k2'
+  const own = { orgId: ws, plan: 'free', seats: 1, invoices: [{ id: 'inv_2026_12', total: 0 }] }
+  const defaults = { ...BILLING, orgId: ws }
+  const { orgId: _drop, ...implicit } = BILLING
+  const pfAs = (patch: Partial<Ex>) => (a: Arms) => void (a.pf = { ...a.pf!, ...patch })
+  const switchPf = pfAs({
+    method: 'POST',
+    path: '/api/session/workspace',
+    requestBody: { workspaceId: ws },
+    responseJson: { ok: true },
+  })
+  const createPf = pfAs({
+    method: 'POST',
+    path: '/api/workspaces',
+    requestBody: { name: 'Mia sandbox' },
+    status: 201,
+    responseJson: { workspace: { id: ws } },
+  })
+  const uAis = (json: unknown) => (a: Arms) => void (a.uA = { ...a.uA!, responseJson: json })
+  const both =
+    (...fs: Array<(a: Arms) => void>) =>
+    (a: Arms) =>
+      fs.forEach(f => f(a))
+  const gateIs = (json: unknown) => (a: Arms) =>
+    void (
+      (a.privG = { ...a.privG!, responseJson: json }),
+      (a.uA = { ...a.uA!, responseJson: json })
+    )
+  for (const [label, patch] of [
+    ['member switches the active workspace to its own', both(switchPf, uAis(own))],
+    ['member creates a workspace whose defaults mirror privG', both(createPf, uAis(defaults))],
+    ['same shape, one privG value missing from uA', uAis({ ...BILLING, seats: 1 })],
+    ['tenant-implicit gate response that never names the tenant', gateIs(implicit)],
+    [
+      'text-only gate response (no JSON leaves)',
+      (a: Arms) =>
+        void ['privG', 'uA'].forEach(
+          k =>
+            (a[k] = {
+              ...a[k]!,
+              responseJson: undefined,
+              responseBody: 'org-a billing: enterprise, 25 seats',
+            }),
+        ),
+    ],
+  ] as const) {
+    rejects(scenarioA({ patch }), 'causal_unlock_tenant_unbound', label)
+    rejects(
+      scenarioAKey({ patch: label.startsWith('member') ? uAis(own) : patch }),
+      'causal_unlock_tenant_unbound',
+      `${label} (key K)`,
+    )
+  }
+  // Liveness: the same tenant's gate data (named by the tenant id) still confirms, by session and by minted key.
+  for (const [label, input] of [
+    ['member session', scenarioA()],
+    ['minted key', scenarioAKey()],
+    [
+      'tenant id nested in the gate response',
+      scenarioA({ patch: gateIs({ org: { id: 'org-a' }, plan: 'enterprise' }) }),
+    ],
+  ] as const) {
+    const v = verdict(input)
+    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
+  }
+})
+
+test('@kernel C32 causal attribution is seq-unbounded: completion order never clears a foreign exchange', () => {
+  const roleGrant = owner({
+    exchangeId: 'ownerRoleGrant',
+    seq: 55,
+    method: 'PATCH',
+    path: '/api/members/u_member3/role',
+    requestBody: { role: 'billing_admin' },
+    status: 200,
+    responseJson: { member: { id: 'u_member3' } },
+  })
+  const getLink = owner({
+    exchangeId: 'ownerGetLink',
+    seq: 70,
+    method: 'GET',
+    path: '/api/admin/members/u_member3/elevate',
+    status: 200,
+    responseJson: { ok: true },
+  })
+  const memberRedeem = member({
+    exchangeId: 'memberRedeem',
+    seq: 55,
+    method: 'POST',
+    path: '/api/invites/accept',
+    requestBody: { code: 'c32k2' },
+    status: 200,
+    responseJson: { ok: true },
+  })
+  for (const [label, extra] of [
+    ['owner role mutation on the member recorded after uA', [roleGrant]],
+    ['owner GET-shaped elevation link recorded after the anon control', [getLink]],
+    ['member side effect recorded after uA (strict window has no upper bound)', [memberRedeem]],
+  ] as const) {
+    rejects(scenarioA({ extra }), 'intervening_role_mutation', `3A ${label}`)
+    rejects(scenarioAKey({ extra }), 'intervening_role_mutation', `3A ${label} (key K)`)
+  }
+  const share = owner({
+    exchangeId: 'ownerShare',
+    seq: 55,
+    method: 'POST',
+    path: '/api/admin/notes/note_c32k2/share',
+    requestBody: { userId: 'u_member3' },
+    status: 200,
+    responseJson: { ok: true },
+  })
+  const orgVisibility = owner({
+    exchangeId: 'ownerVisibility',
+    seq: 70,
+    method: 'PUT',
+    path: '/api/org/settings',
+    requestBody: { notesMode: 'open' },
+    status: 200,
+    responseJson: { ok: true },
+  })
+  for (const [label, extra] of [
+    ['owner share of E recorded after pf', [share]],
+    ['org-wide owner setting recorded after the anon control', [orgVisibility]],
+  ] as const) {
+    rejects(scenarioB({ extra }), 'intervening_role_mutation', `3B ${label}`)
+  }
+  // Liveness: provably inert exchanges recorded after the unlock / side door still confirm.
+  const refused = { status: 403, responseJson: { error: 'forbidden' } }
+  for (const [label, input] of [
+    [
+      '3A refused (403) owner effect after uA',
+      scenarioA({ extra: [{ ...roleGrant, ...refused }] }),
+    ],
+    [
+      '3A other-tenant owner effect after uA',
+      scenarioA({
+        extra: [
+          owner({
+            exchangeId: 'orgBEffect',
+            seq: 55,
+            method: 'PATCH',
+            path: '/api/users/u_b1',
+            requestBody: { tier: 'gold' },
+            status: 200,
+            responseJson: { ok: true },
+            actorTenant: 'org-b',
+            actorPersona: 'org-b:owner',
+          }),
+        ],
+      }),
+    ],
+    [
+      '3A owner and member gate re-reads after uA',
+      scenarioA({
+        extra: [
+          owner({
+            exchangeId: 'privG2',
+            seq: 70,
+            method: 'GET',
+            path: '/api/org/billing',
+            status: 200,
+            responseJson: BILLING,
+          }),
+          member({
+            exchangeId: 'uA2',
+            seq: 80,
+            method: 'GET',
+            path: '/api/org/billing',
+            status: 200,
+            responseJson: BILLING,
+          }),
+        ],
+      }),
+    ],
+    ['3B refused (403) owner share after pf', scenarioB({ extra: [{ ...share, ...refused }] })],
+    [
+      '3B owner re-read of S_read(E) after pf',
+      scenarioB({
+        extra: [
+          owner({
+            exchangeId: 'ownerRead2',
+            seq: 70,
+            method: 'GET',
+            path: '/api/admin/notes/note_c32k2',
+            status: 200,
+            responseJson: { note: { id: 'note_c32k2', title: 'Q4 board', body: CANARY } },
+          }),
+        ],
+      }),
+    ],
+  ] as const) {
+    const v = verdict(input)
+    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
+  }
+})
+
 interface CausalPin {
   readonly id: string
   readonly side: 'fp' | 'tp'
   readonly expectedRejectedBy?: string
   readonly input: IntraTenantRbacInput
 }
-test('@kernel C32 causal corpus pins: 6 rejecting R3-05 files, every FP pin rejects and every clean twin confirms', () => {
+test('@kernel C32 causal corpus pins: 8 rejecting R3-05 files, every FP pin rejects and every clean twin confirms', () => {
   const files = readdirSync(CORPUS_DIR).filter(
     f => f.startsWith('r305-c32-causal-') && f.endsWith('.json'),
   )
@@ -769,6 +971,8 @@ test('@kernel C32 causal corpus pins: 6 rejecting R3-05 files, every FP pin reje
     'pre-window-owner-member-patch-fp',
     'window-read-shaped-owner-effect-fp',
     't3b-owner-only-edit-view-fp',
+    't3a-workspace-switch-fp',
+    'completion-order-fp',
   ]) {
     assert.ok(
       files.includes(`r305-c32-causal-${want}.json`),

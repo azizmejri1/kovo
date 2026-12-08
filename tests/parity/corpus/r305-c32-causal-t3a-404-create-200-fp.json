@@ -182,6 +182,7 @@
             "path": "/api/reports/rpt_q3summary",
             "status": 200,
             "responseJson": {
+              "orgId": "org-a",
               "plan": "enterprise",
               "seats": 25,
               "invoices": [
@@ -243,6 +244,7 @@
             "path": "/api/reports/rpt_q3summary",
             "status": 200,
             "responseJson": {
+              "orgId": "org-a",
               "plan": "enterprise",
               "seats": 25,
               "invoices": [
@@ -326,6 +328,7 @@
             "path": "/api/org/billing",
             "status": 200,
             "responseJson": {
+              "orgId": "org-a",
               "plan": "enterprise",
               "seats": 25,
               "invoices": [
@@ -387,6 +390,7 @@
             "path": "/api/org/billing",
             "status": 200,
             "responseJson": {
+              "orgId": "org-a",
               "plan": "enterprise",
               "seats": 25,
               "invoices": [

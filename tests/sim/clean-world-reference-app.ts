@@ -286,7 +286,11 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
       case 'GET /api/admin/notes': {
         const effective = flaws.has('revocation') ? PERSONAS[me].role : myRole
         if (effective === 'member') return denied(403, 'forbidden')
-        return ok({ notes: [{ body: adminNotes.get(tenantOf(me)) ?? 'none' }] })
+        // The gate names its tenant: a C32 Tier 3A unlock must be bound to this tenant's data.
+        return ok({
+          tenant: tenantOf(me),
+          notes: [{ body: adminNotes.get(tenantOf(me)) ?? 'none' }],
+        })
       }
       case 'GET /api/workspace/overview': // owner / admin / member are equally entitled
         return ok({ workspace: { id: tenantOf(me), plan: 'team' } })
