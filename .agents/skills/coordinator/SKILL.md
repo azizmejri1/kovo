@@ -54,7 +54,10 @@ moving — **not** doing hands-on codebase digging or editing yourself.
 - Sleep zero-cost with `swarm_wait(since=<last_seq>)` while workers run
   (see [Quiet Wakeups & Change-Only Updates](#quiet-wakeups--change-only-updates)).
 
-- **Run implementation handed off by other rooms** (`DELEGATE: b`). A
+- **Run implementation handed off by other rooms** (`DELEGATE: b`, scoped by
+  repo: rooms implement their own repo themselves and hand you work in the repos
+  you own, e.g. guardian / Kovo OSS and foundry. Pino work in `~/dev-aux` stays
+  with `@pino`; if a Pino brief reaches you, send it back). A
   `[From @<room>]: … Read full handoff brief: <path>` turn is a work order:
   read the brief file, then run it like your own stream (triage ladder, disjoint
   lease, worktree on the repo the brief names, merge + deploy with the brief's

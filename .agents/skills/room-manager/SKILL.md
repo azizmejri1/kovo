@@ -111,10 +111,17 @@ p95 < 120 ms in `pino-room-switch-perf.test.mjs`; PR on `agents/switcher-perf`.
 - **One block per proposed room.** Never put it in a code fence, which is shown as code and not parsed. Never wrap a `<pino-action>` around it.
 - **After Create:** the new room shows "↩ from <this room>", linking back to the card. Don't re-propose the same room. If the card reads *Created*, hand further work to it with an `@<slug>` paragraph.
 
-### Delegating implementation to `@coordinator` (`DELEGATE: b`)
+### Delegating implementation to `@coordinator` (`DELEGATE: b`, scoped by repo)
 
-Every room except the coordinator itself hands **all implementation work** to the
-coordinator room instead of dispatching its own workers. The room owns the *what*
+**A room implements its own repo; work in other repos goes to the coordinator.**
+- **Own repo → implement here:** each room owns the repo it was set up for (its
+  workspace) and runs the [triage ladder](#3-3-tier-room-triage-ladder) for it
+  directly: dispatch, review, merge, deploy. The Pino room (`@pino`) owns
+  `~/dev-aux` (Pino lives in `priorities/`) and **never delegates Pino work**.
+- **Other repos → `@coordinator`:** implementation in the Kovo OSS repo
+  (`~/guardian`) or `foundry`, or any repo the room doesn't own, is handed to the
+  coordinator room as described below, instead of this room dispatching workers
+  there. The room owns the *what*
 (spec, the user's intent, acceptance checks, the report to the user); the
 coordinator owns the *how* (triage ladder, worker dispatch, retries, merge,
 deploy) and sees the whole cluster's load.
@@ -148,10 +155,11 @@ deploy) and sees the whole cluster's load.
 3. **Still done in the room:** answering questions, read-only investigation
    that shapes a brief (a quick `grep`, `git log`, read-only GETs, screenshots),
    and the [trivial-edit escape hatch](#2-role-thin-orchestrator) (≤ 2 files,
-   ≤ ~30 lines, mechanical). Anything bigger goes to the coordinator.
+   ≤ ~30 lines, mechanical). Anything bigger in another repo goes to the
+   coordinator.
 4. **Fallback:** if `@coordinator` isn't a live room, or the user explicitly says
-   to do it here, run the [triage ladder](#3-3-tier-room-triage-ladder) yourself
-   and say why in the report.
+   to do the other-repo work here, run the [triage ladder](#3-3-tier-room-triage-ladder)
+   yourself and say why in the report.
 5. **The coordinator room itself** runs the ladder directly. This section
    doesn't apply to it.
 
@@ -163,10 +171,10 @@ deploy) and sees the whole cluster's load.
 - Decompose work into streams with **strictly disjoint file leases** (one writer
   per file) and write concise neutral briefs: objective, exact lease,
   verification command, "commit locally, do not push, report SHA + summary".
-- **Outside the coordinator room:** hand implementation to `@coordinator` (see
-  [Delegating implementation](#delegating-implementation-to-coordinator-delegate-b));
-  the bullets below on dispatch, merge and deploy then describe the coordinator's
-  side of the work.
+- **Work in a repo this room doesn't own** (e.g. guardian / Kovo OSS, foundry
+  for the Pino room): hand it to `@coordinator` (see
+  [Delegating implementation](#delegating-implementation-to-coordinator-delegate-b-scoped-by-repo)).
+  For the room's own repo, the bullets below apply as written.
 - Review **structured summaries** returned by workers (SHAs, test counts,
   metrics, `file:line` root causes).
 - Merge verified branches:
