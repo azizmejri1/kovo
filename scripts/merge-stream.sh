@@ -650,7 +650,54 @@ red_lock_waived() { [[ -n "$WAIVED_RED_LOCK" && "$(red_lock_identity)" == "$WAIV
 red_lock_present() { [[ -f "$LOCK_FILE" ]] && ! red_lock_waived; }
 red_lock_summary() { tr '\n' '; ' <"$LOCK_FILE" 2>/dev/null | sed 's/; $//'; }
 
+# red_lock_auto_clear: a CI-sourced main-red.lock (source=ci_check|ci_auto_heal) is stale once verify.yml
+# concluded success on a newer descendant of the locked sha (origin/<base>, BASE_SHA) or, when those have no
+# completed run, on the locked sha itself (re-run). The newest completed run of the first candidate decides.
+# Fail-safe: SKIP_CI_CHECK, gh missing/erroring, unparsable output, a manual lock, a lock rewritten while gh
+# was queried, or any non-success verdict keeps the lock (BLOCKED_RED_MAIN below).
+red_lock_auto_clear() {
+  [[ "$SKIP_CI_CHECK" != "1" ]] && red_lock_present || return 1
+  local ident src locked c cands="" origin_sha ci_runs verdict run_id run_sha msg
+  ident="$(red_lock_identity)"
+  src="$(sed -n 's/^source=//p' "$LOCK_FILE" 2>/dev/null | head -n 1)"
+  [[ "$src" == "ci_check" || "$src" == "ci_auto_heal" ]] || return 1
+  locked="$(sed -n 's/^sha=//p' "$LOCK_FILE" 2>/dev/null | head -n 1)"
+  [[ "$locked" =~ ^[0-9a-f]{7,64}$ ]] || return 1
+  { command -v "$GH_BIN" >/dev/null 2>&1 || [[ -x "$GH_BIN" ]]; } || return 1
+  ci_runs="$("$GH_BIN" run list --workflow verify.yml --branch "$BASE_REF" --limit 5 --json headSha,conclusion,databaseId 2>/dev/null)" \
+    || return 1
+  origin_sha="$(git -C "$REPO_ROOT" rev-parse --verify -q "refs/remotes/origin/${BASE_REF}^{commit}" 2>/dev/null || true)"
+  for c in "$origin_sha" "$BASE_SHA"; do
+    if [[ -n "$c" && "$c" != "$locked"* ]] && git -C "$REPO_ROOT" merge-base --is-ancestor "$locked" "$c" 2>/dev/null; then
+      cands+="${cands:+,}${c}"
+    fi
+  done
+  cands+="${cands:+,}${locked}"
+  verdict="$(node -e '
+    const runs = JSON.parse(process.argv[1]);
+    if (!Array.isArray(runs)) process.exit(1);
+    const done = runs.filter((r) => r && typeof r.headSha === "string" && r.conclusion
+      && r.conclusion !== "cancelled" && r.conclusion !== "skipped");
+    for (const c of process.argv[2].split(",")) {
+      const r = done.find((x) => x.headSha.startsWith(c));
+      if (!r) continue;
+      if (r.conclusion !== "success" || !/^[0-9]+$/.test(String(r.databaseId))) process.exit(1);
+      console.log(`${r.databaseId}|${r.headSha}`);
+      process.exit(0);
+    }
+    process.exit(1);
+  ' "$ci_runs" "$cands" 2>/dev/null)" || return 1
+  IFS='|' read -r run_id run_sha <<<"$verdict"
+  [[ "$run_id" =~ ^[0-9]+$ && -n "$run_sha" && "$(red_lock_identity)" == "$ident" ]] || return 1
+  rm -f -- "$LOCK_FILE"
+  msg="merge-stream: AUTO_CLEARED_RED_LOCK — CI verify.yml run #${run_id} succeeded on ${run_sha}"
+  echo "$msg" >&2
+  if [[ "$ERR_FD" != "2" ]]; then echo "$msg" >&"$ERR_FD"; fi
+}
+
 # 1. External red-main lock check (blocks ALL merges until resolved and re-verified with --clear-red-lock).
+#    A CI-sourced lock refuted by a green verify.yml run is auto-cleared first (red_lock_auto_clear).
+red_lock_auto_clear || true
 if red_lock_present; then
   lock_summary="$(red_lock_summary)"
   elapsed=$(( $(date +%s) - t0 ))

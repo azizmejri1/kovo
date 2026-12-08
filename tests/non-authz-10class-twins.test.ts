@@ -35,6 +35,17 @@ const SINK_NONCE = 'c13LoopbackSinkNonce_Q7fT2xLm9Rk4'
 const VICTIM_SID = 'sid=victim-session'
 const VICTIM_CSRF = 'csrf-victim-token-01'
 const DOSE_MS_PER_SECOND = 1000
+/**
+ * Deterministic transport clock for the timing twin. Wall-clock latency on a loaded 2-core CI runner
+ * jitters by more than a 50ms dose (GC / sibling-shard stalls), which flaked `timing_dose` into
+ * `timing_dose_not_significant`. The target reports the delay it actually applied (the clean twin
+ * applies none) and the recorder charges it to a virtual clock: fixed loopback RTT + a small
+ * seq-derived jitter (never constant, never dose-correlated) + the applied delay.
+ */
+const APPLIED_DELAY_HEADER = 'x-twin-applied-delay-ms'
+const TRANSPORT_RTT_MS = 3
+const transportMs = (seq: number, appliedDelayMs: number) =>
+  TRANSPORT_RTT_MS + ((seq * 37) % 17) / 10 + appliedDelayMs
 
 const now = (): number => performance.timeOrigin + performance.now()
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
@@ -132,7 +143,8 @@ async function route(req: IncomingMessage, res: ServerResponse, origin: string):
     }
     case 'lookup': {
       const m = /SLEEP\(([\d.]+)\)/.exec(q('id'))
-      if (vuln && m) await sleep(Number(m[1]) * DOSE_MS_PER_SECOND)
+      // The applied delay is charged to the deterministic transport clock (no wall-clock sleep).
+      if (vuln && m) res.setHeader(APPLIED_DELAY_HEADER, String(Number(m[1]) * DOSE_MS_PER_SECOND))
       return json(res, 200, { found: true })
     }
     case 'preview': {
@@ -411,7 +423,8 @@ describe('non-authz 10-class twins: compute / query / timing / oob / browser (@k
           'GET',
           `/${fam}/lookup?id=${encodeURIComponent(`1 AND SLEEP(${doses[d]})`)}`,
         )
-        arms.push({ doseSeconds: doses[d]!, exchangeId: s.exchangeId, durationMs: s.durationMs })
+        const durationMs = transportMs(s.seq, Number(s.headers[APPLIED_DELAY_HEADER] ?? 0))
+        arms.push({ doseSeconds: doses[d]!, exchangeId: s.exchangeId, durationMs })
       }
       expectTwin(
         fam,
