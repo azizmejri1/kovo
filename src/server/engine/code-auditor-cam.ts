@@ -232,7 +232,7 @@ export interface CamSchedulerInput {
     attempt: number,
   ) => Promise<CamMissionRunOutcome>
   readonly onEvent: (kind: string, detail: Readonly<Record<string, unknown>>) => void
-  /** Blueprint units the swarm queued but no hunter has taken yet (hold-open for their Tier-D sweeps). */
+  /** Blueprint units the swarm queued but no hunter has taken yet: the authoritative backpressure depth + hold-open. */
   readonly blueprintsQueued: () => number
 }
 
@@ -311,8 +311,6 @@ export async function runCamScheduler(
     skepticGate: runtime.skeptic ? CODE_AUDITOR_SKEPTIC_BOUNDS.timeoutMs : null,
     backend: runtime.backend?.kind ?? 'default',
   })
-  // Blueprint-queue depth (backpressure): enqueued `bp/*` units not yet claimed by a hunter.
-  const pending = new Set<string>()
   // Claimed `bp/*` units whose hunter has not released them yet (a verdict, and maybe a Tier-D seed, is coming).
   const verifying = new Set<string>()
   const scheduler = new ElasticMissionScheduler({
@@ -321,7 +319,9 @@ export async function runCamScheduler(
     runBudgetUsd,
     ...(runtime.maxTotalTurns !== undefined ? { maxTotalTurns: runtime.maxTotalTurns } : {}),
     poolCap,
-    blueprintQueueDepth: () => pending.size,
+    // Blueprint-queue depth (backpressure) is read from the swarm's own `bp` lane, never mirrored from board events:
+    // a unit the coordinator drops unclaimed (quarantined origin, stop) emits no claim/release and must not leak here.
+    blueprintQueueDepth: () => input.blueprintsQueued(),
     // Late confirmations still mint Tier-D sweeps: hold the run open while a blueprint awaits its hunter verdict.
     holdOpen: () => (verifying.size > 0 || input.blueprintsQueued() > 0) && !input.shouldStop(),
     ...(runtime.deadlineAt !== undefined ? { deadlineAt: runtime.deadlineAt } : {}),
@@ -346,13 +346,11 @@ export async function runCamScheduler(
   const minted = new Set<string>()
   const unsubscribe = [
     // Hunter verdicts settle the board ledger in the swarm coordinator (`blueprintGate.noteOutcome`); the CAM only
-    // tracks queue depth (backpressure) and in-flight verification (hold-open).
+    // tracks in-flight verification (hold-open) and re-pumps when a hunter takes / settles a blueprint.
     blackboard.onEvent(ev => {
-      if (ev.kind === 'blueprint_enqueued') pending.add(ev.unit.module)
       const module =
         ev.kind === 'work_claimed' || ev.kind === 'work_released' ? ev.claim.module : ''
       if (!module.startsWith(SWARM_BLUEPRINT_UNIT_PREFIX)) return
-      pending.delete(module)
       if (ev.kind === 'work_claimed') verifying.add(module)
       else verifying.delete(module)
       scheduler.poke()
