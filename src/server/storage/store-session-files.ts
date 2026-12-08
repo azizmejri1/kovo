@@ -15,6 +15,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { mintScopedArtifactPath } from '../core/fs/scoped-path.ts'
+import { parseArtifactId, parseRunId } from '../core/ids/custody-ids.ts'
 import { normalizeTenantId } from './store-session-tenant.ts'
 
 /** Best-effort file size (0 when absent). */
@@ -85,8 +87,18 @@ export function writeArtifactFileOnDisk(
   group?: string,
   durable = true,
 ): void {
-  const file = artifactShardFile(directory, runId, id, group)
-  mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 })
+  const runRef = parseRunId(runId)
+  const idRef = parseArtifactId(id)
+  if (runRef === null || idRef === null || (group ? parseArtifactId(group) === null : false)) {
+    throw new Error('Refusing artifact write: run, artifact, or group id is not a custody token.')
+  }
+  // Every artifact-store write is jailed under `artifacts/` (no symlink component, no traversal) before mkdir.
+  const artifactsRoot = join(directory, 'artifacts')
+  mkdirSync(artifactsRoot, { recursive: true, mode: 0o700 })
+  const parts = group ? [runRef, group, artifactBucket(idRef), `${idRef}.txt`] : [runRef, artifactBucket(idRef), `${idRef}.txt`]
+  const file = mintScopedArtifactPath(artifactsRoot, parts.join('/'))
+  if (file === null) throw new Error('Refusing artifact write: target escapes the artifact store root.')
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   try {
     writeFileSync(file, content, { flag: 'wx', mode: 0o600, flush: durable })
   } catch (error) {

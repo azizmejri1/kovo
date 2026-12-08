@@ -5,7 +5,7 @@
  * only for directories).
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -16,7 +16,10 @@ import {
   mintScopedScratchPath,
 } from '../src/server/core/fs/scoped-path.ts'
 import type { ScopedRepoReadPolicy } from '../src/server/core/fs/scoped-path.ts'
+import { executeReadSource } from '../src/server/engine/source-tools.ts'
+import { safeResolveUnderRoot } from '../src/server/runtime/lab/lab-runner-repo-sandbox.ts'
 import { isSecretWorkspacePath } from '../src/server/static-workspace-snapshot.ts'
+import { writeArtifactFileOnDisk } from '../src/server/storage/store-session-files.ts'
 
 const POLICY: ScopedRepoReadPolicy = { isSecretPath: isSecretWorkspacePath }
 
@@ -114,4 +117,49 @@ test('repo reads reject secret files; allowSecretDirList admits secret directori
   assert.equal(mintScopedRepoPath(root, '.ssh', dirList), join(root, '.ssh'))
   assert.equal(mintScopedRepoPath(root, '.env', dirList), null, 'secret files are never minted')
   assert.equal(mintScopedRepoPath(root, '.ssh/id_rsa', dirList), null)
+})
+
+test('read_source mints its target through the repo jail: symlinks and secret files fail closed', t => {
+  const { root } = fixture(t)
+  const code = (path: string): unknown => JSON.parse(executeReadSource(root, { path })).errorCode
+  assert.equal(code('src/lib/a.ts'), undefined, 'a plain in-root source file reads')
+  assert.equal(
+    code('inside-link/lib/a.ts'),
+    'SYMLINK_ESCAPE',
+    'in-root symlink components are refused too',
+  )
+  assert.equal(code('escape-file'), 'SYMLINK_ESCAPE')
+  assert.equal(code('.env'), 'SECRET_PATH')
+  assert.equal(code('.ssh/id_rsa'), 'SECRET_PATH')
+  assert.equal(code('../outside/loot.txt'), 'PATH_TRAVERSAL')
+})
+
+test('patch application resolves through the scratch jail: every symlink component is refused', t => {
+  const { root } = fixture(t)
+  assert.equal(safeResolveUnderRoot(root, 'b/src/new.ts'), join(root, 'src', 'new.ts'))
+  assert.throws(() => safeResolveUnderRoot(root, 'inside-link/lib/a.ts'), /Symlinked path rejected/)
+  assert.throws(() => safeResolveUnderRoot(root, 'escape-dir/x.ts'), /Symlinked path rejected/)
+  assert.throws(() => safeResolveUnderRoot(root, './'), /Unsafe file path rejected/)
+})
+
+test('artifact-store writes require custody ids and stay inside the artifact jail', t => {
+  const { root, outside } = fixture(t)
+  writeArtifactFileOnDisk(root, 'run-1', 'ev-1', 'body', undefined, false)
+  assert.equal(existsSync(join(root, 'artifacts', 'run-1')), true)
+  for (const [runId, id, group] of [
+    ['../run', 'ev-2', undefined],
+    ['run-1', 'a/b', undefined],
+    ['run-1', 'ev-3', '../blobs'],
+    ['', 'ev-4', undefined],
+  ] as const) {
+    assert.throws(
+      () => writeArtifactFileOnDisk(root, runId, id, 'x', group, false),
+      /custody token/,
+    )
+  }
+  symlinkSync(outside, join(root, 'artifacts', 'run-linked'))
+  assert.throws(
+    () => writeArtifactFileOnDisk(root, 'run-linked', 'ev-5', 'x', undefined, false),
+    /escapes the artifact store root/,
+  )
 })

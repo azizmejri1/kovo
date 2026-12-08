@@ -1,5 +1,6 @@
 import { writeFileSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
+import { parseSessionId } from "../../core/ids/custody-ids.ts"
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context"
 import { createRegistry, defineExtension, defineTool, Harness } from "@earendil-works/pi-durable"
 import type { SubmissionDraft } from "@earendil-works/pi-durable"
@@ -95,7 +96,10 @@ function defaultMaxTurnsFor(scenario: AgentScenario, protocol: ProviderConfig['p
 }
 
 /** Prepare the durable transcript file (`agent-sessions/<sessionId>.sqlite`, owner-only). */
-function ensureSessionFile(baseDirectory: string, sessionId: string): string {
+function ensureSessionFile(baseDirectory: string, rawSessionId: string): string {
+  // Fail closed: the session id becomes a filename, so it must be a single custody token (no separator/traversal).
+  const sessionId = parseSessionId(rawSessionId)
+  if (sessionId === null) throw new Error('Refusing durable transcript: session id is not a custody token.')
   const directory = join(baseDirectory, 'agent-sessions')
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   const sessionPath = join(directory, sessionId + '.sqlite')

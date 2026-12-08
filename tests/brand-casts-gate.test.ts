@@ -5,7 +5,7 @@
  * registers the check as an in-process static check.
  */
 import assert from 'node:assert/strict'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -24,14 +24,50 @@ import { supportsInProcess } from '../scripts/run-static-checks.ts'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const EMPTY_BASELINE: BrandCastBaseline = { version: 1, escapeCasts: {}, legacyRedeclarations: [] }
 const BRANDS_IMPORT = "import type { ExchangeId, RunId, TenantRef } from '../../shared/brands.ts'"
-const OWNER_STUBS = [
-  'src/server/protocol/operation-key.ts',
-  'src/server/redact.ts',
-  'src/server/verify/inline/live-tenancy-verifier.ts',
-  'src/server/core/ids/tenant-ref.ts',
-  'src/server/core/fs/scoped-path.ts',
-  'src/server/kernel/spi.ts',
-]
+const CUSTODY_OWNER = 'src/server/core/ids/custody-ids.ts'
+const TENANT_OWNER = 'src/server/core/ids/tenant-ref.ts'
+const KERNEL_OWNER = 'src/server/kernel/spi.ts'
+const OWNER_STUBS = [CUSTODY_OWNER, TENANT_OWNER]
+
+/** Synthetic brands leaf: the mini repo is self-contained and independent of the real brand set. */
+const FIXTURE_BRANDS = [
+  'declare const exchangeIdTag: unique symbol',
+  'declare const runIdTag: unique symbol',
+  'declare const sessionIdTag: unique symbol',
+  'declare const artifactIdTag: unique symbol',
+  'declare const blobRefTag: unique symbol',
+  'declare const tenantRefTag: unique symbol',
+  'declare const kernelConfirmedVerdictTag: unique symbol',
+  'export type ExchangeId = string & { readonly [exchangeIdTag]: true }',
+  'export type RunId = string & { readonly [runIdTag]: true }',
+  'export type SessionId = string & { readonly [sessionIdTag]: true }',
+  'export type ArtifactId = string & { readonly [artifactIdTag]: true }',
+  'export type BlobRef = string & { readonly [blobRefTag]: true }',
+  'export type TenantRef = string & { readonly [tenantRefTag]: true }',
+  'export type KernelConfirmedVerdict<T = unknown> = Readonly<{ verdict: T }> & {',
+  '  readonly [kernelConfirmedVerdictTag]: true',
+  '}',
+].join('\n')
+
+/** Synthetic owner registry (same schema as `scripts/brand-registry.json`, incl. a kernel-only minter). */
+const FIXTURE_REGISTRY = {
+  version: 1,
+  description: 'Synthetic brand owner registry for the anti-cast gate fixture mini-repo.',
+  brandsFile: 'src/shared/brands.ts',
+  brands: {
+    ExchangeId: { ownerFile: CUSTODY_OWNER },
+    RunId: { ownerFile: CUSTODY_OWNER },
+    SessionId: { ownerFile: CUSTODY_OWNER },
+    ArtifactId: { ownerFile: CUSTODY_OWNER },
+    BlobRef: { ownerFile: CUSTODY_OWNER },
+    TenantRef: { ownerFile: TENANT_OWNER },
+    KernelConfirmedVerdict: {
+      ownerFile: KERNEL_OWNER,
+      minter: 'mintKernelConfirmedVerdict',
+      allowedCallersManifest: 'scripts/kernel-manifest.json',
+    },
+  },
+}
 
 /** Adversarial cases: repo-relative file -> source; every file must produce >= 1 finding of `vector`. */
 const ATTACKS: ReadonlyArray<{ file: string; vector: BrandCastVector; source: string }> = [
@@ -178,17 +214,16 @@ function miniRepo(t: { after: (fn: () => void) => void }, files: Record<string, 
   t.after(() => rmSync(root, { recursive: true, force: true }))
   mkdirSync(join(root, 'src/shared'), { recursive: true })
   mkdirSync(join(root, 'scripts'), { recursive: true })
-  copyFileSync(join(REPO_ROOT, 'src/shared/brands.ts'), join(root, 'src/shared/brands.ts'))
-  copyFileSync(join(REPO_ROOT, REGISTRY_FILE), join(root, REGISTRY_FILE))
+  write(root, FIXTURE_REGISTRY.brandsFile, FIXTURE_BRANDS)
+  write(root, REGISTRY_FILE, JSON.stringify(FIXTURE_REGISTRY, null, 2))
   for (const stub of OWNER_STUBS) write(root, stub, 'export {}')
-  write(root, 'src/server/core/ids/custody-ids.ts', 'export {}')
   write(
     root,
-    'src/server/kernel/spi.ts',
+    KERNEL_OWNER,
     'export function mintKernelConfirmedVerdict(v: unknown): unknown {\n  return v\n}',
   )
   const manifest = {
-    files: ['src/server/kernel/spi.ts', 'src/server/kernel/oracles/uses-minter.ts'],
+    files: [KERNEL_OWNER, 'src/server/kernel/oracles/uses-minter.ts'],
   }
   write(root, 'scripts/kernel-manifest.json', JSON.stringify(manifest))
   write(root, BASELINE_FILE, JSON.stringify(EMPTY_BASELINE))

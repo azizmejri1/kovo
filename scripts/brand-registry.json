@@ -3,15 +3,6 @@
   "description": "Council #31 brand owner registry: each brand is produced only inside its ownerFile (scripts/check-brand-casts.ts).",
   "brandsFile": "src/shared/brands.ts",
   "brands": {
-    "CanonicalOperationKey": {
-      "ownerFile": "src/server/protocol/operation-key.ts"
-    },
-    "OperationTemplateKey": {
-      "ownerFile": "src/server/protocol/operation-key.ts"
-    },
-    "ExchangeId": {
-      "ownerFile": "src/server/core/ids/custody-ids.ts"
-    },
     "RunId": {
       "ownerFile": "src/server/core/ids/custody-ids.ts"
     },
@@ -24,18 +15,6 @@
     "BlobRef": {
       "ownerFile": "src/server/core/ids/custody-ids.ts"
     },
-    "TenantRef": {
-      "ownerFile": "src/server/core/ids/tenant-ref.ts"
-    },
-    "RedactedWireBody": {
-      "ownerFile": "src/server/redact.ts"
-    },
-    "RedactedHeaderMap": {
-      "ownerFile": "src/server/redact.ts"
-    },
-    "SealedCanary": {
-      "ownerFile": "src/server/verify/inline/live-tenancy-verifier.ts"
-    },
     "ScopedRepoPath": {
       "ownerFile": "src/server/core/fs/scoped-path.ts"
     },
@@ -44,11 +23,6 @@
     },
     "ScopedArtifactPath": {
       "ownerFile": "src/server/core/fs/scoped-path.ts"
-    },
-    "KernelConfirmedVerdict": {
-      "ownerFile": "src/server/kernel/spi.ts",
-      "minter": "mintKernelConfirmedVerdict",
-      "allowedCallersManifest": "scripts/kernel-manifest.json"
     }
   }
 }

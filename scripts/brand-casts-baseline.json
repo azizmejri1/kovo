@@ -74,5 +74,5 @@
     "src/server/worker-session-reader.ts": 1,
     "src/shared/worker-rpc.ts": 1
   },
-  "legacyRedeclarations": ["src/server/protocol/operation-key.ts::CanonicalOperationKey"]
+  "legacyRedeclarations": []
 }

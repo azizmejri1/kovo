@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { parseBlobRef } from '../core/ids/custody-ids.ts'
 import {
   collectDirectArtifactIdsForRun,
   filterUnreferencedDirectArtifactIds,
@@ -46,7 +47,8 @@ export abstract class StoreSessionArtifacts extends StoreSessionCore {
   ): { id: string; sha256: string } {
     const clean = redact(content, secrets)
     const sha256 = createHash('sha256').update(clean, 'utf8').digest('hex')
-    const id = 'blob-' + sha256
+    const id = parseBlobRef('blob-' + sha256)
+    if (id === null) throw new Error('Minted blob ID failed validation.')
     const resolvedTenant =
       tenantId !== undefined
         ? normalizeTenantId(tenantId)
@@ -69,7 +71,7 @@ export abstract class StoreSessionArtifacts extends StoreSessionCore {
   }
 
   readBlob(blobId: string, runId?: string, tenantId?: string): string {
-    if (!/^blob-[a-f0-9]{64}$/.test(blobId)) throw new Error('Invalid blob ID.')
+    if (parseBlobRef(blobId) === null) throw new Error('Invalid blob ID.')
     let resolvedTenant: string
     if (tenantId !== undefined) {
       resolvedTenant = normalizeTenantId(tenantId)

@@ -3,8 +3,8 @@
  * and `grep_source` tools exposed ONLY when `repoDir` is configured (white-box mode).
  *
  * Security invariants:
- * - Resolves canonical `realpathSync(repoDir)` and rejects any `..` traversal, absolute path,
- *   control character, or symlink whose realpath escapes `repoDir`.
+ * - Resolves canonical `realpathSync(repoDir)` and rejects any `..` traversal, absolute path, control character,
+ *   symlinked path component, or secret-bearing file (read targets are minted by the shared `core/fs/scoped-path.ts` jail).
  * - Enforces a strict 256KB per-file cap and a whole-file read window (C17: 800 lines / 48 KB per call, cursor-paged
  *   beyond via `nextStartLine`; a `startLine`-only read auto-extends to the end of the enclosing brace block). grep_source and directory listings are cursor-paged
  *   (`{ offset?, pageSize? }` -> `{ matches, nextCursor, hasMore, totalMatches }`): the page size only bounds one tool
@@ -19,6 +19,8 @@
  */
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
+import { mintScopedRepoPath } from '../core/fs/scoped-path.ts'
+import { isSecretWorkspacePath } from '../static-workspace-snapshot.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './engine-types.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
@@ -219,25 +221,24 @@ function resolveJailedPath(repoDir: string, rawPath: string, allowEmptyRoot: boo
     return { ok: false, errorCode: 'PATH_TRAVERSAL', message: `Path traversal ('..') is forbidden: '${normalized.slice(0, 80)}'.`, hint: 'Pass a relative path strictly inside the repository.' }
   }
 
-  const lexical = resolve(canonicalRoot, normalized)
-  if (!isInsideRoot(canonicalRoot, lexical)) {
-    return { ok: false, errorCode: 'PATH_OUTSIDE_REPO', message: 'Resolved path escapes the repository root.', hint: 'Pass a relative path strictly inside the repository.' }
-  }
   try {
-    lstatSync(lexical)
+    lstatSync(resolve(canonicalRoot, normalized))
   } catch {
     return { ok: false, errorCode: 'PATH_NOT_FOUND', message: `Path not found in repository: '${normalized.slice(0, 120)}'.`, hint: 'Use grep_source to discover valid file paths in the repository.' }
   }
-  let real: string
-  try {
-    real = realpathSync(lexical)
-  } catch {
-    return { ok: false, errorCode: 'PATH_NOT_FOUND', message: `Target path could not be resolved: '${normalized.slice(0, 120)}'.`, hint: 'Verify the path exists and is not a broken symlink.' }
+  // The shared filesystem jail (core/fs/scoped-path.ts) mints the read target: every component is lstat-checked
+  // (ANY symlink fails closed), containment is re-checked on the canonical path, and secret files are refused.
+  const relPosix = segments.filter(seg => seg !== '' && seg !== '.').join('/')
+  const scoped = mintScopedRepoPath(canonicalRoot, relPosix, { isSecretPath: isSecretWorkspacePath, allowSecretDirList: true })
+  if (scoped === null) {
+    if (isSecretWorkspacePath(relPosix)) {
+      const message = `'${normalized.slice(0, 120)}' is a secret-bearing path.`
+      return { ok: false, errorCode: 'SECRET_PATH', message, hint: 'Read source files only.' }
+    }
+    const message = `Symlinked path refused: '${normalized.slice(0, 120)}'.`
+    return { ok: false, errorCode: 'SYMLINK_ESCAPE', message, hint: 'Only non-symlinked paths inside the repository may be read.' }
   }
-  if (!isInsideRoot(canonicalRoot, real)) {
-    return { ok: false, errorCode: 'SYMLINK_ESCAPE', message: `Symlink escapes repository root: '${normalized.slice(0, 120)}'.`, hint: 'Only files whose real path resides inside the repository may be read.' }
-  }
-  return { ok: true, canonicalRoot, fullPath: real, relPath: toPosixRelative(canonicalRoot, real) }
+  return { ok: true, canonicalRoot, fullPath: scoped, relPath: relPosix }
 }
 
 function clampInt(raw: unknown, lo: number, hi: number): number | undefined {

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { isLocalLabEnvEnabled } from '../domain.ts'
 import type { RequestBroker } from './boundary/transport/broker.ts'
+import { parseSessionId } from './core/ids/custody-ids.ts'
 import { mountedRepoReaderPort } from './core/ports/storage-boundary-ports.ts'
 import { globalKillSwitch, KillSwitchTrippedError } from './kill-switch.ts'
 import type { GlobalKillSwitch } from './kill-switch.ts'
@@ -219,7 +220,9 @@ export function readWorkerSession(storage: Store, runId: string, workerId: strin
   ], 'worker session transcript')
 
   const turns: WorkerSessionTurn[] = []
-  const sessionPath = join(storage.directory, 'agent-sessions', `${assignment.sessionId}.sqlite`)
+  const sessionId = parseSessionId(assignment.sessionId)
+  if (sessionId === null) throw new Error('Worker assignment session id is not a custody token.')
+  const sessionPath = join(storage.directory, 'agent-sessions', `${sessionId}.sqlite`)
   if (existsSync(sessionPath)) {
     let sessionDb: DatabaseSync | undefined
     try {
