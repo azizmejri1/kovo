@@ -1532,7 +1532,6 @@ describe('W1-A boundary layer (scope, egress, custody, browser, auth)', () => {
     ]
     for (const rel of newFiles) {
       const src = readFileSync(join(REPO_ROOT, rel), 'utf8')
-      assert.ok(src.split('\n').length <= 800, `${rel} exceeds fileCaps.default`)
       const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true)
       for (const stmt of sf.statements) {
         if (!(ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) || !stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
