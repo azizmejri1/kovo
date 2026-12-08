@@ -620,13 +620,21 @@ Operator-approved and permanent; they override any slower default above.
    gates out of caution. Partition work strictly by **hard dependency DAG** (file-lease conflicts, module imports, or
    atomic zero-flag cutover), launch **ALL** disjoint streams across the entire plan simultaneously in one `--batch`
    (building new modules in parallel for atomic cutover), and **auto-chain** hard-dependent streams in the same
-   background pipeline the instant their blocker lands. "All at once" governs **launch**, never **landing**: it obeys the
-   [Zero-Bounce rule](../council-plan/SKILL.md#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard) — only
-   self-contained wired vertical slices auto-merge to `main`; streams whose seam edges span streams all land on the one
-   `agents/c<N>-cutover` integration branch (`--target-branch agents/c<N>-cutover`) and reach `main` once, behind a
-   single merged-tree `worker-gate` + Opus pre-merge review. On every `<pino-action>` card for a council plan or
-   multi-part proposal, **Option `a` (`recommended`) MUST ALWAYS be "Execute all of it aggressively right now (full
+   background pipeline the instant their blocker lands. "All at once" governs **launch**, never **landing**: landing
+   follows **Trunk-First, Thin-Cutover** (`TRUNK-FIRST-POLICY: a`, canonical in
+   [`council-plan` §4](../council-plan/SKILL.md#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard)). Every
+   DAG stream declares `Landing: main | cutover`. Default `main` (~80–90%): prep / refactor slices (leaf helper
+   extractions, port / type extensions, test / gate upgrades) AND additive capabilities / wired vertical slices that
+   bundle producer + real caller on `main` (existing production caller, `kovo-scan-runtime-adapter.ts`,
+   `scripts/experiment-smoke.ts`, or `scripts/arena-race.ts`) auto-merge straight to `main` via `--auto-merge` once
+   `worker-gate` passes — `pipelineFlags == []`, zero orphan unwired files (`check-unwired` / Opus `R1`). Thin
+   `agents/c<N>-cutover` (`--target-branch agents/c<N>-cutover`) is ONLY the final swap: flip `Execution` /
+   `RunSession`'s default path onto the already-merged components, delete the replaced legacy dual paths in the same
+   merge, and certify Layer 1 + Layer 2 `verify-flip-gates.sh` + live warm-farm `0` FP before it reaches `main`
+   once, behind a single merged-tree `worker-gate` + Opus pre-merge review. On every `<pino-action>` card for a
+   council plan or multi-part proposal, **Option `a` (`recommended`) MUST ALWAYS be "Execute all of it aggressively right now (full
    parallel DAG + auto-chained cutover)"** — never propose "Phase 1 only" as the default when the cluster has headroom.
+   Never accumulate 15-stream mega-branches on `agents/c<N>-cutover`.
 
 7. **Zero-Bounce pre-handoff verification (no full-gate loops).** A worker proves its branch before
    handoff with targeted `node --test <touched tests>` + `npx tsc --noEmit --incremental --tsBuildInfoFile
@@ -658,20 +666,36 @@ in [`max-throughput` §6](../max-throughput/SKILL.md#6-anti-debt-waves-at-full-s
 
 **A. Zero Pipeline Feature Flags (`ZERO-FEATURE-FLAGS`).**
 
-1. **Single-stream change → ON on `main`.** It merges through the normal path
-   (`merge-stream.sh` / merge train). Never add a default-OFF pipeline flag
+Landing follows **Trunk-First, Thin-Cutover** (`TRUNK-FIRST-POLICY: a`; the
+same rule as [`council-plan` §4](../council-plan/SKILL.md#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard)
+and pace rule 6 above). Every DAG stream declares `Landing: main | cutover`.
+
+1. **`Landing: main` (default, ~80–90% of streams) → ON on `main`.** Prep /
+   refactor slices (leaf helper extractions, port / type extensions, test /
+   gate upgrades) and additive capabilities / wired vertical slices that bundle
+   producer + real caller on `main` (existing production caller,
+   `kovo-scan-runtime-adapter.ts`, `scripts/experiment-smoke.ts`, or
+   `scripts/arena-race.ts`) merge straight to `main` via `--auto-merge`
+   (`merge-stream.sh` / merge train) as soon as `worker-gate` passes. Zero
+   pipeline feature flags (`pipelineFlags == []`) and zero orphan unwired
+   files (`check-unwired` / Opus `R1`). Never add a default-OFF pipeline flag
    "to be safe".
-2. **Multi-stream architectural replacement → short-lived integration branch.**
-   Cut the single integration branch `agents/c<N>-cutover` from `main` when the
-   wave starts (the same name `council-plan` §4 uses), and merge the wave's
-   streams into it (`kovo-dispatch.mjs --target-branch agents/c<N>-cutover` or
-   `merge-batch.mjs --base agents/c<N>-cutover`). Before
+2. **`Landing: cutover` → thin short-lived integration branch, final swap +
+   deletion ONLY.** Cut `agents/c<N>-cutover` from `main` (the same name
+   `council-plan` §4 uses) strictly for (a) flipping `Execution` /
+   `RunSession`'s default pipeline path onto the already-merged components and
+   (b) deleting the replaced legacy dual paths in the same merge, so nothing
+   coexists on `main`. Merge only those streams into it
+   (`kovo-dispatch.mjs --target-branch agents/c<N>-cutover` or
+   `merge-batch.mjs --base agents/c<N>-cutover`); never accumulate a 15-stream
+   mega-branch there — anything that can land wired on `main` first does. Before
    it lands on `main`, the merged int tree must pass:
    - a real end-to-end loopback trace that asserts every Seam-Edge row's live
      counter is `> 0` from its real entrypoint (mocks don't count);
    - Layer 1 + Layer 2 via `scripts/verify-flip-gates.sh` whenever the wave
      touches an engine, planner, or pipeline stage (AGENTS.md *Live Public + UI
-     Dogfood Gate*).
+     Dogfood Gate*);
+   - a live warm-farm `0` FP run.
 3. **Merge ON unconditionally, legacy deleted in the same merge.** The int
    branch lands on `main` with every *Legacy Dual Paths Deleted* row removed in
    the same merge. No default-OFF pipeline flag is left behind. A wave that
@@ -809,8 +833,10 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
    hourly, saturate the pool with every disjoint approved stream ([§6](#6-orchestration-cadence-consult-parallelize-pulse), pace rule 1);
    auto-trigger the 9 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
    (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation, every audit ends in dispatched fixes or a card with a first-principles structural option, every `FOLLOW_THROUGH_DUE` plan in `priorities.md` advances to its next unblocked wave until its exit gate is `[x]`).
-6b. Multi-stream architectural wave? → it integrates on `agents/c<N>-cutover`,
-   lands ON with its legacy dual paths deleted in the same merge, and its
+6b. Multi-stream architectural wave? → Trunk-First: wired slices, refactors,
+   and additive capabilities land on `main` first; only the final default-path
+   swap integrates on thin `agents/c<N>-cutover`, lands ON with its legacy dual
+   paths deleted in the same merge, and its
    milestone closes only after the 4-lens seam audit is all-`live`
    ([*Anti-Debt Protocol execution*](#anti-debt-protocol-execution)).
 7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1) —

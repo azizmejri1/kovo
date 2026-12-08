@@ -159,22 +159,44 @@ zero raw probe strings, zero secrets, zero raw debug dumps.
 
 Never merge unwired Wave-0 producers onto `main` expecting Wave 1 to wire them
 — Opus pre-merge review `R1` and `check-unwired` rightly reject hollow seams,
-and the bounce costs a full wave. Every council DAG MUST either:
+and the bounce costs a full wave.
 
-- make each Wave-0 stream a **self-contained wired vertical slice** reachable
-  from a real entrypoint on `main` (producer + consumer + seam edge in the same
-  stream), OR
-- assemble the parallel Wave-0 streams onto **one integration branch
-  (`agents/c<N>-cutover`)** and run the merged-tree `worker-gate` + Opus
-  pre-merge review only once, after all cross-stream edges are wired live.
+**Trunk-First, Thin-Cutover (permanent default landing strategy,
+`TRUNK-FIRST-POLICY: a`).** Every stream in a blueprint's Dependency DAG MUST
+declare an explicit `Landing: main | cutover` destination:
+
+- **`Landing: main` — the default (~80–90% of streams).** Both kinds below
+  merge straight to `main` via `kovo-dispatch.mjs --auto-merge` as soon as the
+  merged-tree `worker-gate` passes, with zero pipeline feature flags
+  (`pipelineFlags == []`) and zero orphan unwired files (`check-unwired` /
+  Opus `R1` still apply in full):
+  - **prep / refactor slices** — leaf helper extractions, port / type
+    extensions, test and gate upgrades that change no default behavior;
+  - **additive capabilities / wired vertical slices** that bundle producer +
+    real caller in the same stream, reachable on `main` from an existing
+    production caller, `kovo-scan-runtime-adapter.ts`,
+    `scripts/experiment-smoke.ts`, or `scripts/arena-race.ts`.
+- **`Landing: cutover` — thin `agents/c<N>-cutover`, final swap + deletion
+  ONLY.** Reserve the integration branch strictly for:
+  (a) flipping `Execution` / `RunSession`'s default pipeline path onto the
+  already-merged components;
+  (b) deleting the replaced legacy dual paths in the same merge, so nothing
+  coexists on `main`; and
+  (c) certifying Layer 1 + Layer 2 via `scripts/verify-flip-gates.sh` + a live
+  warm-farm `0` FP run before fast-forwarding `main` (the R3-05 kernel review
+  lane and the merged-tree `worker-gate` + Opus pre-merge review still apply to
+  the int → `main` merge).
+  Never accumulate 15-stream mega-branches on `agents/c<N>-cutover`: anything
+  that can land wired on `main` first does, so the cutover diff stays the swap
+  plus the deletions.
 
 The blueprint's DAG ([Step 4](#step-4--triangulate-into-one-flagship-blueprint-artifact)
-item 8) names which option each Wave-0 stream uses.
+item 8) records each stream's `Landing:` value; a stream without one is a draft.
 
 This rule and `room-manager` pace rule 6 (aggressive all-at-once) agree:
-every disjoint stream still **launches** at once; Zero-Bounce only decides where
-it **lands** (`main` for a wired vertical slice, else `agents/c<N>-cutover`,
-the one integration-branch name both skills use).
+every disjoint stream still **launches** at once; Trunk-First only decides where
+it **lands** (`main` by default, `agents/c<N>-cutover` only for the final swap +
+deletion, the one integration-branch name both skills use).
 
 **Zero-Bounce pre-handoff verification (no full-gate loops).** A worker proves
 its branch before handoff with targeted `node --test <touched tests>` +
@@ -188,8 +210,8 @@ cutover wave, once on `agents/c<N>-cutover`). The same rule lives in
 **Pre-launch `<= 4–5` file / `<= 12m` slices + split-on-timeout.** Size every
 DAG stream BEFORE launch to `<= 4–5` leased files and `<= 12` minutes (one seam,
 one milestone). Split an oversized stream at planning time; never launch it and
-wait for a 20–25m timeout to split it. Keep multi-stream cross-edge cutovers on
-`agents/c<N>-cutover`. Give every stream a
+wait for a 20–25m timeout to split it. Keep only the final default-path swap +
+legacy deletion on `agents/c<N>-cutover`. Give every stream a
 `"lease": ["<glob>", …]` in the `--dag` manifest — `kovo-dispatch --dag`
 rejects concurrent jobs with overlapping lease globs and fails a job whose
 own commits leave its lease (`DAG_LEASE_VIOLATION`). The audit counts only the
@@ -264,7 +286,7 @@ Create `<artifactDir>/scratch/council-brief-<slug>.md` (keep it **<= 120 lines**
    - Root structural diagnosis (with exact `file:line` evidence)
    - Core paradigm shift & replacement architecture (with diagram)
    - Top 5–6 boldest concrete moves ranked by impact ÷ effort (**including exact legacy modules/hacks to DELETE**)
-   - **Dependency DAG & Aggressive All-At-Once Execution Plan** (Wave 0 = EVERY disjoint stream across the entire design launched simultaneously; Wave 1+ = ONLY hard file-lease or atomic-cutover dependencies, auto-chained as blockers land — NO artificial conservative phasing!)
+   - **Dependency DAG & Aggressive All-At-Once Execution Plan** (Wave 0 = EVERY disjoint stream across the entire design launched simultaneously; Wave 1+ = ONLY hard file-lease or atomic-cutover dependencies, auto-chained as blockers land — NO artificial conservative phasing!; every stream declares `Landing: main | cutover` per [Trunk-First, Thin-Cutover](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard) — default `main`, `cutover` only for the final default-path swap + legacy deletion)
    - Falsifiable milestone gates & held-out evaluation criteria
    - **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover** ([Anti-Debt Protocol](#anti-debt-protocol-canonical-planning-spec); paste its exact table header into the brief)
 5. **Filter-Hygiene Rule:** Zero raw exploit/probe strings, zero secrets, zero raw debug dumps in every variant. The shared data blocks (items 1–4) are written in neutral systems-engineering / defensive-QA terms; the narrative wrapper follows the [dual-register rule](#3-dual-register-framing-by-model-family-operator-directive) (Claude seats: systems-engineering / QA register; Gemini seats: security-researcher register) so every seat engages at full depth without spurious safety stops.
@@ -398,9 +420,13 @@ Write `<artifactDir>/<slug>-architecture.md` with `ArtifactMetadata: { UserFacin
    gate when a concrete, named falsifying unknown genuinely makes downstream code speculative. Every wave carries hard
    numeric exit criteria, and every stream is a `<= 4–5` file / `<= 12m` slice with a declared file `lease`
    ([§4](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard)). Apply the [Zero-Bounce
-   rule](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard): each Wave-0 stream is either a self-contained
-   wired vertical slice reachable from a real `main` entrypoint, or lands on the shared `agents/c<N>-cutover` integration
-   branch gated by one merged-tree `worker-gate` + Opus pre-merge review — never an unwired producer merged to `main`
+   rule](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard) (**Trunk-First, Thin-Cutover**): every stream
+   declares `Landing: main | cutover`. Default `main` (~80–90%): prep / refactor slices and wired vertical slices
+   (producer + real caller on `main`) auto-merge to `main` once `worker-gate` passes, with `pipelineFlags == []` and
+   zero orphan unwired files. `cutover` is reserved for the thin `agents/c<N>-cutover` final swap: flip
+   `Execution` / `RunSession`'s default path onto the already-merged components, delete the replaced legacy dual
+   paths in the same merge, and certify Layer 1 + Layer 2 `verify-flip-gates.sh` + live warm-farm `0` FP before
+   fast-forwarding `main` — never a 15-stream mega-branch, never an unwired producer merged to `main`
    alone. Exit criteria and gates measure outcomes; they never introduce new runtime count / TTL / LOC hard caps
    ([`NO-ARBITRARY-CAPS-PROPOSALS`](#step-1--write-one-grounded-full-problem-brief--4-lens-headers): structural
    invariants + telemetry, or a non-`recommended` `<pino-action>` card).
