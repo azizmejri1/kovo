@@ -42,6 +42,16 @@ const C29_C30_SWARM_SEAM_COUNTERS = [
   'swarm.blueprint_gate.evaluated',
   'swarm.blueprint_gate.refuted_patterns_recorded',
 ] as const
+/**
+ * C32: same-tenant `LiveRoleDenialLedger` counters (pair recorded / ceiling truncation), the dynamic RBAC premise kernel
+ * evaluation (`--no-llm` Plane-1 + agentic `verify_finding`), and CAM guard anchor host verification.
+ */
+const C32_RBAC_SEAM_COUNTERS = [
+  'rbac.live_denial_ledger.pairs_recorded',
+  'rbac.live_denial_ledger.truncated',
+  'kernel.intra_tenant_rbac.dynamic_premise_evaluated',
+  'rbac.cam_guard_anchor.host_verified',
+] as const
 
 /** Structured seam-edge counters (blueprint §5 E7–E9) recorded on `RunGraph.trace`. */
 const SEAM_COUNTERS = [
@@ -81,11 +91,26 @@ const SEAM_COUNTERS = [
   'finding.cvss_v31.calibrated',
   ...C22_LLM_SEAM_COUNTERS,
   ...C29_C30_SWARM_SEAM_COUNTERS,
+  ...C32_RBAC_SEAM_COUNTERS,
 ] as const
 export type SeamCounter = (typeof SEAM_COUNTERS)[number]
 const SEAM_COUNTER_SET: ReadonlySet<string> = new Set(SEAM_COUNTERS)
 export const isSeamCounter = (name: string): name is SeamCounter => SEAM_COUNTER_SET.has(name)
 type SeamTraceSnapshot = Readonly<Record<SeamCounter, number>>
+
+/**
+ * Record a string-typed seam counter (verify / kernel callbacks name counters as `string`) on the run trace. Only a
+ * registered `SEAM_COUNTERS` name lands; an unregistered one returns `false` so the caller's event stream stays the record.
+ */
+export function countSeamCounter(
+  trace: Pick<SeamTrace, 'count'>,
+  counter: string,
+  by = 1,
+): boolean {
+  if (!isSeamCounter(counter)) return false
+  trace.count(counter, by)
+  return true
+}
 
 export interface SeamTrace {
   count(counter: SeamCounter, by?: number): void

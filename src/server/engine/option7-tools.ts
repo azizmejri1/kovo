@@ -16,6 +16,7 @@ import {
   isSemanticSuccess,
   semanticHttpStatus,
 } from '../protocol/index.ts'
+import { SyntheticWireTargetError } from '../protocol/wire-target.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { liveExchangeWallClock } from '../verify/compiler/oob-custody-trace-assembly.ts'
 import type { ArmedExchangeIndex } from './armed-exchange-index.ts'
@@ -243,6 +244,11 @@ export function isRunStopError(ctx: Pick<Option7ToolContext, 'deps'>, err: unkno
   )
 }
 
+/** Typed broker admission denial of a wire URL carrying a `#fragment` (synthetic `#gql:` / `#next-action:` op keys). */
+const URL_FRAGMENT_FORBIDDEN = 'url_fragment_forbidden'
+const URL_FRAGMENT_FORBIDDEN_HINT =
+  'Do not send raw #gql:/#next-action: fragments in wire URLs; send POST to the real HTTP mount with the GraphQL/action body.'
+
 export function formatToolError(
   ctx: Option7ToolContext,
   tool: string,
@@ -273,6 +279,10 @@ export function formatToolError(
   const name = err instanceof Error ? err.name : ''
   const msg = err instanceof Error ? err.message : String(err)
   const code = (err as { code?: unknown } | null)?.code
+  if (err instanceof SyntheticWireTargetError)
+    return toolErrorSummary(tool, err.code, err.message, err.hint)
+  if (name === 'BrokerDenied' && (err as { reasonCode?: unknown }).reasonCode === URL_FRAGMENT_FORBIDDEN)
+    return toolErrorSummary(tool, URL_FRAGMENT_FORBIDDEN, msg, URL_FRAGMENT_FORBIDDEN_HINT)
   if (name === 'BrokerDenied') {
     const isMalformed = msg.toLowerCase().includes('malformed')
     return toolErrorSummary(

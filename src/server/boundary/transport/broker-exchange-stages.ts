@@ -627,7 +627,7 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
       this.refreshPersonaHeadersForRetry({
         req,
         grant,
-        initialOrigin: s.initialOrigin,
+        prepared: s.prepared, // request-time `personaServedGeneration` = the 401's re-auth dedup baseline
         urlOrigin: s.url.origin,
         personaHandle,
         isolatedKey: s.effectivePersona.isolatedKey,

@@ -270,3 +270,25 @@ This section covers only how to run them fast.
 4. **Land and delete in one merge.** Merge the int branch onto `main` with
    `merge-batch.mjs`, ON, with the legacy paths deleted. Then tick the plan's
    Exit Gate in `priorities.md`.
+
+## 7. 4-Track Cluster Saturation Practice (`LOCK-SATURATION-PRACTICE-2: a`)
+
+Keep all four lanes full whenever headroom allows; every lane is gated by `$0`
+tooling, never by guesswork.
+
+| Lane | Runs | Gate (all `$0`) |
+| --- | --- | --- |
+| 1. Orthogonal coding | up to **3** disjoint coding councils (strict file leases) | `next-council-gate.mjs`: `codingCouncils < 3` |
+| 2. Always-warm deliberation | up to **2** read-only councils (`--pool remote`, stdout-direct) | `deliberatingCouncils < 2`, headless headroom `>= 50%`, weekly Claude quota `< 60%` consumed (`claude_quota_guard`) |
+| 3. Idle-Docker shadow verification | `$0` `--no-llm` + 6 clean-twin shadow sweep | `0` active ephemeral containers on the node and `> 10` non-test commits since the last sweep stamp |
+| 4. Continuous QA | merge gates, kernel post-review, bug-hunt (§3–§4) | existing feeder / pulse rules |
+
+- **Approval boundary.** Auto-run `$0` / read-only work silently (Lane 2
+  deliberation, Lane 3 shadow sweeps, gate re-runs). Keep the 1-tap
+  `<pino-action>` before any new coding DAG (Lane 1), kernel diff, release
+  cut, or live Flash spend.
+- **`ACTION CLUSTER_UNDERUTILIZED`** (`parallel-pulse.sh`: every online
+  headless node `>= 60%` free, `< 6` headless jobs, idle Docker stacks or `0`
+  jobs) → start the Lane 3 shadow sweep on the idle Docker nodes and run
+  `node scripts/next-council-gate.mjs --json` to fill Lane 2. Never start a
+  coding DAG from this alert alone.

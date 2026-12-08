@@ -92,7 +92,7 @@ export interface AutorizeAnomaly {
   readonly summary: string
 }
 
-/** Candidate triage only (anomaly or veto); confirmation stays with the kernel via `confirmAutorizeAnomalies`. */
+/** Candidate triage only (anomaly or veto); confirmation stays with the kernel via `verifyPlane1Anomalies`. */
 export type AutorizeDiffTriage =
   | { readonly outcome: 'vetoed'; readonly veto: AutorizeDiffVeto; readonly detail: string }
   | { readonly outcome: 'anomaly'; readonly anomaly: AutorizeAnomaly }

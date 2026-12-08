@@ -81,6 +81,7 @@ import {
   type HostPremisesResolvedEvent,
   type VerifyFindingPremiseDeps,
 } from './verify-finding-premises.ts'
+import type { CamGuardAnchorRejectedEvent } from './verify-finding-cam-anchors.ts'
 import { scriptProveVulnClass } from './verify-finding-script-hint.ts'
 import { scriptOnlyOracleRoute } from './verify-finding-script-only.ts'
 import {
@@ -209,6 +210,7 @@ export type VerifyFindingSeamEvent =
   | WitnessReplaysExecutedEvent
   | HostPremisesAttestedEvent
   | HostPremisesResolvedEvent
+  | CamGuardAnchorRejectedEvent
   | TraceModeResolvedEvent
   | KernelEvaluationsEvent
   | VerifyTelemetryCounterEvent
@@ -241,6 +243,10 @@ export interface VerifyFindingDeps extends VerifyFindingHostClaimDeps {
   readonly restrictedFieldPremises?: readonly HostRestrictedFieldPremise[] // unbound / unverified ones never bind
   /** Phase-0 live Server Actions threaded into the on-demand policy model (`autoResolvedRolePremises`). */
   readonly runtimeServerActions?: VerifyFindingPremiseDeps['runtimeServerActions']
+  /** C32: dynamic RBAC premise ledger, session CAM guard anchors and the run trace counter sink (premise fallback). */
+  readonly liveRoleDenialLedger?: VerifyFindingPremiseDeps['liveRoleDenialLedger']
+  readonly camGuardAnchors?: VerifyFindingPremiseDeps['camGuardAnchors']
+  readonly count?: (metric: string, n?: number) => void
   readonly privilegedPersona?: string
   /** Run persona ledger (observed tenant headers, back-resolved victim tenants) forwarded to witness replay. */
   readonly personaLedger?: ReplayTraceInput['personaLedger']
@@ -264,6 +270,9 @@ export type LiveVerifyFindingDeps = VerifyFindingDeps & {
   readonly capturedReadTemplates: NonNullable<VerifyFindingDeps['capturedReadTemplates']>
   readonly personas: ReadonlyMap<string, ResolvedPersona>
   readonly allowedOrigins: readonly string[]
+  readonly liveRoleDenialLedger: NonNullable<VerifyFindingDeps['liveRoleDenialLedger']>
+  readonly camGuardAnchors: NonNullable<VerifyFindingDeps['camGuardAnchors']>
+  readonly count: NonNullable<VerifyFindingDeps['count']>
 }
 
 export type VerifyFindingOutcome = KernelVerdictSettlement & {

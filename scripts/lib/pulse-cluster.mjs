@@ -11,17 +11,20 @@
  *    the ONE canonical loader (scripts/lib/warm-farm-topology.mjs `loadWarmFarmTopology`: env override,
  *    `nodes.<n>.apps` + `appToNode`, DEFAULT_TOPOLOGY fallback, fail-closed validation), plus ACTION alerts.
  *
- * Read-only apart from pool-leases' own expired-lease pruning. Never probes nodes over SSH.
+ *  - Utilization: CLUSTER_UNDERUTILIZED reads one `pool-scheduler.mjs status --json` snapshot (per-node
+ *    headroom + active ephemeral containers; short SSH timeout, never a separate SSH path).
  *
- * CLI (used by parallel-pulse.sh):
+ * Read-only apart from pool-leases' own expired-lease pruning and the status probe's `probe` journal lines.
+ *
+ * CLI (used by parallel-pulse.sh; `--skip-proc-scan` = hermetic: no ps scan and no pool status probe):
  *   node scripts/lib/pulse-cluster.mjs pulse --state-dir <dir> --now-epoch <s> [--skip-proc-scan]  -> JSON
  *   node scripts/lib/pulse-cluster.mjs render < <pulse JSON>                                       -> text
  */
 
 import { execFileSync } from 'node:child_process'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { loadPoolConfig } from '../pool-scheduler.mjs'
 import { leasesDisabled, readLeaseSnapshot } from './pool-leases.mjs'
 import {
@@ -48,6 +51,11 @@ const PSI_ALERT = Object.freeze({ cpu: 60, mem: 10 })
 const JOB_MARKER_MAX_AGE_MS = 2 * 3600 * 1000
 const RECENT_EVENT_LINES = 3
 const IDLE_ACTION = 'dispatch next bottleneck from nextQueue immediately'
+/** CLUSTER_UNDERUTILIZED: every online headless node >= 60% free and fewer than 6 headless jobs. */
+export const UNDERUTILIZED = Object.freeze({ minHeadroomPct: 60, maxHeadlessJobs: 6, minNodes: 2 })
+const UNDERUTILIZED_ACTION =
+  'run $0 --no-llm/clean-twin shadow sweep on idle Docker nodes and run next-council-gate.mjs --json to fill deliberation runway'
+const POOL_STATUS_TIMEOUT_MS = 8000
 
 /** Count `ps -eo pid=,args=` lines that match LIVENESS_PROC_RE (excluding grep and this process). */
 export function countLivenessProcs(psText, selfPid = process.pid) {
@@ -257,8 +265,79 @@ export function computeClusterAlerts(skew, nodes, topology) {
   return alerts
 }
 
+const pctOrNull = v =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1000) / 10 : null
+const finiteOr = (v, d = null) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
+
+/**
+ * Utilization rows `{ name, online, interactive, effectiveHeadroom, cpuHeadroom, hasDocker,
+ * activeEphemeralContainers }` (headroom in %) from a `pool-scheduler.mjs status --json` snapshot.
+ */
+export function utilizationFromPoolStatus(status) {
+  if (!status || !Array.isArray(status.nodes)) return null
+  return status.nodes
+    .filter(n => n && typeof n.name === 'string')
+    .map(n => ({
+      name: n.name,
+      online: n.online === true,
+      interactive: !!n.interactive,
+      effectiveHeadroom: pctOrNull(n.headroom?.effectiveFreeRatio),
+      cpuHeadroom: pctOrNull(n.headroom?.freeCpuRatio),
+      hasDocker: n.hasDocker === true,
+      activeEphemeralContainers: finiteOr(n.activeEphemeralContainers),
+    }))
+}
+
+/**
+ * Deterministic CLUSTER_UNDERUTILIZED alert (or null). Fires only when >= 2 online headless nodes are
+ * ALL >= 60% free (effective headroom, else CPU headroom; unknown headroom never fires), headless jobs
+ * < 6, and either every Docker-capable headless warm-farm node runs 0 ephemeral containers or there
+ * are 0 headless jobs. Ephemeral counts fall back to the latest journal probe (`containersByNode`).
+ */
+export function computeUnderutilizedAlert(utilization, skew, topology = null) {
+  if (!Array.isArray(utilization)) return null
+  const t = UNDERUTILIZED
+  const headless = utilization.filter(n => n.online && !n.interactive)
+  if (headless.length < t.minNodes) return null
+  const free = n => finiteOr(n.effectiveHeadroom) ?? finiteOr(n.cpuHeadroom)
+  if (!headless.every(n => (free(n) ?? -1) >= t.minHeadroomPct)) return null
+  const jobs = skew.headlessJobs ?? 0
+  if (jobs >= t.maxHeadlessJobs) return null
+  const warmFarm = n => !topology || (topology.nodes?.[n.name]?.apps?.length ?? 0) > 0
+  const docker = headless.filter(n => n.hasDocker && warmFarm(n))
+  const ephemeral = n =>
+    finiteOr(n.activeEphemeralContainers) ?? finiteOr(skew.containersByNode?.[n.name]?.active)
+  const dockerIdle = docker.length > 0 && docker.every(n => ephemeral(n) === 0)
+  if (!dockerIdle && jobs !== 0) return null
+  const why = `all headless nodes >=${t.minHeadroomPct}% free (${jobs} jobs, dockerIdle=${dockerIdle})`
+  return {
+    code: 'CLUSTER_UNDERUTILIZED',
+    line: `ACTION CLUSTER_UNDERUTILIZED: ${why} — ${UNDERUTILIZED_ACTION}`,
+  }
+}
+
+/** One `pool-scheduler.mjs status --json` snapshot (short SSH timeout); `{ status, error? }`, never throws. */
+export function probePoolStatus(env = process.env) {
+  const script = join(dirname(fileURLToPath(import.meta.url)), '..', 'pool-scheduler.mjs')
+  try {
+    const out = execFileSync(
+      process.execPath,
+      [script, 'status', '--json', '--ssh-timeout-ms', '1500'],
+      {
+        encoding: 'utf8',
+        env,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: POOL_STATUS_TIMEOUT_MS,
+      },
+    )
+    return { status: JSON.parse(out) }
+  } catch (e) {
+    return { status: null, error: e?.code ?? e?.name ?? 'Error' }
+  }
+}
+
 /** Full cluster report: node list, live leases, skew snapshot, alerts, and the rendered bar. */
-export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
+export function buildClusterReport({ stateDir, nowMs, env = process.env, poolStatus = null }) {
   const scoped = { ...env, KOVO_STATE_DIR: stateDir }
   const report = { errors: [] }
   let nodes = []
@@ -287,6 +366,8 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
   const { topology, error: topologyError } = resolveClusterTopology(scoped)
   if (topologyError) report.errors.push(`warm-farm topology: ${topologyError}`)
   const skew = computeClusterSkew({ nodes, leases, events: journal.events, now: nowMs })
+  const utilization = utilizationFromPoolStatus(poolStatus)
+  const underutilized = computeUnderutilizedAlert(utilization, skew, topology)
   return Object.assign(report, {
     nodes,
     liveLeases: leases.length,
@@ -298,7 +379,11 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
     },
     topology: { source: topology?.source ?? topologyError, caps: topologyCaps(topology) },
     containersByApp: containersByApp(topology, skew.containersByNode),
-    alerts: computeClusterAlerts(skew, nodes, topology),
+    utilizationNodes: utilization?.length ?? null,
+    alerts: [
+      ...computeClusterAlerts(skew, nodes, topology),
+      ...(underutilized ? [underutilized] : []),
+    ],
     bar: formatPoolTop(skew, nodes),
     leaseLines: formatPoolLeases(leases, nowMs),
     recentEventLines: formatPoolEvents(journal.events.slice(-RECENT_EVENT_LINES), nowMs),
@@ -352,8 +437,11 @@ function cliPulse(argv) {
     (Number.isFinite(nowEpoch) && nowEpoch > 0 ? nowEpoch : Math.floor(Date.now() / 1000)) * 1000
   const ps = () =>
     execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
-  const procJobs = argv.includes('--skip-proc-scan') ? 0 : countLivenessProcs(ps())
-  const cluster = buildClusterReport({ stateDir, nowMs })
+  const hermetic = argv.includes('--skip-proc-scan')
+  const procJobs = hermetic ? 0 : countLivenessProcs(ps())
+  const probe = hermetic ? { status: null, error: 'skipped' } : probePoolStatus()
+  const cluster = buildClusterReport({ stateDir, nowMs, poolStatus: probe.status })
+  if (probe.error) cluster.utilizationError = probe.error
   const lease = computeLeaseLiveness({ stateDir, nowMs, procJobs, poolLeases: cluster.liveLeases })
   return { lease, cluster }
 }

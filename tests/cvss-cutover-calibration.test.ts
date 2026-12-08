@@ -3,17 +3,16 @@
  * producers hand it the band of the SAME engine over the same receipt provenance (never a hardcoded or worker band),
  * thread tenancy provenance onto their receipts, and carry host-attested static `file:line` sites into
  * `codeLocations`:
- *   - a metadata-only cross-tenant overwrite confirmed by the matrix tenancy kernel calibrates to 5.0 Medium;
  *   - a pre-auth command-injection proof calibrates to 9.8 Critical (sink + replay-confirmation path);
  *   - restricted-field / white-box guard sites survive `FindingSink.confirm` as repo-relative `codeLocations`.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import type { Finding } from '../src/domain.ts'
-import type { IntraTenantRolePremise, TenancyCanaryExchange } from '../src/server/kernel/index.ts'
+import type { IntraTenantRolePremise } from '../src/server/kernel/index.ts'
 import type { ReplayProofReceiptRow } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
@@ -28,99 +27,11 @@ import {
 import { createFindingSink } from '../src/server/verify/finding-sink.ts'
 import { buildReplayFindingPatch } from '../src/server/verify/inline/exec-verify.ts'
 import { bindConfirmedFindingIdentity } from '../src/server/verify/inline/exec-verify-finding-identity.ts'
-import {
-  evaluateMatrixTenancyCorroboration,
-  persistMatrixTenancyFinding,
-} from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
 import type { NonAuthzCustodyRequest } from '../src/server/verify/inline/non-authz-dispatch.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 const ORIGIN = 'http://127.0.0.1:4410'
-const CANARY_RE = /kovo_tc_[0-9a-f]{32}/
-
-interface CorpusEx {
-  id: string
-  method: string
-  pathAndQuery: string
-  persona: string | null
-  status: number
-  body: string
-  responseHeaders: Record<string, string>
-  requestJson?: unknown
-}
-interface CorpusPersona {
-  handle: string
-  tenant: string
-  role: string
-  headerName: string
-  headerValue: string
-}
-const WRITE_CASE = JSON.parse(
-  readFileSync(
-    join(import.meta.dirname, 'parity/corpus/v10-tenancy-canary-cross-tenant-write-tp.json'),
-    'utf8',
-  ),
-) as { personas: CorpusPersona[]; exchanges: CorpusEx[] }
-const SEQ: Readonly<Record<string, number>> = { before: 1, prb: 2, after: 3, denied: 4 }
-
-function tenancyExchange(ex: CorpusEx): TenancyCanaryExchange {
-  const p = WRITE_CASE.personas.find(x => x.handle === ex.persona)
-  return {
-    exchangeId: ex.id,
-    seq: SEQ[ex.id] ?? 9,
-    origin: ORIGIN,
-    method: ex.method,
-    path: ex.pathAndQuery,
-    requestHeaders: p ? { [p.headerName]: p.headerValue } : {},
-    ...(ex.requestJson !== undefined ? { requestBody: ex.requestJson } : {}),
-    status: ex.status,
-    responseHeaders: ex.responseHeaders,
-    responseBody: ex.body,
-    responseJson: JSON.parse(ex.body),
-    actorPersona: p?.handle ?? null,
-    actorTenant: p?.tenant ?? null,
-    actorRole: p?.role ?? null,
-  }
-}
-
-function crossTenantOverwrite() {
-  const byId = new Map(WRITE_CASE.exchanges.map(ex => [ex.id, tenancyExchange(ex)]))
-  const before = byId.get('before')!
-  const probe = byId.get('prb')!
-  const victimCanary = CANARY_RE.exec(before.responseBody ?? '')![0]
-  const mutationCanary = CANARY_RE.exec(JSON.stringify(probe.requestBody))![0]
-  return evaluateMatrixTenancyCorroboration({
-    kind: 'tenancy_canary',
-    input: {
-      mode: 'write',
-      victimCanary,
-      mutationCanary,
-      hostMintLedger: [
-        {
-          canary: victimCanary,
-          ownerPersona: 'owner_a',
-          ownerTenant: 'tenant-a',
-          purpose: 'victim_seed',
-          mintedInExchangeId: 'before',
-        },
-        {
-          canary: mutationCanary,
-          ownerPersona: 'member_b',
-          ownerTenant: 'tenant-b',
-          purpose: 'attacker_mutation',
-        },
-      ],
-      beforeReadExchange: before,
-      probeExchange: probe,
-      afterReadExchange: byId.get('after')!,
-      anonExchanges: [byId.get('denied')!],
-      controlExchanges: [],
-      transcript: [],
-    },
-  })
-}
-
 async function harness(t: TestContext) {
   const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-cvss-cutover-'))
@@ -159,24 +70,6 @@ function kernelReceipt(vulnClass: string, method: string, path: string): ReplayP
     },
   }
 }
-
-test('metadata-only cross-tenant overwrite calibrates to 5.0 Medium on the finding AND its replay spec', async t => {
-  const outcome = crossTenantOverwrite()
-  assert.equal(outcome.confirmed, true, `${outcome.rejectedBy ?? ''} ${outcome.reason}`)
-  assert.equal(
-    outcome.receiptRow?.receipt.resourceTenant,
-    'tenant-a',
-    'victim tenant bound on the receipt',
-  )
-  const { storage, run, assignment, findingOf, specOf } = await harness(t)
-  const ref = persistMatrixTenancyFinding({ storage, run, assignment, outcome, secrets: [] })
-  const row = findingOf(ref.findingId)
-  assert.ok(row)
-  assert.equal(row.cvssVector, 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:N/I:L/A:N')
-  assert.equal(row.cvssScore, 5.0)
-  assert.equal(row.severity, 'medium', 'never the legacy hardcoded high')
-  assert.equal(specOf(ref.findingId)?.severity, 'medium', 'replay spec agrees with the sink band')
-})
 
 test('pre-auth command injection calibrates to 9.8 Critical through the sink and the replay-confirmation path', async t => {
   const { sink, findingOf, specOf } = await harness(t)

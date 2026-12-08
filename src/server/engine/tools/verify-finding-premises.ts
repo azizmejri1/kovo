@@ -14,6 +14,13 @@
  * when the exact key has no premise; a read binds only its OWN guard that way.
  * The kernel still runs with `attestedPremiseOnly: true` (no role-defining inference) and re-validates every premise.
  */
+import { resolve as resolvePath } from 'node:path'
+import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import {
+  CAM_GUARD_ANCHOR_HOST_VERIFIED,
+  verifyCamGuardAnchor,
+  type CamGuardAnchorInput,
+} from '../../discovery/audit/cam-guard-anchor-verifier.ts'
 import {
   attestSiblingRolePremise,
   rebindServerActionInModel,
@@ -30,16 +37,34 @@ import {
   routerSiblingPremiseEligible,
   type SiblingProbeShape,
 } from '../../discovery/audit/sibling-premise-eligibility.ts'
-import type { IntraTenantRolePremise } from '../../kernel/index.ts'
+import type { IntraTenantRbacExchange, IntraTenantRolePremise } from '../../kernel/index.ts'
+import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import type { DecodedRequest } from '../../protocol/operation-ir.ts'
+import { buildRecordedExchangesFromFactLog } from '../../verify/adjudicator/transcript-adjudicator.ts'
 import { decodeFact } from '../../verify/inline/choreograph-primitives.ts'
+import {
+  DYNAMIC_PREMISE_EVALUATED_COUNTER,
+  resolveLiveDynamicRolePremise,
+  type LiveDynamicDenialWitness,
+} from '../../verify/inline/live-dynamic-role-premises.ts'
 import {
   attackerProbeOf,
   replayedProbeOperationKey,
 } from '../../verify/compiler/probe-operation-key.ts'
-import type { RouterSiblingGuard } from '../../verify/compiler/trace-to-kernel.ts'
+import {
+  dynamicPremiseTierCounter,
+  type RouterSiblingGuard,
+  type VerifyTelemetryCounterEvent,
+} from '../../verify/compiler/trace-to-kernel.ts'
 import type { WitnessReplaySuccess } from '../../verify/compiler/trace-witness-plan.ts'
+import type { LiveRoleDenialLedger } from '../live-role-denial-ledger.ts'
 import { buildHostRolePremisesFromPolicy } from '../../verify/inline/live-tenancy-verifier.ts'
+import { operationKeyMatchesProbe } from '../../verify/inline/role-premise-coverage.ts'
+import {
+  CAM_GUARD_ANCHOR_REJECTED,
+  resolveCamAnchorRef,
+  type CamGuardAnchorRejectedEvent,
+} from './verify-finding-cam-anchors.ts'
 import {
   bindsThroughCandidate,
   premiseKeyCandidates,
@@ -73,7 +98,21 @@ export interface VerifyFindingPremiseDeps {
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   /** Phase-0 live Server Actions: bind `POST <page>#next-action:<id>` onto matching static `'use server'` leads. */
   readonly runtimeServerActions?: readonly NextServerActionBinding[]
-  readonly emit?: (event: HostPremisesAttestedEvent | HostPremisesResolvedEvent) => void
+  /** CAM blueprint `file:line` guard anchors verified directly in the mounted repo via AST. */
+  readonly camGuardAnchors?: readonly CamGuardAnchorInput[]
+  /** Run-scoped same-tenant denial ledger / plain-data witnesses for dynamic RBAC premise fallback. */
+  readonly liveRoleDenialLedger?: LiveRoleDenialLedger
+  readonly liveDenialWitnesses?: readonly LiveDynamicDenialWitness[]
+  readonly personas?: ReadonlyMap<string, ResolvedPersona>
+  /** Run trace counter sink (`RunGraph.trace` through `countSeamCounter`). */
+  readonly count?: (counter: string, n?: number) => void
+  readonly emit?: (
+    event:
+      | HostPremisesAttestedEvent
+      | HostPremisesResolvedEvent
+      | VerifyTelemetryCounterEvent
+      | CamGuardAnchorRejectedEvent,
+  ) => void
 }
 
 const RBAC_ORACLE = 'intra_tenant_rbac_bfla'
@@ -97,6 +136,8 @@ interface LiveSessionSurface {
 }
 /** Live run sessions' policy surfaces per repo root (latest attach wins; detached on session release). */
 const sessionPolicies = new Map<string, LiveSessionSurface[]>()
+/** One key per repo: trimmed + absolute (an untrimmed / relative attach and a trimmed lookup share the session surface). */
+const policyRepoKey = (repoRoot: string): string => resolvePath(repoRoot.trim())
 
 /**
  * Attach a session's policy surface for `repoRoot`; the returned detach is idempotent (called by the session's release).
@@ -108,7 +149,8 @@ export function attachSessionPolicySurface(
   surface: SessionPolicySurface,
 ): () => void {
   const entry: LiveSessionSurface = { base: surface, live: surface }
-  sessionPolicies.set(repoRoot, [...(sessionPolicies.get(repoRoot) ?? []), entry])
+  const key = policyRepoKey(repoRoot)
+  sessionPolicies.set(key, [...(sessionPolicies.get(key) ?? []), entry])
   const unregister = registerLiveActionRebinder(repoRoot, pairing => {
     const res = rebindServerActionInModel(entry.live.policyModel, pairing)
     if (res.rebound > 0) entry.live = { ...entry.live, policyModel: res.model }
@@ -116,9 +158,9 @@ export function attachSessionPolicySurface(
   })
   return () => {
     unregister()
-    const rest = (sessionPolicies.get(repoRoot) ?? []).filter(s => s !== entry)
-    if (rest.length) sessionPolicies.set(repoRoot, rest)
-    else sessionPolicies.delete(repoRoot)
+    const rest = (sessionPolicies.get(key) ?? []).filter(s => s !== entry)
+    if (rest.length) sessionPolicies.set(key, rest)
+    else sessionPolicies.delete(key)
   }
 }
 
@@ -130,7 +172,7 @@ function policySurfaceFor(
   repoRoot: string,
   runtimeServerActions?: readonly NextServerActionBinding[],
 ): SessionPolicySurface {
-  const attached = sessionPolicies.get(repoRoot)?.at(-1)?.live
+  const attached = sessionPolicies.get(policyRepoKey(repoRoot))?.at(-1)?.live
   if (attached) return attached
   const policyModel = extractPolicyModel({
     repoRoot,
@@ -231,12 +273,246 @@ function replayedProbeShapes(replay: PremiseReplay): SiblingProbeShape[] {
   })
 }
 
+const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({
+  guest: 0,
+  readonly: 0,
+  viewer: 0,
+  member: 1,
+  user: 1,
+  editor: 2,
+  manager: 2,
+  billing: 2,
+  admin: 3,
+  owner: 4,
+  superadmin: 5,
+})
+const normStr = (s: string | null | undefined): string =>
+  typeof s === 'string' ? s.trim().toLowerCase() : ''
+
+function roleInfoOf(
+  persona: string | null | undefined,
+  personas: ReadonlyMap<string, ResolvedPersona>,
+):
+  | { readonly role: string | null; readonly roleRank: number; readonly tenant: string | null }
+  | undefined {
+  const key = normStr(persona)
+  if (!key) return undefined
+  const found =
+    personas.get(persona ?? '') ?? [...personas.values()].find(p => normStr(p.handle) === key)
+  if (!found) return undefined
+  const cls = classifyPersonaMetadata({
+    handle: found.handle,
+    roleLabel: found.roleLabel,
+    privilege: found.privilege ?? null,
+    tenantRef: found.tenantRef ?? null,
+  })
+  const role = normStr(found.privilege) || normStr(cls.privilege) || null
+  const tenant = normStr(found.tenantRef) || normStr(cls.tenants[0]) || null
+  return { role, roleRank: role ? (ROLE_RANK[role] ?? -1) : -1, tenant }
+}
+
+type CamCandidate = CamGuardAnchorInput & { readonly source: 'cited' | 'projected' }
+
+function resolveCamGuardFallback(
+  repoRoot: string,
+  operationKey: string,
+  args: {
+    readonly handlerRef?: string
+    readonly siblingRef?: string
+    readonly camGuardAnchors?: readonly CamGuardAnchorInput[]
+  },
+  deps: VerifyFindingPremiseDeps,
+  replay: PremiseReplay,
+  base: IntraTenantRolePremise[],
+): {
+  readonly premises: readonly IntraTenantRolePremise[]
+  readonly routerSiblingGuard?: RouterSiblingGuard
+} | null {
+  const probeReq = replayedProbeRequest(replay, operationKey)
+  const reject = (
+    reason: string,
+    scope: 'target' | 'sibling',
+    source: 'cited' | 'projected',
+  ): void => {
+    deps.emit?.({
+      type: 'swarm.verify_finding.cam_guard_anchor_rejected',
+      counter: CAM_GUARD_ANCHOR_REJECTED,
+      reason,
+      scope,
+      source,
+    })
+  }
+  const cited = (ref: string | undefined, scope: 'target' | 'sibling'): CamCandidate[] => {
+    const res = resolveCamAnchorRef(repoRoot, ref)
+    if (res === null) return []
+    if ('rejected' in res) {
+      reject(res.rejected, scope, 'cited')
+      return []
+    }
+    return [{ anchor: res.anchor, operationKey, scope, source: 'cited' }]
+  }
+  // Projected (session route-IR) anchors bind only the replayed operation (the shared protocol-aware matcher), re-keyed
+  // onto the probe; anchors of other operations are never verified here (no premise keyed to a foreign operation).
+  const projected = (deps.camGuardAnchors ?? []).flatMap((a): CamCandidate[] =>
+    !a.operationKey.trim() ||
+    (typeof probeReq === 'string'
+      ? a.operationKey.trim() === probeReq
+      : operationKeyMatchesProbe(a.operationKey.trim(), probeReq))
+      ? [{ ...a, operationKey, source: 'projected' }]
+      : [],
+  )
+  const anchors: CamCandidate[] = [
+    ...(args.camGuardAnchors ?? []).map(a => ({ ...a, source: 'cited' as const })),
+    ...projected,
+    ...cited(args.handlerRef, 'target'),
+    ...cited(args.siblingRef, 'sibling'),
+  ]
+  for (const { source, ...cand } of anchors) {
+    const res = verifyCamGuardAnchor(
+      repoRoot,
+      { ...cand, operationKey: cand.operationKey || operationKey },
+      {
+        count: counter => {
+          deps.count?.(counter)
+          deps.emit?.({
+            type: 'swarm.verify_finding.telemetry_counter',
+            counter: counter ?? CAM_GUARD_ANCHOR_HOST_VERIFIED,
+            oracleId: RBAC_ORACLE,
+          })
+        },
+      },
+    )
+    if (!res.verified) {
+      reject(res.reason, cand.scope ?? 'target', source)
+      continue
+    }
+    if (res.scope === 'target')
+      return { premises: [...base, res.premise as IntraTenantRolePremise] }
+    if (
+      routerSiblingPremiseEligible({
+        operationKey,
+        requiredRole: res.requiredRole,
+        actorSubject: replay.attackerPersona,
+        probes: replayedProbeShapes(replay),
+      })
+    ) {
+      return {
+        premises: base,
+        routerSiblingGuard: {
+          file: res.file,
+          line: res.line,
+          symbol: res.symbol,
+          guardPattern: res.guardPattern,
+          requiredRole: res.requiredRole,
+        },
+      }
+    }
+  }
+  return null
+}
+
+function resolveDynamicLedgerFallback(
+  operationKey: string,
+  deps: VerifyFindingPremiseDeps,
+  replay: PremiseReplay,
+  base: IntraTenantRolePremise[],
+): { readonly premises: readonly IntraTenantRolePremise[] } {
+  const witnesses = deps.liveDenialWitnesses ?? deps.liveRoleDenialLedger?.witnesses()
+  if (!witnesses?.length || !deps.personas?.size) return { premises: base }
+  const personas = deps.personas
+  let resolvedPremise: IntraTenantRolePremise | null = null
+  for (const round of replay.rounds) {
+    const probeFact = attackerProbeOf(round)
+    if (!probeFact) continue
+    const probeReq = decodeFact(probeFact)
+    const probeInfo = roleInfoOf(probeFact.actor, personas)
+    if (!probeInfo?.tenant) continue
+    const recorded = buildRecordedExchangesFromFactLog(round.factLog)
+    const toEx = (ex: (typeof recorded)[number], seq: number): IntraTenantRbacExchange => {
+      const info = roleInfoOf(ex.persona, personas)
+      const [path, qs] = ex.pathAndQuery.split('?')
+      return {
+        exchangeId: ex.exchangeId,
+        seq,
+        origin: ex.origin,
+        method: ex.method,
+        path: path || '/',
+        ...(qs ? { query: Object.fromEntries(new URLSearchParams(qs)) } : {}),
+        ...(ex.requestHeaders ? { requestHeaders: ex.requestHeaders } : {}),
+        ...(ex.requestJson !== undefined
+          ? { requestBody: ex.requestJson }
+          : ex.requestBody !== undefined
+            ? { requestBody: ex.requestBody }
+            : {}),
+        status: ex.status,
+        ...(ex.responseHeaders ? { responseHeaders: ex.responseHeaders } : {}),
+        ...(ex.responseBody !== undefined ? { responseBody: ex.responseBody } : {}),
+        ...(ex.responseJson !== undefined ? { responseJson: ex.responseJson } : {}),
+        actorPersona: ex.persona ?? null,
+        actorTenant: info?.tenant ?? null,
+        actorRole: info?.role ?? null,
+      }
+    }
+    const allEx = recorded.map((e, i) => toEx(e, i + 1))
+    const probeEx = allEx.find(e => e.exchangeId === probeFact.exchangeId)
+    if (!probeEx) continue
+    const dyn = resolveLiveDynamicRolePremise({
+      probe: probeEx,
+      probeReq,
+      allExchanges: allEx,
+      witnesses,
+      roleOf: p => roleInfoOf(p, personas),
+      probeRank: probeInfo.roleRank,
+      tenant: probeInfo.tenant,
+    })
+    if (!dyn) continue
+    // C32-E6: run-trace parity with Plane-1 `onCounter` (each resolved round is one dynamic-premise kernel evaluation in
+    // `settleKernelVerdict`, whose per-evaluation events carry the same counter + tier on the verify event stream).
+    deps.count?.(DYNAMIC_PREMISE_EVALUATED_COUNTER)
+    deps.count?.(dynamicPremiseTierCounter(dyn.premise.kind))
+    const minSeq = round.factLog.orderedExchanges()[0]?.seq ?? 1
+    const step = minSeq >= 1 ? 0.1 : 1
+    let nextSeq = minSeq - step * (dyn.injectedExchanges.length + 1)
+    for (const inj of dyn.injectedExchanges) {
+      nextSeq += step
+      if (round.factLog.getExchange(inj.exchangeId)) continue
+      const info = roleInfoOf(inj.persona, personas)
+      round.factLog.recordExchange({
+        seq: nextSeq,
+        exchangeId: inj.exchangeId,
+        origin: inj.origin,
+        method: inj.method,
+        pathAndQuery: inj.pathAndQuery,
+        status: inj.status,
+        requestHeaders: inj.requestHeaders ?? {},
+        rawRequestBody:
+          inj.requestBody ??
+          (inj.requestJson !== undefined ? JSON.stringify(inj.requestJson) : null),
+        responseHeaders: inj.responseHeaders ?? {},
+        rawResponseBody:
+          inj.responseBody ??
+          (inj.responseJson !== undefined ? JSON.stringify(inj.responseJson) : null),
+        actor: inj.persona ?? null,
+        ...(info?.tenant ? { actorTenant: info.tenant } : {}),
+        ...(info?.role ? { actorRole: info.role as never } : {}),
+        arm: 'control',
+      })
+    }
+    resolvedPremise ??= { ...dyn.premise, operationKey }
+  }
+  return resolvedPremise ? { premises: [...base, resolvedPremise] } : { premises: base }
+}
+
 /**
- * Host role premises for one replayed operation (attested refs, else auto-resolved for RBAC verdicts), keyed on the
- * operation the replayed attacker probe decodes to on the wire (`#gql:<kind>:<field>` on any GraphQL mount path).
+ * Host role premises for one replayed operation (attested refs, else auto-resolved for RBAC verdicts, else host-verified
+ * CAM guard anchor or live same-tenant denial ledger dynamic premise), keyed on the replayed probe's operation identity.
  */
 export function resolveHostRolePremises(
-  args: { readonly handlerRef?: string; readonly siblingRef?: string },
+  args: {
+    readonly handlerRef?: string
+    readonly siblingRef?: string
+    readonly camGuardAnchors?: readonly CamGuardAnchorInput[]
+  },
   deps: VerifyFindingPremiseDeps,
   replay: PremiseReplay,
   oracle: string | undefined,
@@ -245,10 +521,31 @@ export function resolveHostRolePremises(
   const base = [...(deps.hostRolePremises ?? [])]
   const handlerRef = args.handlerRef?.trim(),
     siblingRef = args.siblingRef?.trim()
-  if (!deps.repoRoot) return { premises: base }
+  const isRbacOracle = oracle === undefined || RBAC_FALLBACK_ORACLES.has(oracle)
+  const finalizeFallback = (
+    cur: readonly IntraTenantRolePremise[],
+    guard?: RouterSiblingGuard,
+  ): { premises: readonly IntraTenantRolePremise[]; routerSiblingGuard?: RouterSiblingGuard } => {
+    if (
+      guard ||
+      !isRbacOracle ||
+      matchHostRolePremise(cur, replayedProbeRequest(replay, operationKey))
+    ) {
+      return { premises: cur, ...(guard ? { routerSiblingGuard: guard } : {}) }
+    }
+    if (deps.repoRoot) {
+      const cam = resolveCamGuardFallback(deps.repoRoot, operationKey, args, deps, replay, [...cur])
+      if (cam) return cam
+    }
+    return resolveDynamicLedgerFallback(operationKey, deps, replay, [...cur])
+  }
+  if (!deps.repoRoot) return finalizeFallback(base)
   const repoRoot = deps.repoRoot
   /** C25 lookup of the replayed operation's verified role premise (skipped when a premise already binds it). */
-  const autoResolve = (): { premises: readonly IntraTenantRolePremise[] } => {
+  const autoResolve = (): {
+    premises: readonly IntraTenantRolePremise[]
+    routerSiblingGuard?: RouterSiblingGuard
+  } => {
     if (matchHostRolePremise(base, replayedProbeRequest(replay, operationKey)))
       return { premises: base }
     const auto = autoResolvedRolePremises(repoRoot, operationKey, deps.runtimeServerActions)
@@ -258,7 +555,7 @@ export function resolveHostRolePremises(
       premiseKind: auto.kind,
       bound: auto.premises.length,
     })
-    return { premises: [...base, ...auto.premises] }
+    return finalizeFallback([...base, ...auto.premises])
   }
   if (!handlerRef || !siblingRef)
     return oracle === undefined || oracle === RBAC_ORACLE ? autoResolve() : { premises: base }
@@ -301,11 +598,11 @@ export function resolveHostRolePremises(
     base.push({ ...res.premise, operationKey } as IntraTenantRolePremise)
   else if (
     !routerSiblingGuard &&
-    (oracle === undefined || RBAC_FALLBACK_ORACLES.has(oracle)) &&
+    isRbacOracle &&
     (!READ_OPERATION_RE.test(operationKey) ||
       (sibling !== null && !siblingBindable) ||
       (!res.attested && res.reason === 'handler_not_weaker'))
   )
-    return autoResolve() // cited refs bound nothing: the operation's own verified premise (kernel re-validates it)
-  return { premises: base, ...(routerSiblingGuard ? { routerSiblingGuard } : {}) }
+    return autoResolve() // cited refs bound nothing: own verified premise, else CAM guard anchor or live denial ledger
+  return finalizeFallback(base, routerSiblingGuard)
 }

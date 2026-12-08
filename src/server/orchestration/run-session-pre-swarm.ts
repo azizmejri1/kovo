@@ -7,8 +7,8 @@
  *   2. `session.entityFactory.learnFromVault(vault)` + `autorize.ledger.tenant_headers_hydrated` telemetry;
  *   3. `executeAutorizeReplay` over `CapturedWireVault` with REQUIRED `personas` + `allowedOrigins`
  *      (`assertNoCrossTenantSelfGrant` always active);
- *   4. `confirmAutorizeAnomalies` backed by `session.entityFactory` (Mode 1 first, Mode 2 fallback ONLY when
- *      no create recipe exists) -> untouched `evaluateMatrixTenancyCorroboration` kernel.
+ *   4. `verifyPlane1Anomalies` (`run-session-plane1-verify.ts`): every anomaly is host-adjudicated through the ONE
+ *      shared `adjudicateTranscriptWithChoreography` path (auto-choreographed controls -> untouched kernel).
  *
  * Replay and confirmation run in bounded-parallel lanes (`resolveAutorizePoolConcurrency`). `runSessionPreSwarmStage`
  * publishes every unconfirmed dossier, as it settles, as a Tier-0 `autorize/*` unit onto the run's swarm unit stream
@@ -26,20 +26,14 @@
  * mount answering 200 + an auth error can never start a re-login storm. Every unconfirmed anomaly (including the ones
  * a deadline-cut confirmation never reached) is streamed as a dossier and reported as a differential lead.
  */
-import {
-  confirmAutorizeAnomalies,
-  type AutorizeAnomalyDossier,
-  type ConfirmAutorizeAnomaliesResult,
-} from '../engine/autorize-confirm.ts'
+import type { AutorizeAnomalyDossier } from '../engine/autorize-dossier.ts'
 import {
   autorizeDifferentialLeads,
   planAutorizeWorkUnits,
   unreachedAnomalyDossiers,
 } from '../engine/autorize-handoff.ts'
 import { executeAutorizeReplay, type AutorizeReplayTransport } from '../engine/autorize-replay.ts'
-import { stripNamedSecrets } from '../engine/exchange-custody-helpers.ts'
-import { sendThroughHostBreaker } from '../engine/host-timeout-breaker.ts'
-import { normalizeHttpMethod } from '../engine/live-bootstrap.ts'
+import { persistConfirmedScriptProofFinding } from '../engine/script-proof-finding.ts'
 import type {
   MatrixSweepConfirmResult,
   MatrixSweepResult,
@@ -68,115 +62,23 @@ import {
   resolvePreSwarmStageDeadlines,
   resolvePreSwarmWallclockCeiling,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
+import { countSeamCounter } from '../core/ports/run-graph.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
 import {
-  persistMatrixTenancyFinding,
-  type MatrixTenancyCorroborationOutcome,
-} from '../verify/inline/matrix-tenancy-corroborator.ts'
+  Plane1ExchangeCapture,
+  verifyPlane1Anomalies,
+  type VerifyPlane1AnomaliesResult,
+} from './run-session-plane1-verify.ts'
 import type { RunSession } from './run-session.ts'
+import {
+  autorizeSessionTransport,
+  sessionEventSink,
+  type SessionStageEvent,
+} from './run-session-stage-transport.ts'
 
-interface SessionTransportOptions {
-  /** The stage's (or seed sweep's) child deadline signal: every broker call aborts with it. */
-  readonly signal: AbortSignal
-  /** Seed probes never trigger a persona re-login on an auth-shaped reply. */
-  readonly disableAutoReauth?: boolean
-  readonly onRequest?: () => void
-}
+type StageEvent = SessionStageEvent
 
-function autorizeSessionTransport(
-  session: RunSession,
-  executed: RecordedRequestExchange[],
-  opts: SessionTransportOptions,
-): AutorizeReplayTransport {
-  const { graph, run, assignment, grant, secrets, metrics } = session
-  const { signal, onRequest } = opts
-  const breaker = graph.originBudgetBreaker
-  const hooks = {
-    aborted: () => signal.aborted,
-    emitQuarantined: (msg: string, detail: Record<string, string | number>) => {
-      try {
-        graph.storage.event(run.id, 'host.quarantined', msg, {
-          assignmentId: assignment.id,
-          ...detail,
-        })
-      } catch {
-        /* ignore if closed */
-      }
-    },
-  }
-  return async req => {
-    onRequest?.()
-    try {
-      const res = await sendThroughHostBreaker(breaker, req.origin, hooks, () =>
-        graph.broker.executeHttp(
-          {
-            origin: req.origin,
-            method: normalizeHttpMethod(req.method),
-            pathAndQuery: req.pathAndQuery,
-            headers: req.headers,
-            ...(req.body !== undefined ? { body: req.body } : {}),
-            ...(req.persona ? { persona: req.persona } : {}),
-            ...(req.csrfBind ? { csrfBind: true } : {}),
-            ...(opts.disableAutoReauth ? { disableAutoReauth: true } : {}),
-            assignmentId: assignment.id,
-            timeoutMs: breaker.requestTimeoutMs,
-            secrets,
-          },
-          grant,
-          signal,
-        ),
-      )
-      metrics.probesSent += 1
-      const saved = graph.exchangeRecorder.record({
-        assignmentId: assignment.id,
-        exchange: res,
-        secrets,
-        requestedPersona: req.persona,
-      })
-      graph.storage.noteEndpointProbe({
-        runId: run.id,
-        scopeRevision: run.scopeRevision,
-        origin: res.origin,
-        method: res.method,
-        pathAndQuery: res.pathAndQuery,
-        testedClass: 'autorize_pre_swarm',
-        source: 'surface_probe',
-        status: res.status,
-      })
-      executed.push({
-        exchangeId: saved.id,
-        origin: res.origin,
-        method: res.method,
-        pathAndQuery: res.pathAndQuery,
-        status: res.status,
-        timestampMs: Date.now(),
-        ...(req.persona ? { persona: req.persona } : {}),
-      })
-      return {
-        status: res.status,
-        responseHeaders: res.respHeaders ?? {},
-        responseBody: stripNamedSecrets(res.body ?? '', secrets),
-        hostExchangeId: saved.id,
-      }
-    } catch {
-      return null
-    }
-  }
-}
-
-type StageEvent = (kind: string, message: string, detail: Record<string, unknown>) => void
-
-/** The session's secret-free run-event sink (stamped with the assignment; a closed store is ignored). */
-export function sessionEventSink(session: RunSession): StageEvent {
-  const { graph, run, assignment } = session
-  return (kind, message, detail) => {
-    try {
-      graph.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail })
-    } catch {
-      /* ignore if closed */
-    }
-  }
-}
+export { sessionEventSink }
 
 /**
  * Agentic pre-swarm slot stop: pre-investigator request ceiling (`withPrepassRequestCeiling`) over the
@@ -259,7 +161,7 @@ export function emptyPreSwarmSweep(sweepId: string): MatrixSweepResult {
   }
 }
 
-function toPreSwarmConfirm(res: ConfirmAutorizeAnomaliesResult | null): MatrixSweepConfirmResult {
+function toPreSwarmConfirm(res: VerifyPlane1AnomaliesResult | null): MatrixSweepConfirmResult {
   if (!res) return emptyPreSwarmConfirm()
   return {
     confirmed: res.confirmed,
@@ -269,7 +171,6 @@ function toPreSwarmConfirm(res: ConfirmAutorizeAnomaliesResult | null): MatrixSw
     rejected: res.rejected,
     rejectedReasons: res.rejectedReasons,
     elapsedMs: res.elapsedMs,
-    ...(res.helperFaults ? { helperFaults: res.helperFaults } : {}),
   }
 }
 
@@ -399,9 +300,8 @@ async function runPreSwarmStageBody(
   signals: { readonly stage: AbortSignal; readonly seed: AbortSignal },
 ): Promise<RunSessionPreSwarmResult> {
   const { graph, run, assignment, secrets, findingSink } = session
-  const { storage } = graph
   const signal = signals.stage
-  const confirmed: { outcome: MatrixTenancyCorroborationOutcome; findingId: string | null }[] = []
+  const confirmed: PreSwarmConfirmed[] = []
   const handoff = (sweep: MatrixSweepResult | null): Option7PreSwarmHandoff => ({
     matrixSweep: sweep,
     confirmed,
@@ -417,19 +317,10 @@ async function runPreSwarmStageBody(
   const stageStop = (): string | null =>
     runStop() ?? (signal.aborted ? PRE_SWARM_STAGE_DEADLINE_STOP_REASON : null)
   const onEvent = sessionEventSink(session)
-  const onConfirmed = (outcome: MatrixTenancyCorroborationOutcome) => {
-    const persisted = persistMatrixTenancyFinding({
-      storage,
-      run,
-      assignment,
-      outcome,
-      secrets,
-      sink: findingSink,
-    })
-    const entry = { outcome, findingId: persisted?.findingId ?? null }
+  const onConfirmed = (outcome: PreSwarmConfirmed['outcome'], findingId: string) => {
+    const entry: PreSwarmConfirmed = { outcome, findingId }
     confirmed.push(entry)
     opts.onConfirmed?.(entry)
-    return persisted
   }
 
   const budget = opts.reserveForInvestigator
@@ -440,7 +331,8 @@ async function runPreSwarmStageBody(
   const slotStop = extraStop ? (): string | null => budgetStop() ?? extraStop() : budgetStop
   let laneRequests = 0
   const onRequest = () => void (laneRequests += 1)
-  const transport = autorizeSessionTransport(session, executed, { signal, onRequest })
+  const capture = new Plane1ExchangeCapture()
+  const transport = capture.wrap(autorizeSessionTransport(session, executed, { signal, onRequest }))
   const seedTransport = autorizeSessionTransport(session, executed, {
     signal: signals.seed,
     disableAutoReauth: true,
@@ -481,6 +373,40 @@ async function runPreSwarmStageBody(
   session.entityFactory.learnFromVault({
     listTemplates: () => vault.listTemplates(),
   })
+  // Seed Plane-1 capture (so vault `ids.owner` resolves into the transcript) and the live role-denial ledger.
+  for (const frame of vault.listReplayable()) {
+    if (!frame.hostExchangeId || frame.responseBodyTruncated) continue
+    capture.seed({
+      exchangeId: frame.hostExchangeId,
+      origin: frame.origin,
+      method: frame.method.toUpperCase(),
+      pathAndQuery: frame.pathAndQuery,
+      ...(frame.persona && frame.persona !== 'anon' ? { persona: frame.persona } : {}),
+      requestHeaders: { ...frame.requestHeaders },
+      ...(frame.rawRequestBody !== null ? { requestBody: frame.rawRequestBody } : {}),
+      status: frame.status,
+      responseHeaders: { ...frame.responseHeaders },
+      responseBody: frame.rawResponseBody ?? '',
+      timestampMs: Date.now(),
+    })
+    const pRec = session.personas.get(frame.persona)
+    const tenant =
+      pRec?.tenantRef ?? session.personaLedger.personaIdentity(frame.persona)?.tenant ?? null
+    if (!tenant) continue
+    session.liveRoleDenialLedger.recordExchange({
+      exchangeId: frame.hostExchangeId,
+      origin: frame.origin,
+      method: frame.method,
+      pathAndQuery: frame.pathAndQuery,
+      status: frame.status,
+      credKey: frame.persona,
+      tenant,
+      requestHeaders: frame.requestHeaders,
+      requestBody: frame.rawRequestBody,
+      responseHeaders: frame.responseHeaders,
+      responseBody: frame.rawResponseBody,
+    })
+  }
 
   const replay =
     vault.listReplayable().length > 0
@@ -493,26 +419,46 @@ async function runPreSwarmStageBody(
           transport,
           signal,
           shouldStop: slotStop,
+          liveRoleDenialLedger: session.liveRoleDenialLedger,
         })
       : null
 
   const autorizeConfirm =
     replay && replay.anomalies.length > 0
-      ? await confirmAutorizeAnomalies({
+      ? await verifyPlane1Anomalies({
           anomalies: replay.anomalies,
-          vault,
-          principals: session.principals,
+          capture,
           transport,
-          entityFactory: session.entityFactory,
+          personas: session.personas,
           hostRolePremises: session.hostRolePremises,
-          canaryRunId: graph.canaryRegistry.runId,
+          entityFactory: session.entityFactory,
+          liveRoleDenialLedger: session.liveRoleDenialLedger,
+          // Dynamic RBAC premise evaluations land in the authoritative session trace snapshot (not only events).
+          onCounter: counter => void countSeamCounter(graph.trace, counter),
+          credentialProvenance: graph.credentialProvenance,
+          custodyLease: graph.tenantCustodyLease,
           signal,
           shouldStop: stageStop,
-          onEvent,
+          persist: (out, hostSteps, vulnClassHint) =>
+            persistConfirmedScriptProofFinding({
+              host: graph,
+              run,
+              assignment,
+              script: null,
+              adjudicatedReceiptRow: out.receiptRow!,
+              reason: out.reason,
+              approvedOrigins: session.approvedOrigins,
+              secrets,
+              sink: findingSink,
+              hostSteps,
+              vulnClassHint,
+            }),
           onConfirmed,
+          onEvent,
           ...(onDossier ? { onDossier } : {}),
         })
       : null
+  capture.dispose()
 
   // 100% of unconfirmed anomalies survive: the ones confirmation never reached stream as dossiers too.
   const unreached = unreachedAnomalyDossiers(
@@ -570,7 +516,7 @@ async function runPreSwarmStageBody(
         confirmedCount: confirm.confirmed.length,
         dossiers: session.autorizeDossiers.length,
         fixtureMintsOk: factoryCounters['fixture.mints_ok'],
-        setupWriteExchanges: autorizeConfirm?.setupWriteExchanges ?? 0,
+        choreographedExchanges: autorizeConfirm?.choreographedExchanges ?? 0,
         framesSkippedSelfGrant: replay?.framesSkippedSelfGrant ?? 0,
       },
     },
@@ -601,6 +547,7 @@ async function runPreSwarmStageBody(
     dossiers: session.autorizeDossiers.length,
     rejected: confirm.rejected,
     setupWriteExchanges: autorizeConfirm?.setupWriteExchanges ?? 0,
+    choreographedExchanges: autorizeConfirm?.choreographedExchanges ?? 0,
     fixtureMintsOk: factoryCounters['fixture.mints_ok'],
     fixtureRecipesLearned: factoryCounters['fixture.recipes_learned'],
     fixtureParseBodyTruncated: factoryCounters['fixture.parse_body_truncated'],
@@ -625,9 +572,10 @@ async function runPreSwarmStageBody(
       confirmRejected: confirm.rejected,
       confirmed: confirm.confirmed.length,
       rejectedReasons: countReasons(confirm.rejectedReasons),
-      helperFaults: confirm.helperFaults?.length ?? 0,
       remainingLeads: leadsProduced.length,
       autorizeDossiers: session.autorizeDossiers.length,
+      liveDenialPairs: session.liveRoleDenialLedger.pairsRecorded,
+      dynamicPremisesEvaluated: autorizeConfirm?.dynamicPremisesEvaluated ?? 0,
     },
   )
   return { sweep: result, confirm, telemetry, handoff: handoff(result) }

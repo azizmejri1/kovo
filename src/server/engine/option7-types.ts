@@ -12,9 +12,8 @@ import type {
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import type { HostFactLog } from '../host-fact-log.ts'
 import type { NamedSecret } from '../redact.ts'
-import type { MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
-import type { AutorizeAnomalyDossier } from './autorize-confirm.ts'
+import type { AutorizeAnomalyDossier } from './autorize-dossier.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type {
   AssetFrontierStoreOptions,
@@ -30,7 +29,6 @@ import type { NegativeKnowledgeCache } from './negative-knowledge.ts'
 import type { Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
-import type { HelperFaultEvent } from './proposer-sandbox.ts'
 import type { ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
 import type { GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import type { RepoBashExecutor } from './repo-bash.ts'
@@ -163,15 +161,30 @@ export interface MatrixSweepResult {
   readonly stopReason?: string
 }
 
+/**
+ * One kernel-confirmed Plane-1 outcome (host-adjudicated through `adjudicateTranscriptWithChoreography` and persisted):
+ * the secret-free attribution the engine ingests (`ingestPreSwarmConfirmed`).
+ */
+export interface PreSwarmConfirmedOutcome {
+  readonly oracleId: string
+  readonly vulnClass: string
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+  readonly title: string
+  readonly reason: string
+  readonly operationKey: string | null
+  readonly exchangeIds: readonly string[]
+}
+
 export interface MatrixSweepConfirmResult {
-  readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]
+  readonly confirmed: readonly PreSwarmConfirmedOutcome[]
   readonly findingIds: readonly string[]
   readonly remainingLeads: readonly ExecutableLeadInput[]
   readonly attempted: number
   readonly rejected: number
   readonly rejectedReasons: readonly string[]
   readonly elapsedMs: number
-  readonly helperFaults?: readonly HelperFaultEvent[]
 }
 
 export interface MatrixSweepTelemetry {
@@ -192,7 +205,7 @@ export interface MatrixSweepTelemetry {
 export interface Option7PreSwarmHandoff {
   readonly matrixSweep: MatrixSweepResult | null
   readonly confirmed: readonly {
-    readonly outcome: MatrixTenancyCorroborationOutcome
+    readonly outcome: PreSwarmConfirmedOutcome
     readonly findingId: string | null
   }[]
   readonly autorizeDossiers: readonly AutorizeAnomalyDossier[]
@@ -200,7 +213,7 @@ export interface Option7PreSwarmHandoff {
 
 /** One kernel-confirmed (already persisted) pre-swarm outcome. */
 export interface PreSwarmConfirmed {
-  readonly outcome: MatrixTenancyCorroborationOutcome
+  readonly outcome: PreSwarmConfirmedOutcome
   readonly findingId: string | null
 }
 

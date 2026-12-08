@@ -183,7 +183,6 @@
     "src/server/verify/inline/exec-verify.ts": 1,
     "src/server/verify/inline/live-tenancy-baseline-helpers.ts": 1,
     "src/server/verify/inline/live-tenancy-verifier.ts": 5,
-    "src/server/verify/inline/matrix-tenancy-corroborator.ts": 1,
     "src/server/verify/inline/verify-auto-choreograph.ts": 2,
     "src/server/verify/rpc/verify-rpc.ts": 7
   },

@@ -19,13 +19,13 @@ import { createKernel, type BoundKernel, type HostCanaryMintRecord, type IntraTe
 import type { ImpactStep } from '../../oracle-invariants.ts'
 import type { ProofReceipt } from '../../proof-receipt.ts'
 import { resolveHypothesisClass } from '../../protocol/hypothesis-registry.ts'
-import { decodeProtocolRequest, decodeProtocolResponse, type ProtocolTransport } from '../../protocol/operation-ir.ts'
+import { decodeProtocolRequest, type ProtocolTransport } from '../../protocol/operation-ir.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { TerminalOraclePolicyContext, TerminalOracleResult } from '../../terminal-oracle-registry.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import {
   evaluateLiveTenancyOrRbac, selectSecondaryTenancyOracle,
-  type LiveTenancyOracleId, type LiveTenancyVerifyMode,
+  type DynamicPremiseEvalHook, type LiveDynamicDenialWitness, type LiveTenancyOracleId, type LiveTenancyVerifyMode,
 } from '../inline/live-tenancy-verifier.ts'
 import { browserExecCustodyRequest, custodyLabel, dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
 import {
@@ -96,6 +96,8 @@ export interface AdjudicateTranscriptInput {
   /** C11: plan-scoped mint ledger forwarded cleanly to the tenancy/v11 adjudicator with zero run-wide shadowing. */
   readonly scopedMintLedger?: readonly HostCanaryMintRecord[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly liveDenialWitnesses?: readonly LiveDynamicDenialWitness[]
+  readonly onDynamicPremiseEvaluated?: DynamicPremiseEvalHook
   readonly credentialProvenance?: CredentialProvenanceStore | null
   readonly policyContext?: TerminalOraclePolicyContext
   readonly kernel?: BoundKernel; /** Host-recorded origin per exchangeId from the SAME capture as `hostTranscript` (signed entries carry none) — fills receipt `target.origin`. */ readonly exchangeOrigins?: ReadonlyMap<string, string>
@@ -288,9 +290,15 @@ export function buildRecordedExchangesFromFactLog(
     const persona = resolved?.effectivePersona ?? fact.actor ?? undefined
     const reqJson = parseJsonSafe(fact.rawRequestBody)
     const respJson = parseJsonSafe(fact.rawResponseBody) ?? extractNextActionFlightData(fact.responseHeaders, fact.rawResponseBody, fact.origin)
+    const reqHeaders = { ...fact.requestHeaders }
+    if (fact.method.toUpperCase() === 'GET' && fact.arm === 'control') {
+      for (const k of Object.keys(reqHeaders)) {
+        if (k.toLowerCase() === 'next-action') delete reqHeaders[k]
+      }
+    }
     out.push({
       exchangeId: fact.exchangeId, origin: hostOriginOf(fact, exchangeOrigins), method: fact.method, pathAndQuery: fact.pathAndQuery,
-      ...(persona ? { persona } : {}), status: fact.status ?? 0, requestHeaders: { ...fact.requestHeaders },
+      ...(persona ? { persona } : {}), status: fact.status ?? 0, requestHeaders: reqHeaders,
       ...(fact.rawRequestBody !== null ? { requestBody: fact.rawRequestBody } : {}), ...(reqJson !== undefined ? { requestJson: reqJson } : {}),
       responseHeaders: { ...fact.responseHeaders }, ...(fact.rawResponseBody !== null ? { responseBody: fact.rawResponseBody } : {}),
       ...(respJson !== undefined ? { responseJson: respJson } : {}), timestampMs: fact.timestampMs ?? fact.startedAt ?? fact.seq,
@@ -487,7 +495,11 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
       ...(input.controlExchangeId ? { controlExchangeId: input.controlExchangeId } : {}),
       ...(input.onSecondaryFkScanTruncated ? { onSecondaryFkScanTruncated: input.onSecondaryFkScanTruncated } : {}),
       ...(input.onSecondaryFkScanTruncated ? { onRscFlightTruncated: input.onSecondaryFkScanTruncated } : {}),
-      ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}), ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}), ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
+      ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}),
+      ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}),
+      ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
+      ...(input.liveDenialWitnesses ? { liveDenialWitnesses: input.liveDenialWitnesses } : {}),
+      ...(input.onDynamicPremiseEvaluated ? { onDynamicPremiseEvaluated: input.onDynamicPremiseEvaluated } : {}),
     })
     const tenancyMode = typeof out.evidence.mode === 'string' ? out.evidence.mode : (input.mode ?? null)
     const isWriteOrDelete = tenancyMode === 'write' || tenancyMode === 'delete' || (!tenancyMode && decodedTerm !== null && !decodedTerm.isReadOperation)
@@ -775,26 +787,4 @@ export async function executeExperimentPlan(params: {
     }
   }
   return { ...first, replayVerifiedCount: replayCount }
-}
-
-/** True when an exchange represents a semantically usable terminal for direct adjudication (supports 2xx, 3xx, and denial-differential terminals). */
-function isAdjudicableTerminalStatus(input: {
-  readonly method: string
-  readonly path: string
-  readonly headers?: Readonly<Record<string, string>>
-  readonly body?: unknown
-  readonly status: number
-  readonly responseHeaders?: Readonly<Record<string, string>>
-  readonly responseBody?: string
-  readonly responseJson?: unknown
-  readonly allowDenialDifferential?: boolean
-}): boolean {
-  if (input.status >= 300 && input.status < 400) return true
-  if (input.status >= 200 && input.status < 300) {
-    if (input.responseBody === undefined && input.responseJson === undefined) return true
-    const req = decodeProtocolRequest({ method: input.method, path: input.path, ...(input.headers ? { headers: input.headers } : {}), ...(input.body !== undefined ? { body: input.body } : {}) })
-    const res = decodeProtocolResponse(req, { status: input.status, ...(input.responseHeaders ? { headers: input.responseHeaders } : {}), ...(input.responseBody !== undefined ? { body: input.responseBody } : {}), ...(input.responseJson !== undefined ? { json: input.responseJson } : {}) })
-    return res.outcome !== 'denied' || input.allowDenialDifferential === true
-  }
-  return input.allowDenialDifferential === true && (input.status === 401 || input.status === 403 || input.status === 404)
 }

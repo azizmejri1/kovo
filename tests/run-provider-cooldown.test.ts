@@ -16,6 +16,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
@@ -282,9 +283,12 @@ test('parallel assets share the run cooldown: a stall preempts silent siblings a
     const driver = makeDriver(runId, [stalled, backup], events)
 
     // Wave 1: asset A starts; asset B starts once A's request is in flight (A is still silently waiting
-    // on the same profile, well inside its 400ms stall timer).
+    // on the same profile, well inside its 400ms stall timer). B is staggered 150ms behind A so its own
+    // stall timer would fire ~150ms after A's trip: the elapsed comparison below keeps a real margin under
+    // loaded-gate event-loop jitter instead of racing two near-simultaneous timers.
     const a = driver(req('asset_hunter_authz'))
     await stall.reached(1)
+    await delay(150)
     const b = driver(req('asset_hunter_sinks'))
     const [aActions, bActions] = await Promise.all([a, b])
     assert.equal(aActions[0]?.tool, 'complete')

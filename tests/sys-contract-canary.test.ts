@@ -121,6 +121,7 @@ import {
   ALL_VERIFY_FINDING_ORACLES,
   VERIFY_FINDING_PI_TOOL,
   VERIFY_FINDING_PROMPT_RULE,
+  type LiveVerifyFindingDeps,
 } from '../src/server/engine/tools/verify-finding.ts'
 import { PROMOTE_CAPABILITY_RPC_OP, UNIVERSAL_PROVE_OPS, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import {
@@ -1873,4 +1874,40 @@ test('Check 17: C26 W1 — every ctx.prove.* RPC op forks { captureId }; http_se
   const step = JSON.stringify((VERIFY_FINDING_PI_TOOL.parameters.properties as Record<string, unknown>).reproducer)
   for (const k of ['captureId', 'patch', 'swapEntityId']) assert.ok(step.includes(`"${k}"`), `reproducer step schema declares ${k}`)
   assert.ok(VERIFY_FINDING_PI_TOOL.description.includes('arm spec also accepts {captureId'), 'verify_finding teaches prove captureId arms')
+})
+
+type RequiredKeysOf<T> = { [K in keyof T]-?: object extends Pick<T, K> ? never : K }[keyof T]
+
+test('Check 18: C32 seam audit — typed tool errors, live verify_finding premise deps, repo-root rebind normalization', async () => {
+  const { formatToolError } = await import('../src/server/engine/option7-tools.ts')
+  const { BrokerDenied } = await import('../src/server/boundary/transport/broker-types.ts')
+  const { SyntheticWireTargetError } = await import('../src/server/protocol/wire-target.ts')
+  const ctx = {} as Parameters<typeof formatToolError>[0]
+  const summary = (err: unknown): { errorCode: string; hint: string } =>
+    JSON.parse(formatToolError(ctx, 'http_send', err)) as { errorCode: string; hint: string }
+  const fragment = summary(new BrokerDenied('HTTP wire paths must not include a #fragment.', 'url_fragment_forbidden'))
+  assert.equal(fragment.errorCode, 'url_fragment_forbidden', 'typed code, never the generic BROKER_DENIED scope hint')
+  assert.ok(fragment.hint.includes('real HTTP mount'), 'hint teaches the real mount + body')
+  for (const errorCode of ['SYNTHETIC_OPKEY_NEEDS_GQL_BODY', 'SYNTHETIC_OPKEY_MALFORMED'] as const) {
+    const out = summary(new SyntheticWireTargetError({ ok: false, errorCode, message: 'm', hint: 'h' }))
+    assert.deepEqual([out.errorCode, out.hint], [errorCode, 'h'], `${errorCode} is the structured code`)
+  }
+  // Compile-time seam pin (`satisfies LiveVerifyFindingDeps` in live-adapters): the live seam MUST forward the run's
+  // LiveRoleDenialLedger, projected CAM guard anchors and trace counter sink (optional only on the isolated deps).
+  const liveRequired: readonly RequiredKeysOf<LiveVerifyFindingDeps>[] = ['liveRoleDenialLedger', 'camGuardAnchors', 'count']
+  assert.equal(liveRequired.length, 3)
+  // A trimmed / untrimmed / relative-vs-absolute repo root share ONE live rebinder slot.
+  const { registerLiveActionRebinder, rebindLiveServerAction } = await import('../src/server/verify/inline/role-premise-projection.ts')
+  const root = mkdtempSync(join(tmpdir(), 'kovo-rebind-key-'))
+  const unregister = registerLiveActionRebinder(`  ${root}/  `, () => 1)
+  try {
+    const pairing = { actionId: 'abc123', exportName: 'doThing', pageRoute: '/p' }
+    assert.equal(rebindLiveServerAction(root, pairing), 1)
+    assert.equal(rebindLiveServerAction(` ${root} `, pairing), 1)
+    assert.equal(rebindLiveServerAction(relative(process.cwd(), root), pairing), 1)
+    assert.equal(rebindLiveServerAction('   ', pairing), 0)
+  } finally {
+    unregister()
+    rmSync(root, { recursive: true, force: true })
+  }
 })

@@ -832,3 +832,85 @@ describe('LB-E7 pool-events allowlist and remote-only liveness', () => {
     assert.ok('containersByApp' in report)
   })
 })
+
+describe('CLUSTER_UNDERUTILIZED pulse alert (4-track saturation practice)', () => {
+  const row = (name: string, o: Record<string, unknown> = {}) => ({
+    name,
+    online: true,
+    interactive: false,
+    effectiveHeadroom: 70,
+    cpuHeadroom: 80,
+    hasDocker: true,
+    activeEphemeralContainers: 0,
+    ...o,
+  })
+  const idleRows = [
+    row('local', { interactive: true, effectiveHeadroom: 5 }),
+    ...HEADLESS.map(n => row(n)),
+  ]
+  const skew = (headlessJobs: number) => ({ headlessJobs, containersByNode: {} })
+  const fire = (rows: unknown, jobs: number) => pulse.computeUnderutilizedAlert(rows, skew(jobs))
+
+  it('fires when every headless node is >= 60% free with < 6 jobs and idle Docker stacks', () => {
+    const a = fire(idleRows, 3)
+    assert.equal(a?.code, 'CLUSTER_UNDERUTILIZED')
+    assert.match(
+      a.line,
+      /^ACTION CLUSTER_UNDERUTILIZED: all headless nodes >=60% free \(3 jobs, dockerIdle=true\) — /,
+    )
+    assert.match(a.line, /next-council-gate\.mjs --json/)
+    const cpuOnly = HEADLESS.map(n => row(n, { effectiveHeadroom: null, cpuHeadroom: 60 }))
+    assert.equal(fire(cpuOnly, 0)?.code, 'CLUSTER_UNDERUTILIZED')
+    const busyDocker = HEADLESS.map(n => row(n, { activeEphemeralContainers: 2 }))
+    assert.match(fire(busyDocker, 0).line, /\(0 jobs, dockerIdle=false\)/)
+  })
+
+  it('stays silent at >= 6 jobs, any headless node < 60% free, busy Docker with jobs, or < 2 nodes', () => {
+    assert.equal(fire(idleRows, 6), null)
+    const oneHot = HEADLESS.map((n, i) => row(n, i === 0 ? { effectiveHeadroom: 59.9 } : {}))
+    assert.equal(fire(oneHot, 0), null)
+    assert.equal(
+      fire(
+        HEADLESS.map(n => row(n, { effectiveHeadroom: null, cpuHeadroom: null })),
+        0,
+      ),
+      null,
+    )
+    assert.equal(
+      fire(
+        HEADLESS.map(n => row(n, { activeEphemeralContainers: 1 })),
+        2,
+      ),
+      null,
+    )
+    assert.equal(fire([row(HEADLESS[0])], 0), null)
+    assert.equal(fire(null, 0), null)
+  })
+
+  it('reads headroom from pool-scheduler status --json and surfaces the alert in the report', () => {
+    const status = {
+      nodes: [
+        { name: 'local', online: true, interactive: true, headroom: { effectiveFreeRatio: 0.1 } },
+        ...HEADLESS.map(name => ({
+          name,
+          online: true,
+          hasDocker: true,
+          activeEphemeralContainers: 0,
+          headroom: { effectiveFreeRatio: 0.75, freeCpuRatio: 0.8 },
+        })),
+      ],
+    }
+    assert.equal(pulse.utilizationFromPoolStatus(status)[1].effectiveHeadroom, 75)
+    const report = pulse.buildClusterReport({
+      stateDir: tmp(),
+      nowMs: Date.now(),
+      env: { KOVO_POOL_LEASES_OFF: '1', KOVO_POOL_EVENTS_OFF: '1' },
+      poolStatus: status,
+    })
+    assert.ok(report.alerts.some((a: { code: string }) => a.code === 'CLUSTER_UNDERUTILIZED'))
+    assert.match(
+      pulse.renderPulseText({ cluster: report }).join('\n'),
+      /ACTION CLUSTER_UNDERUTILIZED/,
+    )
+  })
+})

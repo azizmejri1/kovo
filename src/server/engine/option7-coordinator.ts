@@ -12,7 +12,6 @@
 import { createHash } from 'node:crypto'
 import type { HostFactLog } from '../host-fact-log.ts'
 import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
-import type { MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import {
   APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
   resolveSwarmTurnWindow,
@@ -115,6 +114,7 @@ import {
   type Option7VerifyRequest,
   type Option7VerifyVerdict,
   type Option7Wave2Stats,
+  type PreSwarmConfirmedOutcome,
   type RawResponseCapture,
 } from './option7-types.ts'
 
@@ -489,7 +489,7 @@ class SwarmEngineSession implements Option7ToolContext {
           this.deps.onEvent?.(kind, `Swarm event ${kind}`, { ...detail }),
       })
       // The swarm launched synchronously at T=0: concurrent pre-swarm confirmations fan out Sibling-Sweeps live.
-      const liveIngested = new Set<MatrixTenancyCorroborationOutcome>()
+      const liveIngested = new Set<PreSwarmConfirmedOutcome>()
       const stopConfirmed = asyncPreSwarm?.subscribeConfirmed(c => {
         liveIngested.add(c.outcome)
         blackboard.recordConfirmedFinding(this.ingestPreSwarmConfirmed(c.outcome, c.findingId))
@@ -543,7 +543,7 @@ class SwarmEngineSession implements Option7ToolContext {
    * returns the blackboard finding whose Sibling-Sweep fan-out the swarm launches.
    */
   private ingestPreSwarmConfirmed(
-    outcome: MatrixTenancyCorroborationOutcome,
+    outcome: PreSwarmConfirmedOutcome,
     persistedId: string | null,
   ): SwarmConfirmedFinding {
     const findingId = persistedId ?? `mxs_${this.confirmed.length + 1}`
@@ -551,7 +551,7 @@ class SwarmEngineSession implements Option7ToolContext {
       outcome.oracleId === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary'
     this.confirmedEndpoints.record({
       findingId, origin: outcome.origin, method: outcome.method, path: outcome.path,
-      ...(outcome.verdict?.operationKey ? { operationKey: outcome.verdict.operationKey } : {}),
+      ...(outcome.operationKey ? { operationKey: outcome.operationKey } : {}),
       oracleId: outcome.oracleId, vulnClass: outcome.vulnClass, invariantKind, source: 'matrix_sweep',
     })
     if (!this.confirmed.some(f => f.findingId === findingId)) {
