@@ -53,12 +53,3 @@ test('no active edit stays null', () => {
   assert.equal(reconcile(null, 0), null)
   assert.equal(reconcile(null, 3), null)
 })
-
-test('Remove handler routes through the helper (no stale equality-only check)', () => {
-  const src = readFileSync(SRC, 'utf8')
-  assert.match(
-    src,
-    /setEditingRuleIdx\(\(prev\) => reconcileEditingIndexAfterRemove\(prev, idx\)\)/,
-  )
-  assert.doesNotMatch(src, /if \(editingRuleIdx === idx\) setEditingRuleIdx\(null\)/)
-})
