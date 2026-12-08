@@ -90,8 +90,8 @@ function decoded(s: string): string {
 function b64(b: readonly number[]): string {
   let s = ''
   for (let i = 0; i < b.length; i += 3) {
-    const n = (b[i] << 16) | ((b[i + 1] ?? 0) << 8) | (b[i + 2] ?? 0)
-    s += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + B64[n & 63]
+    const n = (b[i]! << 16) | ((b[i + 1] ?? 0) << 8) | (b[i + 2] ?? 0)
+    s += B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]! + B64[(n >> 6) & 63]! + B64[n & 63]!
   }
   return s
 }
@@ -99,7 +99,7 @@ function b64(b: readonly number[]): string {
 /** Lower-cased raw, hex, utf16le/be and offset-stable base64(url) cores of `v`. */
 function forms(v: string): string[] {
   const codes = [...v].map(ch => ch.charCodeAt(0))
-  const out = [v, codes.map(c => HEX[c >> 4] + HEX[c & 15]).join(''),
+  const out = [v, codes.map(c => HEX[c >> 4]! + HEX[c & 15]!).join(''),
     codes.map(c => String.fromCharCode(c, 0)).join(''), codes.map(c => String.fromCharCode(0, c)).join('')]
   for (let k = 0; k < 3; k++) {
     const core = b64([...new Array<number>(k).fill(0), ...codes]).slice(Math.ceil((8 * k) / 6), Math.floor((8 * (k + codes.length)) / 6))

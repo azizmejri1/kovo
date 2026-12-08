@@ -67,8 +67,8 @@ export const BUG_MUSEUM_FAULTS: readonly BugMuseumFault[] = [
   {
     id: 'graphql-opkey-collapse', bugClass: 'graphql-200-errors-typed-denial',
     file: 'src/server/protocol/operation-ir.ts',
-    find: "return key.transport === 'rest' || key.transport === 'trpc' ? `${key.method} ${key.pathTemplate}` : `${key.method} ${key.pathTemplate}#${key.opId}`",
-    replace: 'return `${key.method} ${key.pathTemplate}`',
+    find: "return serializeOperationKey(key.method, key.pathTemplate, operationKeySuffixOf(key.transport, key.opId), key.transport === 'socketio')",
+    replace: "return serializeOperationKey(key.method, key.pathTemplate, '', false)",
     expectedRows: [...GQL_ROWS, ...RPC_ROWS],
   },
   {

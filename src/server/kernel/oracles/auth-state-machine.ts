@@ -47,7 +47,10 @@ const VOLATILE_HDRS: ReadonlySet<string> = new Set(
   'date x-request-id x-correlation-id traceparent tracestate content-length idempotency-key x-csrf-token x-xsrf-token'.split(' '),
 )
 
-type Ctx = { attacker?: string; b?: FactExchange; t?: FactExchange; n?: FactExchange; r?: FactExchange; rotated?: boolean }
+type Ctx = {
+  attacker?: string; b?: FactExchange | undefined; t?: FactExchange | undefined; n?: FactExchange | undefined
+  r?: FactExchange | undefined; rotated?: boolean
+}
 
 const isRec = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v)
 const norm = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')

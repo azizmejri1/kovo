@@ -197,7 +197,7 @@ const TOP_LEVEL_CANARY_OR_PROOF_RE = /(?:^|[^A-Za-z0-9_$\]])\.(?:canary|proof)\b
 export function classifyHttpChainAssertion(program: string): HttpChainAssertionEvidence {
   const fields = new Set<string>()
   for (const match of program.matchAll(/\.steps\.[A-Za-z0-9_-]+\.([A-Za-z0-9_]+)/g)) {
-    fields.add(match[1].toLowerCase())
+    fields.add(match[1]!.toLowerCase())
   }
   const contentFields = [...fields].filter(field =>
     field !== 'status' && field !== 'statuses' && field !== 'id' && field !== 'role' && field !== 'batchcount')
@@ -223,15 +223,15 @@ function referencedJsonPaths(program: string): JsonFieldRef[] {
   const seen = new Set<string>()
   const refPattern = /\.steps\.([A-Za-z0-9_-]+)\.json((?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:"[^"]{1,64}"|\d{1,3})\])+)/g
   for (const match of program.matchAll(refPattern)) {
-    const segments = [...match[2].matchAll(/\[(?:"([^"]{1,64})"|\d{1,3})\]|\.([A-Za-z_][A-Za-z0-9_]*)/g)]
+    const segments = [...match[2]!.matchAll(/\[(?:"([^"]{1,64})"|\d{1,3})\]|\.([A-Za-z_][A-Za-z0-9_]*)/g)]
     if (segments.some(seg => seg[1] === undefined && seg[2] === undefined)) continue
-    if (/\[\d{1,3}\]/.test(match[2])) continue
+    if (/\[\d{1,3}\]/.test(match[2]!)) continue
     const path = segments.map(seg => seg[1] ?? seg[2]).filter((seg): seg is string => Boolean(seg))
     if (path.length === 0) continue
     const key = `${match[1]}|${path.join('.')}`
     if (seen.has(key)) continue
     seen.add(key)
-    out.push({ stepId: match[1], path })
+    out.push({ stepId: match[1]!, path })
     if (out.length >= 24) break
   }
   return out
@@ -251,7 +251,7 @@ function readJsonField(json: unknown, path: readonly string[]): string | null {
 function jqStringLiterals(program: string): string[] {
   const out = new Set<string>()
   for (const match of program.matchAll(/"((?:[^"\\]|\\.){8,120})"/g)) {
-    const value = match[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+    const value = match[1]!.replace(/\\"/g, '"').replace(/\\\\/g, '\\')
     if (!value || /[\r\n\0]/.test(value)) continue
     if (/^(?:application\/json|content-type|content-security-policy)$/i.test(value)) continue
     out.add(value)

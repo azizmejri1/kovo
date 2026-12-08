@@ -2,8 +2,8 @@
  * R3-05 Socket.IO / Engine.IO codec — gives Socket.IO backends (HTTP long-polling and WebSocket transports, Engine.IO
  * protocol v3 and v4) first-class operation keys instead of collapsing every exchange onto `POST /socket.io/`:
  *
- *   `socketio:EVENT /socket.io#ns:<namespace>#event:<eventName>`   (`42[/ns,][ack]["evt", ...args]`)
- *   `socketio:CONNECT /socket.io#ns:<namespace>#connect`            (`40[/ns,][{auth}]`)
+ *   `socketio:EVENT /socket.io#ns:<namespace>|event:<eventName>`   (`42[/ns,][ack]["evt", ...args]`)
+ *   `socketio:CONNECT /socket.io#ns:<namespace>|connect`            (`40[/ns,][{auth}]`)
  *   `socketio:ENGINE /socket.io#engineio:<handshake|poll|...>`       (Engine.IO-level transport traffic)
  *
  * Distinct namespaces and distinct events never share an operation key. Response classification is fail-closed:
@@ -36,7 +36,7 @@ const MAX_ACK_ID_DIGITS = 16 // kovo-cap: physical:SOCKETIO_FRAME_DOS_GUARD
 const MAX_ATTACHMENT_DIGITS = 4 // kovo-cap: physical:SOCKETIO_FRAME_DOS_GUARD
 const RECORD_SEPARATOR = '\x1e'
 const OVERFLOW_MARKER = '+overflow'
-const NAMESPACE_RE = /^\/[^,?#\s]{0,127}$/
+const NAMESPACE_RE = /^\/[^,?#|\s]{0,127}$/
 const MAX_EVENT_NAME_CHARS = 128 // kovo-cap: physical:SOCKETIO_FRAME_DOS_GUARD
 const SAFE_EVENT_RE = /^[\w.:/@$-]{1,128}$/
 const DIGIT_RE = /^\d$/
@@ -193,9 +193,9 @@ function eventToken(name: string): string | null {
 
 function socketOpId(p: SocketIoPacket): string | null {
   const ns = `ns:${p.namespace}`
-  if (p.kind !== 'EVENT') return `${ns}#${p.kind.toLowerCase()}`
+  if (p.kind !== 'EVENT') return `${ns}|${p.kind.toLowerCase()}`
   const token = eventToken(p.event!)
-  return token === null ? null : `${ns}#event:${token}`
+  return token === null ? null : `${ns}|event:${token}`
 }
 
 /** A lone record argument spreads into named args (shared `slotsFromRecord` slot bound); otherwise positional `$i` args. */
@@ -216,8 +216,8 @@ const engineOp = (opId: string, isRead = false): CodecRequestMatch =>
 
 /**
  * Decode an Engine.IO / Socket.IO request; `null` when the exchange is not Engine.IO-shaped. Empty GET polls are reads
- * (`engineio:handshake` without a `sid`, else `engineio:poll`); Socket.IO packets become `ns:<ns>#<kind>` operations
- * (`ns:<ns>#event:<name>` for EVENT / BINARY_EVENT), a multi-packet payload a position-preserving batch. Malformed or
+ * (`engineio:handshake` without a `sid`, else `engineio:poll`); Socket.IO packets become `ns:<ns>|<kind>` operations
+ * (`ns:<ns>|event:<name>` for EVENT / BINARY_EVENT), a multi-packet payload a position-preserving batch. Malformed or
  * oversized payloads fail closed as non-read `engineio:malformed` / `engineio:oversized` operations.
  */
 export function decodeSocketIoRequest(req: ProtocolRequestView): CodecRequestMatch | null {

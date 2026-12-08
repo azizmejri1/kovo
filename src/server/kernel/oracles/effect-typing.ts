@@ -26,10 +26,10 @@ export interface EffectClassification {
 
 export interface EffectClassificationInput {
   readonly json?: unknown
-  readonly body?: string | null
-  readonly status?: number | null
-  readonly method?: string | null
-  readonly route?: string | null
+  readonly body?: string | null | undefined
+  readonly status?: number | null | undefined
+  readonly method?: string | null | undefined
+  readonly route?: string | null | undefined
   readonly requestBody?: unknown
   readonly callerActorId?: string | null
   readonly callerEmail?: string | null
@@ -39,9 +39,12 @@ export interface EffectClassificationInput {
   readonly mintRecords?: Iterable<MintRecordLike | undefined>
 }
 
-export type MintRecordLike = { json?: unknown; body?: string | null; status?: number | null; method?: string | null; route?: string | null; pathAndQuery?: string | null }
+export type MintRecordLike = {
+  json?: unknown; body?: string | null | undefined; status?: number | null | undefined; method?: string | null | undefined
+  route?: string | null | undefined; pathAndQuery?: string | null | undefined
+}
 
-/* ─────────────────────────── Shared structural helpers ─────────────────────────── */
+/* --- Shared structural helpers --- */
 
 export const SENSITIVE_DATA_KEY_RE = /secret|passw|private|credential|api_?key|ssn|card|iban|balance|amount|salary|price|credit|debit|ledger|cents|vault|payout|settlement/i
 export const SESSION_TOK_RE = /^(?:token|access_?token|session_?token|id_?token|jwt|bearer_?token|auth_?token)$/i
@@ -60,7 +63,7 @@ const isPlainObj = (v: unknown): v is Record<string, unknown> => { if (v === nul
 const PROTO_KEY_RE = /^(?:__proto__|constructor|prototype)$/
 const isProtoKey = (k: string): boolean => PROTO_KEY_RE.test(k) || PROTO_KEY_RE.test(snakeKey(k))
 
-/* ─────────────────── Allowlisted grant-metadata mint detector (M2/M3 contract) ─────────────────── */
+/* --- Allowlisted grant-metadata mint detector (M2/M3 contract) --- */
 
 const MINT_STRONG_KEY_RE = /(?:^|_)(?:templates?|grants?|polic(?:y|ies)|delegations?|capabilit(?:y|ies)|inherited|auto_release|token_id|(?:grant|cap(?:ability)?|delegation|policy|template|token)_handles?)(?:_|$)/, MINT_PROSE_KEY_RE = /^(?:name|label)$/, MINT_GRANT_ATTR_RE = /^(?:scopes?|permissions?|expires|expiry|exp|ttl|expires_at)$/, MINT_WRAPPER_KEY_RE = /^(?:ok|success|status_code|http_status|count|total|total_count|page|limit|offset|has_more|cursor|next_cursor|prev_cursor)$/, MINT_ENV_META_KEY_RE = /^(?:ok|success|status|status_code|http_status|meta|pagination|total|total_count|count|page|limit|offset|has_more|cursor|next_cursor|prev_cursor|timestamp|ts|created_at|updated_at|request_id|trace_id|correlation_id)$/, AUTH_ROUTE_SEG_RE = /(?:^|\/)(?:login|logout|sessions?|oauth|auth|signin|signup|register)(?:\/|$)/
 const MINT_META_KEY_RE = /^(?:id|key|ref|uid|uuid|name|label|slug|description|kind|type|status|state|status_code|http_status|handles?|roles?|scopes?|permissions?|level|tier|tenant|org|workspace|owner|principal|subject|actor|user|expires|expiry|exp|ttl|timestamp|ts|enabled|active|ok|success|items|data|meta|payload|pagination|result|results|records|entries|total|total_count|count|page|limit|offset|has_more|cursor|next_cursor|prev_cursor)$|_(?:id|ids|at|by|slug|key)$/, MINT_DOMAIN_KEY_RE = /(?:^|_)(?:users?|members?|memberships?|accounts?|customers?|clients?|profiles?|employees?|staff|patients?|persons?|people|contacts?|admins?|owners?|identit(?:y|ies)|credentials?|secrets?|payouts?|payments?|invoices?|orders?|billing|bills?|transactions?|transfers?|charges?|refunds?|subscriptions?|wallets?|cards?|banks?|records?|documents?|docs?|files?|attachments?|messages?|notes?|comments?|tickets?|audit_logs?|audits?|logs?|events?|reports?|exports?|sessions?|tenants?|orgs?|organi[sz]ations?|workspaces?|projects?|teams?|groups?|addresses|emails?|phones?|deployments?|releases?|artifacts?|environments?|clusters?|repositor(?:y|ies)|datasets?|backups?|snapshots?|buckets?|databases?|certificates?|incidents?|issues?|contracts?|products?|shipments?|inventory)(?:_|$)/, MINT_ENVELOPE_KEY_RE = /^(?:data|payload|result|results|items|records|entries)$/, isRealRecordKey = (k: string, nk: string): boolean => PROTO_KEY_RE.test(nk) || SENSITIVE_DATA_KEY_RE.test(k) || SESSION_TOK_RE.test(k.trim()) || (MINT_DOMAIN_KEY_RE.test(nk) && !MINT_ENVELOPE_KEY_RE.test(nk))
@@ -100,7 +103,7 @@ export function isCapabilityMintReadback(rb: MintRecordLike, mints: Iterable<Min
   return pairs.length > 0 && [...mints].some(m => Boolean(m && m !== rb && isCitedMint(m)) && pairs.every(p => mintLeafPairs(m!).includes(p)))
 }
 
-/* ─────────────────── Structural terminal-effect classifier (Primitive 1) ─────────────────── */
+/* --- Structural terminal-effect classifier (Primitive 1) --- */
 
 const MAX_UNWRAP_DEPTH = 6
 const MAX_ARRAY_ITEMS = 64

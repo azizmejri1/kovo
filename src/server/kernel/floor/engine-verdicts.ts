@@ -18,9 +18,7 @@ import { isPureJobOrHandleStubChain } from '../../proof-receipt.ts'
 import type { ProofReceipt, ProofReceiptMode, ReceiptTranscript, ReceiptVerification } from '../../proof-receipt.ts'
 import { defaultTerminalOracleRegistry } from '../../terminal-oracle-registry.ts'
 
-// ---------------------------------------------------------------------------
-// Host-recorded step projection + function-level authorization impact gate
-// ---------------------------------------------------------------------------
+// --- Host-recorded step projection + function-level authorization impact gate ---
 
 /** Function-level authorization CWEs (exact, case-insensitive id match; shared-table form per R2-15). */
 const BFLA_CWE_IDS: ReadonlySet<string> = new Set(['CWE-269', 'CWE-285', 'CWE-862', 'CWE-863'])
@@ -35,7 +33,7 @@ export interface BflaImpactAssessment {
 
 function normalizedReplayPath(value: string | undefined): string {
   if (!value) return ''
-  return value.split('?')[0].split('#')[0].replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+  return value.split('?')[0]!.split('#')[0]!.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
 }
 
 /** Parse the body the host actually sent, including form/XML carriers, for shared impact oracles. */
@@ -127,8 +125,8 @@ export function assessBflaImpact(
     steps: impactStepsFromStepsOut(spec, stepsOut),
     requiredRole: spec.requiredRole ?? null,
     resourceTenant: spec.resourceTenant ?? null,
-    expectControlDenied: spec.expectControlDenied,
-    oracleEvents: spec.expectedImpactEvents,
+    ...(spec.expectControlDenied !== undefined ? { expectControlDenied: spec.expectControlDenied } : {}),
+    ...(spec.expectedImpactEvents !== undefined ? { oracleEvents: spec.expectedImpactEvents } : {}),
     targetOrigin: spec.origin,
   })
   return {
@@ -139,9 +137,7 @@ export function assessBflaImpact(
   }
 }
 
-// ---------------------------------------------------------------------------
-// CWE-first receipt classification
-// ---------------------------------------------------------------------------
+// --- CWE-first receipt classification ---
 
 /**
  * Map a replay spec onto a receipt class. Only classes whose evidence the receipt model can
@@ -242,9 +238,7 @@ export function vulnClassForImpactClass(impactClass: string | null | undefined):
   }
 }
 
-// ---------------------------------------------------------------------------
-// ProofReceipt gate
-// ---------------------------------------------------------------------------
+// --- ProofReceipt gate ---
 
 /** Receipt check attached to a gated verdict (structurally `ReplayReceiptCheck`). */
 export interface ReceiptGateCheck {
@@ -378,9 +372,7 @@ export function receiptCheckForResult<I extends ReceiptCheckInput>(
   return applyReceiptGate({ mode: input.mode, verdict: input.verdict, outcome: input.outcome, receipt: built.receipt, verification })
 }
 
-// ---------------------------------------------------------------------------
-// Typed-runner verdict builders (static AST / RCE / cache differential / auth protocol)
-// ---------------------------------------------------------------------------
+// --- Typed-runner verdict builders (static AST / RCE / cache differential / auth protocol) ---
 
 export interface TypedRunnerDecision {
   verdict: 'confirmed' | 'dismissed' | 'inconclusive'

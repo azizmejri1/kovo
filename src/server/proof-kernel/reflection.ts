@@ -5,8 +5,8 @@
  */
 
 export interface RequestCarrierInput {
-  pathAndQuery?: string | null; requestBody?: string | null
-  requestJson?: unknown; requestHeaders?: Readonly<Record<string, string>> | null
+  pathAndQuery?: string | null | undefined; requestBody?: string | null | undefined
+  requestJson?: unknown; requestHeaders?: Readonly<Record<string, string>> | null | undefined
 }
 
 export interface NormalizeCarrierOptions {

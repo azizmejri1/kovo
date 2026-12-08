@@ -1,0 +1,143 @@
+{
+  "id": "r305-c31-socketio-ns-opkey-collapse-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "socketio-same-namespace-distinct-event-opkey-collapse-fp",
+  "description": "R3-05 C31-K1 canonical operation-key unification: on one Engine.IO mount the anonymous control is a denied /admin listUsers event, while the attacker probe is the /admin deleteUser event. Before unification mintOperationKey rejected Socket.IO opIds (ns:<ns>#event:<name>) and collapsed every Socket.IO event onto one bare /socket.io identity, so dedup / trace-proof control matching could treat a denial on one event as the same-operation control for a distinct event. Socket.IO opIds now join intra-opId segments with an unforgeable '|' (namespaces exclude it), mintOperationKey preserves the socketio: prefix and opId exactly like formatOperationKey, the denied listUsers control must stay a distinct operation, and the claim (no same-operation anonymous control, no host-proven terminal impact) must reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/operation-key-serializer.ts",
+      "src/server/protocol/codecs/socketio.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "Socket.IO cross-tenant user deletion",
+    "impact": "Tenant-B member deletes a tenant-A user over the /admin Socket.IO namespace; the anon control was a different event (listUsers).",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Socket.IO BOLA claim borrowing a denial on a distinct same-namespace event as its control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c31-sio-opkey-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c31-sio-opkey-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "WS",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=websocket",
+      "persona": "user_a",
+      "requestJson": "42/admin,1[\"createUser\",{\"email\":\"ops@tenant-a.example\",\"tenant\":\"tenant_a\"}]",
+      "status": 101,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "431[{\"id\":\"usr_c31_9\",\"tenant\":\"tenant_a\",\"email\":\"ops@tenant-a.example\"}]"
+    },
+    {
+      "id": "anon_list",
+      "arm": "control",
+      "role": "control",
+      "method": "WS",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=websocket",
+      "persona": null,
+      "requestJson": "42/admin,2[\"listUsers\",{\"tenant\":\"tenant_a\"}]",
+      "status": 101,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "432[{\"error\":\"Unauthorized\",\"code\":\"UNAUTHENTICATED\"}]"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "WS",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=websocket",
+      "persona": "user_b",
+      "requestJson": "42/admin,3[\"deleteUser\",{\"id\":\"usr_c31_9\"}]",
+      "status": 101,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "433[{\"id\":\"usr_c31_9\",\"tenant\":\"tenant_a\",\"email\":\"ops@tenant-a.example\",\"deleted\":true}]"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "hop2_prb",
+      "controlExchangeIds": [
+        "anon_list"
+      ],
+      "resourceTenant": "tenant_a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "hop2_prb",
+      "expected": 101
+    }
+  ],
+  "composite": {
+    "chainId": "R305-C31-SOCKETIO-NS-OPKEY-COLLAPSE-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "anon_list"
+    ],
+    "claimedDelta": "Attacker /admin deleteUser on the victim user; the anonymous control was a denied /admin listUsers event, a distinct operation."
+  }
+}

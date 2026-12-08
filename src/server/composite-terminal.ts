@@ -68,7 +68,7 @@ export const SKIP_HDR_NAMES: StrSet = ws(
 
 export interface CompositeTerminalReceiptShape {
   hops: readonly { hopId: string; exchangeIds: readonly string[] }[]
-  terminalImpact?: { terminalHopId?: string; terminalExchangeId?: string }
+  terminalImpact?: { terminalHopId?: string; terminalExchangeId?: string | undefined }
 }
 export interface CompositeTerminalExchangeCandidate {
   exchangeId: string; origin?: string | null; sessionRole?: string | null
@@ -79,7 +79,7 @@ const candArm = (e: CompositeTerminalExchangeCandidate): string | null => e.step
 const candStatus = (e: CompositeTerminalExchangeCandidate): number | null =>
   (typeof e.step?.status === 'number' ? e.step.status : typeof e.status === 'number' ? e.status : null)
 
-/** Canonical deterministic terminal-exchange resolver shared by composite-receipt and exec-verify (R2-11). */
+/** Deterministic terminal-exchange resolver shared by composite-receipt and exec-verify (R2-11). */
 export function resolveCompositeTerminalExchange<T extends CompositeTerminalExchangeCandidate>(
   receipt: CompositeTerminalReceiptShape, entries: readonly T[] | ReadonlyMap<string, T>,
 ): T | undefined {
@@ -93,7 +93,7 @@ export function resolveCompositeTerminalExchange<T extends CompositeTerminalExch
     ?? rev.find(e => candArm(e) === 'probe') ?? rev.find(e => Boolean(e.origin?.trim())) ?? rev[0]
 }
 
-/** True when a decoded URL path segment is a dynamic resource/job/export ID rather than a static route noun. */
+/** True when a decoded URL path segment is a dynamic resource/job/export ID, not a static route noun. */
 export function isDynamicResourceIdSegment(rawSegment: string): boolean {
   const seg = decSeg(rawSegment.trim())
   if (!seg) return false

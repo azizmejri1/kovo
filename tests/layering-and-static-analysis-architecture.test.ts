@@ -650,7 +650,8 @@ describe('acyclic store graph and leaf module isolation', () => {
     // now live at `server/core/dedup/finding-fingerprint.ts` and `server/approval-pattern.ts`, and
     // the store callers at `server/storage/repos/{findings,runs}.ts`. finding-fingerprint.ts
     // depends only on the pure shared `finding-keys.ts` and the pure canonical operation-key
-    // primitive `protocol/operation-key.ts` (type-only Operation IR imports); approval-pattern.ts depends only on the
+    // primitive `protocol/operation-key.ts` (type-only Operation IR imports + the zero-import
+    // `operation-key-serializer.ts` leaf); approval-pattern.ts depends only on the
     // shared lease-eligibility primitives in `domain.ts` and the pure scope helpers in
     // `core/scope/policy.ts`. The invariant is unchanged: the leaf's full transitive runtime
     // closure is pinned to those pure modules, so it can never reach back into storage/store,
@@ -673,7 +674,11 @@ describe('acyclic store graph and leaf module isolation', () => {
     }
 
     const LEAF_ALLOWED_CLOSURE: Record<string, readonly string[]> = {
-      'server/core/dedup/finding-fingerprint.ts': ['finding-keys.ts', 'server/protocol/operation-key.ts'],
+      'server/core/dedup/finding-fingerprint.ts': [
+        'finding-keys.ts',
+        'server/protocol/operation-key-serializer.ts',
+        'server/protocol/operation-key.ts',
+      ],
       // policy.ts is a facade over its pure, leaf-only `policy-*.ts` sub-modules.
       'server/approval-pattern.ts': [
         'domain.ts',

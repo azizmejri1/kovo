@@ -1,24 +1,16 @@
 /**
  * V10-P1 Universal Operation IR — a language-agnostic decode of one HTTP / WS exchange into a canonical
  * logical operation (`OperationKey`) and a semantic outcome (`SemanticOutcome`), independent of the
- * backend stack (Node, Python, Go, Rust, Ruby) and of the transport envelope:
- *
- *   rest         `METHOD /normalized/path`
- *   graphql      `POST /graphql#gql:query:search`
- *   trpc         `GET /api/trpc/recipient.suggestions.find`   (batches: position-preserving, comma-joined procedures)
- *   next-action  `POST /settings#next-action:<actionId>`
- *   jsonrpc      `POST /rpc#jsonrpc:<method>`
- *   ws           `WS /ws#msg:<type>`
- *   socketio     `socketio:EVENT /socket.io#ns:<namespace>#event:<eventName>`   (Engine.IO v3/v4 polling + WebSocket)
- *
- * Multiplexed endpoints (`/graphql`, `/api/trpc/*`, a page receiving several Server Actions, a JSON-RPC
- * dispatcher) therefore never share negative-cache / dedup / route state across distinct operations, and
+ * backend stack and of the transport envelope (per-transport key shapes: `operation-key.ts`). Multiplexed endpoints
+ * (`/graphql`, `/api/trpc/*`, several Server Actions on one page, a JSON-RPC dispatcher) never share
+ * negative-cache / dedup / route state across distinct operations, and
  * `200 + errors[]` authorization denials decode as `denied`, never as a succeeding read or mutation.
  *
  * Defensive QA framing: outcomes are triage labels for control vs. variant differentials, never verdicts.
  * Pure, synchronous, zero I/O, zero external dependencies — importable by the confirmation kernel.
  */
 import { normalizePathTemplate } from '../core/url/path-shape.ts'
+import { OVERSIZED_OP_ID, operationKeySuffixOf, serializeOperationKey, type CanonicalOperationKey } from './operation-key-serializer.ts'
 import {
   decodeGraphqlRequest, decodeGraphqlResponse, graphqlOverlapSets, graphqlResponseHasTypedTargetDenial,
   inspectGraphqlRequestView, parseGraphqlOperationSelection, type GraphqlSlotInfo, type GraphqlSlotSelection,
@@ -51,7 +43,7 @@ export interface DecodedRequest {
   readonly transport: ProtocolTransport
   readonly opId: string
   /** Canonical serialized key ({@link formatOperationKey}); never contains the origin or concrete id values. */
-  readonly operationKey: string
+  readonly operationKey: CanonicalOperationKey
   readonly key: OperationKey
   readonly isReadOperation: boolean
   readonly isBatch?: boolean
@@ -72,18 +64,18 @@ export interface DecodedResponse {
 
 /** Raw request as investigators / brokers record it (`path` may carry a query string; `body` text or parsed JSON). */
 export interface ProtocolRequestInput {
-  readonly origin?: string
+  readonly origin?: string | undefined
   readonly method?: string
   readonly path: string
   readonly query?: Readonly<Record<string, string>>
-  readonly headers?: Readonly<Record<string, string>>
+  readonly headers?: Readonly<Record<string, string>> | undefined
   readonly body?: unknown
 }
 
 export interface ProtocolResponseInput {
   readonly status: number
-  readonly headers?: Readonly<Record<string, string>>
-  readonly body?: string
+  readonly headers?: Readonly<Record<string, string>> | undefined
+  readonly body?: string | undefined
   readonly json?: unknown
 }
 
@@ -97,7 +89,7 @@ export interface ProtocolRequestView {
   readonly hasDuplicateQueryKey?: boolean
   /** JSON-looking body over the parse bound: decoded as an explicit `#oversized_body` operation, never a silent REST fallback. */
   readonly oversizedBody?: boolean
-  readonly bodyText?: string
+  readonly bodyText?: string | undefined
   readonly bodyJson?: unknown
 }
 
@@ -124,7 +116,6 @@ export interface CodecRequestMatch {
 export type CodecResponseDecode = Omit<DecodedResponse, 'transport'>
 
 const ABSOLUTE_URL_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
-const OVERSIZED_OP_ID = 'oversized_body'
 
 function normalizeOrigin(origin: string | undefined): string {
   let o = (origin ?? '').trim().toLowerCase()
@@ -170,14 +161,9 @@ function toResponseView(res: ProtocolResponseInput): ProtocolResponseView {
   return { status: res.status, headers: lowerHeaders(res.headers), ...(typeof res.body === 'string' ? { bodyText: res.body } : {}), ...(json !== undefined ? { json } : {}) }
 }
 
-/**
- * Canonical string form (origin excluded): REST/tRPC `METHOD /path`, every multiplexed transport `METHOD /path#<opId>`,
- * Socket.IO `socketio:<PACKET KIND> /path#<opId>` (its method is a Socket.IO packet kind, never an HTTP verb).
- */
-export function formatOperationKey(key: OperationKey): string {
-  if (key.opId === OVERSIZED_OP_ID) return `${key.method} ${key.pathTemplate}#${key.opId}`
-  if (key.transport === 'socketio') return `socketio:${key.method} ${key.pathTemplate}#${key.opId}`
-  return key.transport === 'rest' || key.transport === 'trpc' ? `${key.method} ${key.pathTemplate}` : `${key.method} ${key.pathTemplate}#${key.opId}`
+/** Canonical string form (origin excluded): REST/tRPC `METHOD /path`, multiplexed `METHOD /path#<opId>`, `socketio:` prefixed. */
+export function formatOperationKey(key: OperationKey): CanonicalOperationKey {
+  return serializeOperationKey(key.method, key.pathTemplate, operationKeySuffixOf(key.transport, key.opId), key.transport === 'socketio')
 }
 
 function matchTransport(view: ProtocolRequestView): { transport: ProtocolTransport; match: CodecRequestMatch } {
@@ -328,7 +314,7 @@ export function protocolOperationsOverlapForPublicVeto(
 }
 
 /**
- * Socket.IO public-veto overlap: same mount path and at least one shared `ns:<namespace>#<kind>[:<event>]` sub-operation.
+ * Socket.IO public-veto overlap: same mount path and at least one shared `ns:<namespace>|<kind>[:<event>]` sub-operation.
  * Distinct namespaces / events never alias; an undecodable (malformed / oversized) anon payload overlaps fail-closed.
  */
 function socketIoOperationsOverlap(anonReq: DecodedRequest, probeReq: DecodedRequest): boolean {
