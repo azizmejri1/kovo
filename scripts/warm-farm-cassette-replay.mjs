@@ -36,6 +36,8 @@
  *   diffed against the manifest baseline: a Markdown delta table is printed and the structured JSON
  *   written to `--out`. `--dry-run` prints the redacted JSON plan only (no Docker, network or writes).
  *
+ * Placement: each step carries its topology home node (scripts/lib/warm-farm-topology.mjs); on a pool node every
+ * replay scan holds a renewable `warm-farm` slot lease and runs with KOVO_DOCKER_VERIFY_CONCURRENCY <= 4.
  * Exit: 0 pass, 1 regression (clean-twin FP > 0 or unknown, confirmed drop, scan failure, missing
  * replay DB; the scan's last stderr line is reported per target), 2 usage, 3 infra (warm-farm script
  * missing). Output holds counts, codes and `~`-relative
@@ -54,6 +56,8 @@ import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { mapBounded, parseFarmPlanOrigin, REPLAY_SCAN_ENV } from './lib/warm-farm-llm-replay.ts'
 import { spawnBounded, startReplayLlm } from './lib/warm-farm-llm-replay.ts'
 import { buildReport, discoverSqlite, sanitizeCode, SQLITE_NAME } from './recall-death-map.mjs'
+import { homeNodeFor, loadWarmFarmTopology } from './lib/warm-farm-topology.mjs'
+import { scanEnvPairs, withFarmNodeLease } from './lib/warm-farm-placement.mjs'
 
 export const SELF = fileURLToPath(import.meta.url)
 export const REPO_ROOT = resolve(dirname(SELF), '..')
@@ -457,7 +461,7 @@ export function buildScanArgv(step) {
     dataDir,
     '--out-dir',
     scanOutDir,
-    ...REPLAY_SCAN_ENV.flatMap(kv => ['--env', kv]),
+    ...[...REPLAY_SCAN_ENV, ...(step.envPairs ?? [])].flatMap(kv => ['--env', kv]),
   ]
 }
 
@@ -479,15 +483,17 @@ export function planReplay(opts, deps = {}) {
     )
   const { script, candidates } = resolveFarmScript(opts, env)
   const farmScript = script ?? candidates[0]
+  const [topology, envPairs] = [deps.topology ?? loadWarmFarmTopology({ env }), scanEnvPairs(env)]
   const steps = targets.map(target => {
     const scanOutDir = join(outDir, 'scans', target)
     const cassette = resolvePackCassette(opts.packDir, target, manifest.targets[target]?.files)
     const dataDir = join(outDir, 'llm', target)
-    const argv = buildScanArgv({ ...opts, farmScript, scanOutDir, dataDir, target })
+    const argv = buildScanArgv({ ...opts, farmScript, scanOutDir, dataDir, target, envPairs })
     const kind = isCleanTwin(target) ? 'clean_twin' : 'vuln'
     const runDir = join(outDir, target)
     const fallbackDb = join(scanOutDir, 'data', SQLITE_NAME)
-    return { target, kind, argv, cassette, dataDir, runDir, fallbackDb }
+    const node = homeNodeFor(topology, target)
+    return { target, kind, node, argv, cassette, dataDir, runDir, fallbackDb }
   })
   return {
     manifest,
@@ -497,10 +503,12 @@ export function planReplay(opts, deps = {}) {
     out: opts.out ?? join(outDir, 'replay-delta.json'),
     cwd: opts.kovoRepo ?? REPO_ROOT,
     concurrency: Math.min(opts.concurrency, steps.length),
+    topology,
     steps,
   }
 }
 
+const DEATH_MAP_ARGV = Object.freeze(['node', 'scripts/recall-death-map.mjs', '--runs-dir'])
 /** Secret-free, `~`-relative JSON view of a replay plan (dry-run output). */
 export function redactPlan(plan, opts) {
   const r = p => redactPath(p)
@@ -515,16 +523,11 @@ export function redactPlan(plan, opts) {
     cwd: r(plan.cwd),
     outDir: r(plan.outDir),
     out: r(plan.out),
-    deathMap: plan.steps.map(s => [
-      'node',
-      'scripts/recall-death-map.mjs',
-      '--runs-dir',
-      r(s.runDir),
-      '--json',
-    ]),
+    deathMap: plan.steps.map(s => [...DEATH_MAP_ARGV, r(s.runDir), '--json']),
     steps: plan.steps.map(s => ({
       target: s.target,
       kind: s.kind,
+      node: s.node,
       argv: s.argv.map(r),
       llm: { policy: 'replayCassettePolicy', wire: '/v1/responses SSE', cassette: r(s.cassette) },
       runDir: r(s.runDir),
@@ -736,9 +739,12 @@ export async function runReplay(opts, deps = {}) {
     )
   mkdirSync(plan.outDir, { recursive: true, mode: 0o700 })
   const exec = deps.exec ?? defaultExec
-  const results = await mapBounded(plan.steps, plan.concurrency, step =>
-    replayOne(step, plan, exec, env, deps.startReplayLlm ?? startReplayLlm),
-  )
+  const lease = { topology: plan.topology, env, waitMs: SCAN_TIMEOUT_MS, leaseOpts: deps.leaseOpts }
+  const results = await mapBounded(plan.steps, plan.concurrency, async step => {
+    const run = () => replayOne(step, plan, exec, env, deps.startReplayLlm ?? startReplayLlm)
+    const r = await withFarmNodeLease(lease, run)
+    return r.placed ? r.value : { target: step.target, failure: `slot_${r.reason}`, stderr: null }
+  })
   const llmWire = Object.fromEntries(results.filter(r => r.wire).map(r => [r.target, r.wire]))
   const failed = results.filter(r => r.failure)
   const scanFailures = Object.fromEntries(failed.map(r => [r.target, r.failure]))

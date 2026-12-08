@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# sync-warm-farm: synchronous, single-host incremental git-bundle sync of a local ref to a warm-farm
-# checkout (default kovo-worker-1:~/guardian-lab/repo). Companion to the fire-and-forget pool-wide
+# sync-warm-farm: synchronous incremental git-bundle sync of a local ref to the warm-farm checkouts
+# (`<node>:~/guardian-lab/repo`). Companion to the fire-and-forget pool-wide
 # scripts/sync-remote-main.mjs --async hook; this one blocks and reports, for `merge-stream.sh
 # --sync-warm-farm` / `merge-batch.mjs --sync-warm-farm`.
 #
+# Default --all-pool: every headless node of the warm-farm topology (scripts/lib/warm-farm-topology.mjs:
+# ~/.config/kovo/warm-farm-topology.json, else its deterministic fallback) is synced in turn, one status
+# line per node, then one `sync-warm-farm: POOL ...` summary line (exit 0 all synced, 75 when some node
+# was unreachable and none failed, 1 when any node failed). `--host <h>` (or $KOVO_WARM_FARM_HOST) syncs
+# that single node only. Per node:
 #   1. ONE `ssh -o BatchMode=yes` call reads the remote `HEAD` SHA (+ bare/non-bare).
 #   2. remote HEAD == local <ref>                     -> ALREADY_SYNCED (exit 0, 0 bytes).
 #      remote HEAD is an ancestor of local <ref>      -> incremental bundle `<remoteSha>..<ref>` (~KBs).
@@ -20,17 +25,21 @@
 # Bundles carry committed history only: no untracked files, no working-tree state, no secrets. Local
 # scratch lives under ${KOVO_TMPDIR:-~/.cache/kovo/tmp} (never /tmp) and is removed on exit.
 #
-# Usage: bash scripts/sync-warm-farm.sh [--host kovo-worker-1] [--remote-repo ~/guardian-lab/repo]
+# Usage: bash scripts/sync-warm-farm.sh [--all-pool | --host <node>] [--remote-repo ~/guardian-lab/repo]
 #                                       [--ref main] [--dry-run] [--force]
-# Env:   KOVO_WARM_FARM_HOST (default host), KOVO_REMOTE_REPO_DIR (default remote repo),
-#        KOVO_SSH_BIN (ssh binary; tests inject a local shim), KOVO_SSH_CONNECT_TIMEOUT (default 5)
-# Output: one `sync-warm-farm: <STATUS> key=value...` line on stdout.
+# Env:   KOVO_WARM_FARM_HOST (single-host mode), KOVO_REMOTE_REPO_DIR (default remote repo),
+#        KOVO_WARM_FARM_TOPOLOGY (topology file), KOVO_SSH_BIN (ssh binary; tests inject a local shim),
+#        KOVO_SSH_CONNECT_TIMEOUT (default 5)
+# Output: one `sync-warm-farm: <STATUS> key=value...` line per node on stdout (+ the POOL line in --all-pool).
 #         STATUS = ALREADY_SYNCED | SYNCED | PLAN | REMOTE_AHEAD | NON_FAST_FORWARD | UNREACHABLE | FAILED
 # Exit:  0 synced / already synced / dry-run plan, 1 sync failure / REMOTE_AHEAD / NON_FAST_FORWARD, 2 usage,
 #        75 host unreachable (ssh exit 255; callers treat it as a non-fatal warning).
 set -euo pipefail
 
-HOST="${KOVO_WARM_FARM_HOST:-kovo-worker-1}"
+HOST="${KOVO_WARM_FARM_HOST:-}"  # non-empty -> single-host mode; empty -> --all-pool (default)
+HOST_FLAG=0
+ALL_POOL_FLAG=0
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMOTE_REPO="${KOVO_REMOTE_REPO_DIR:-~/guardian-lab/repo}"
 REF="main"
 DRY_RUN=0
@@ -45,8 +54,9 @@ emit() { printf 'sync-warm-farm: %s\n' "$*"; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --host) HOST="${2:-}"; [[ $# -ge 2 ]] || die_usage "--host requires a value"; shift 2 ;;
-    --host=*) HOST="${1#--host=}"; shift ;;
+    --host) HOST="${2:-}"; HOST_FLAG=1; [[ $# -ge 2 ]] || die_usage "--host requires a value"; shift 2 ;;
+    --host=*) HOST="${1#--host=}"; HOST_FLAG=1; shift ;;
+    --all-pool) ALL_POOL_FLAG=1; shift ;;
     --remote-repo) REMOTE_REPO="${2:-}"; [[ $# -ge 2 ]] || die_usage "--remote-repo requires a value"; shift 2 ;;
     --remote-repo=*) REMOTE_REPO="${1#--remote-repo=}"; shift ;;
     --ref) REF="${2:-}"; [[ $# -ge 2 ]] || die_usage "--ref requires a value"; shift 2 ;;
@@ -58,7 +68,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$ ]] || die_usage "invalid --host '${HOST}'"
+(( HOST_FLAG == 0 || ALL_POOL_FLAG == 0 )) || die_usage "--all-pool and --host are mutually exclusive"
+ALL_POOL=0
+if (( ALL_POOL_FLAG == 1 )) || { (( HOST_FLAG == 0 )) && [[ -z "$HOST" ]]; }; then ALL_POOL=1; fi
+(( ALL_POOL == 1 )) || [[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$ ]] || die_usage "invalid --host '${HOST}'"
 # Remote path is interpolated into a remote shell command: absolute or ~/-relative, safe charset only.
 [[ "$REMOTE_REPO" =~ ^(/|~/)[A-Za-z0-9._/+-]*$ && "$REMOTE_REPO" != *..* ]] || die_usage "invalid --remote-repo '${REMOTE_REPO}' (absolute or ~/ path, [A-Za-z0-9._/+-])"
 [[ "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] && git check-ref-format --allow-onelevel "$REF" \
@@ -69,6 +82,36 @@ LOCAL_SHA="$(git rev-parse --verify --quiet "${REF}^{commit}" 2>/dev/null || tru
 [[ -n "$LOCAL_SHA" ]] || die_usage "local ref '${REF}' does not resolve to a commit"
 REF_FULL="$(git rev-parse --symbolic-full-name "$REF" 2>/dev/null || true)"
 [[ "$REF_FULL" == refs/* ]] || REF_FULL="refs/heads/${REF}"
+
+if (( ALL_POOL == 1 )); then
+  # --all-pool: re-run this script once per headless topology node (sequential, so status lines stay ordered).
+  topo_rc=0
+  NODES="$(node "${SCRIPT_DIR}/lib/warm-farm-topology.mjs" nodes 2>&1)" || topo_rc=$?
+  if (( topo_rc != 0 )) || [[ -z "${NODES//[[:space:]]/}" ]]; then
+    why="$(printf '%s' "$NODES" | tail -n1 | tr -c 'A-Za-z0-9._:/-' '_' | cut -c1-160)"
+    emit "FAILED pool reason=topology-unresolved rc=${topo_rc} detail=${why:-empty}"
+    exit 1
+  fi
+  pass=(--remote-repo "$REMOTE_REPO" --ref "$REF")
+  (( DRY_RUN == 1 )) && pass+=(--dry-run)
+  (( FORCE == 1 )) && pass+=(--force)
+  ok=0 unreachable=0 failed=0 hosts=""
+  while IFS= read -r node; do
+    [[ -n "$node" ]] || continue
+    hosts+="${hosts:+,}${node}"
+    rc=0
+    KOVO_WARM_FARM_HOST="" bash "${BASH_SOURCE[0]}" --host "$node" "${pass[@]}" </dev/null || rc=$?
+    case "$rc" in
+      0) ok=$((ok + 1)) ;;
+      "$UNREACHABLE_EXIT") unreachable=$((unreachable + 1)) ;;
+      *) failed=$((failed + 1)) ;;
+    esac
+  done <<<"$NODES"
+  emit "POOL hosts=${hosts} ok=${ok} unreachable=${unreachable} failed=${failed}"
+  (( failed == 0 )) || exit 1
+  (( unreachable == 0 )) || exit "$UNREACHABLE_EXIT"
+  exit 0
+fi
 
 # `~/x` -> "$HOME"/'x' on the remote (the remote shell expands its own $HOME).
 if [[ "$REMOTE_REPO" == "~/"* ]]; then

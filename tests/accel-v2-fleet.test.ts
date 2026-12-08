@@ -70,14 +70,14 @@ function fakePlacer(log: string[] = []) {
 const opts = (extra: Record<string, unknown> = {}) => ({ ...fleet.parseArgs([]), ...extra })
 
 describe('oss-fleet-split: partitioning + dry-run', () => {
-  it('round-robins the 8 default targets 4 + 4 across the 2 default workers', () => {
+  it('routes the 8 default targets 4 + 4 to their topology home nodes', () => {
     const lanes = fleet.partitionTargets(fleet.DEFAULT_TARGETS, fleet.DEFAULT_WORKERS)
     assert.deepEqual(
       lanes.map((l: { targets: string[] }) => l.targets.length),
       [4, 4],
     )
-    assert.deepEqual(lanes[0].targets, ['formbricks', 'twenty', 'directus', 'chatwoot'])
-    assert.deepEqual(lanes[1].targets, ['documenso', 'grafana', 'label-studio', 'xwiki'])
+    assert.deepEqual(lanes[0].targets, ['formbricks', 'documenso', 'directus', 'twenty'])
+    assert.deepEqual(lanes[1].targets, ['chatwoot', 'label-studio', 'xwiki', 'grafana'])
   })
 
   it('--dry-run CLI prints one plan scorecard (4 + 4, twins paired on the same worker) and exits 0', () => {

@@ -12,6 +12,8 @@
  *      (stage bottlenecks, S4->S5 Flash gaps, `$0` lift since the last live wave, `triggerLiveWave`),
  *      atomically writes the secret-free scorecard JSON and prints one status line:
  *      `SHADOW_SENTINEL: GREEN|REGRESSION sha=<short> ceiling=<v>/<t> cleanFp=<n> cliff=<summary>`.
+ * On a warm-farm pool node each check holds a renewable `warm-farm` slot lease on that node
+ * (scripts/lib/warm-farm-placement.mjs; no open slot -> INFRA) and runs with KOVO_DOCKER_VERIFY_CONCURRENCY <= 4.
  * `--watch` polls every `--interval-sec` seconds and does zero work while HEAD is unchanged.
  * The scorecard holds only counts, ids and short reason codes: no paths, URLs, bodies or probe strings.
  * Exit: 0 GREEN / idle / dry-run, 1 REGRESSION, 2 usage, 3 infra (upper-bound run produced no scorecard).
@@ -25,6 +27,8 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { sentinelLadderSummary } from './lib/recall-ladder-helpers.mjs'
+import { loadWarmFarmTopology } from './lib/warm-farm-topology.mjs'
+import { holdFarmNodeSlot, verifyConcurrency } from './lib/warm-farm-placement.mjs'
 
 export const SELF = fileURLToPath(import.meta.url)
 export const SCHEMA = 'kovo.shadow-warm-farm-sentinel.v1'
@@ -278,8 +282,16 @@ export async function runCheck(opts, headSha, previous, deps = {}) {
     join(deps.tmpRoot ?? resolveKovoTmpDir(process.env), 'shadow-warm-farm-'),
   )
   const env = { ...process.env, TMPDIR: dirname(scratch), KOVO_TMPDIR: dirname(scratch) }
+  env.KOVO_DOCKER_VERIFY_CONCURRENCY = String(verifyConcurrency(process.env))
   delete env.KOVO_LLM_CASSETTE_RECORD
+  let hold = null
   try {
+    const topology = deps.topology ?? loadWarmFarmTopology()
+    hold = await holdFarmNodeSlot({ topology, waitMs: UPPER_BOUND_TIMEOUT_MS, ...deps.lease })
+    if (!hold.held) {
+      log(`SHADOW_SENTINEL: INFRA sha=${headSha.slice(0, 12)} warm_farm_slot=${hold.reason}`)
+      return { exitCode: EXIT.INFRA, card: null }
+    }
     const tmpJson = join(scratch, 'upper-bound.json')
     const [ubCmd, dmCmd] = plannedCommands(opts, tmpJson)
     const ubRun = await exec(ubCmd.cmd, ubCmd.args, {
@@ -341,6 +353,7 @@ export async function runCheck(opts, headSha, previous, deps = {}) {
     log(statusLine(card))
     return { exitCode: regression ? EXIT.REGRESSION : EXIT.GREEN, card }
   } finally {
+    hold?.release()
     rmSync(scratch, { recursive: true, force: true })
   }
 }

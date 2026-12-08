@@ -2,16 +2,20 @@
 /**
  * oss-fleet-split: leased OSS warm-farm fleet runner across the remote workers (defensive QA recall funnel, $-capped).
  *
- *   node scripts/oss-fleet-split.mjs [--targets a,b,...] [--workers kovo-worker-1,kovo-worker-2]
+ *   node scripts/oss-fleet-split.mjs [--targets a,b,...] [--workers <node>,<node>]
  *     [--duration-min 30] [--budget-usd 8] [--with-twins] [--record-cassettes] [--out <json>] [--dry-run]
  *
- * 1. --dry-run prints the round-robin plan (8 targets / 2 workers -> 4 + 4); real runs place every target through
- *    scripts/pool-scheduler.mjs `flash-scan` leases (load + disk + container admission; never a raw unleased fan-out).
+ * Targets / workers default to the warm-farm topology (scripts/lib/warm-farm-topology.mjs: every pinned app,
+ * every headless node). 1. --dry-run prints the topology plan (each app on its home node: 4 + 4); real runs place
+ *    every target through scripts/lib/warm-farm-placement.mjs renewable `flash-scan` leases on its home node
+ *    (pool-scheduler load + disk + container admission; `WARM_FARM_PARALLEL_SCANS` split evenly per node, so
+ *    4 parallel scans run 2 + 2). A target whose home node is not synced spills to another synced worker.
  * 2. Syncs `main` to every worker via sync-remote-main.mjs; only synced workers are placement candidates. Idle
  *    workers below the Docker GC disk floor are pruned first (scripts/lib/docker-node-gc.mjs).
  * 3. Each target waits (FIFO) for a `flash-scan` lease, then runs on the leased worker over ssh:
  *    `$KOVO_WARM_FARM_SCRIPT (~/foundry/scripts/warm-oss-farm.sh)
- *    scan --reset --target <t> --duration-min <n> --budget-usd <n> [--twin] [--record-cassettes] --json`, then
+ *    scan --reset --target <t> --duration-min <n> --budget-usd <n> [--twin] [--record-cassettes]
+ *    --env KOVO_DOCKER_VERIFY_CONCURRENCY=<n<=4> --json`, then
  *    `scripts/kovo-why.ts --json` on its kovo.sqlite (scan's last JSON line `db`, else ~/warm-farm/<t>[-twin]/).
  *    --with-twins scans each target's clean twin right after it, on the same worker.
  * 4. Prints ONE secret-free JSON scorecard: only whitelisted counters/codes survive; raw remote output never does.
@@ -25,22 +29,23 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   DEFAULT_REMOTE_REPO_DIR,
-  leaseTtlMs,
   loadPoolConfig,
-  pickWithLeases,
   probePool,
   remotePathExpr,
 } from './pool-scheduler.mjs'
 import { shellQuote, sshExec } from './pool-scheduler.mjs'
-import { leasesDisabled, readLeaseSnapshot, releasePlacementLease } from './lib/pool-leases.mjs'
+import { leasesDisabled, readLeaseSnapshot } from './lib/pool-leases.mjs'
+import { DEFAULT_TOPOLOGY, headlessNodes, loadWarmFarmTopology } from './lib/warm-farm-topology.mjs'
+import { topologyApps } from './lib/warm-farm-topology.mjs'
+import { acquireSlot, perNodeScanSlots, planTopologyLanes } from './lib/warm-farm-placement.mjs'
+import { scanEnvPairs, startLeaseRenewal } from './lib/warm-farm-placement.mjs'
 import { gcPool } from './lib/docker-node-gc.mjs'
 import { syncRemoteMain } from './sync-remote-main.mjs'
 
 export const SCHEMA = 'kovo.oss-fleet-split/v1'
-export const DEFAULT_TARGETS = Object.freeze(
-  'formbricks,documenso,twenty,grafana,directus,label-studio,chatwoot,xwiki'.split(','),
-)
-export const DEFAULT_WORKERS = Object.freeze(['kovo-worker-1', 'kovo-worker-2'])
+/** Fallback-topology defaults; parseArgs reads the live topology file (same shape). */
+export const DEFAULT_TARGETS = Object.freeze(topologyApps(DEFAULT_TOPOLOGY))
+export const DEFAULT_WORKERS = Object.freeze(headlessNodes(DEFAULT_TOPOLOGY))
 export const DEFAULT_FARM_SCRIPT = '~/foundry/scripts/warm-oss-farm.sh'
 export const FLASH_JOB_KIND = 'flash-scan'
 /** Standalone Flash per-repo scan: generous default budget/duration, finite ceilings. */
@@ -81,11 +86,11 @@ const positive = (raw, label, max) => {
   return n
 }
 
-export function parseArgs(argv) {
+export function parseArgs(argv, { topology = loadWarmFarmTopology() } = {}) {
   const L = FLASH_SCAN_LIMITS
   const o = {
-    targets: [...DEFAULT_TARGETS],
-    workers: [...DEFAULT_WORKERS],
+    targets: topologyApps(topology),
+    workers: headlessNodes(topology),
     durationMin: L.defaultDurationMin,
   }
   Object.assign(o, {
@@ -115,17 +120,17 @@ export function parseArgs(argv) {
   return o
 }
 
-/** Round-robin: target i -> workers[i % n]. Returns one lane per worker, in worker order. */
-export function partitionTargets(targets, workers) {
-  const lanes = workers.map(worker => ({ worker, targets: [] }))
-  targets.forEach((t, i) => lanes[i % lanes.length].targets.push(t))
-  return lanes
+/** Topology lanes: each target on its home node (unpinned targets spill evenly). One lane per worker. */
+export function partitionTargets(targets, workers, topology = loadWarmFarmTopology()) {
+  return planTopologyLanes(targets, workers, topology)
 }
 
-export function buildScanScript({ farmScript, target, twin, durationMin, budgetUsd, record }) {
+export function buildScanScript(o) {
+  const { farmScript, target, twin, durationMin, budgetUsd, record, envPairs = scanEnvPairs() } = o
   const args = ['scan', '--reset', '--target', target, '--duration-min', String(durationMin)]
   args.push('--budget-usd', String(budgetUsd), ...(twin ? ['--twin'] : []))
-  args.push(...(record ? ['--record-cassettes'] : []), '--json')
+  args.push(...(record ? ['--record-cassettes'] : []))
+  args.push(...envPairs.flatMap(kv => ['--env', kv]), '--json')
   return `set -eu; F=${remotePathExpr(farmScript)}; [ -f "$F" ] || exit 3; bash "$F" ${args.map(shellQuote).join(' ')}`
 }
 
@@ -257,47 +262,54 @@ async function scanOne(worker, target, twin, opts, exec) {
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 /**
- * Production placer: every target takes a cross-process `flash-scan` placement lease (pool-scheduler pickWithLeases:
- * live load + in-flight leases + disk/container admission) on one of the given workers, FIFO, polling while the
- * workers are saturated. `gc` prunes idle low-disk workers before the fleet starts.
+ * Production placer: every target takes a renewable cross-process `flash-scan` lease (warm-farm-placement
+ * acquireSlot: per-node slot cap + pool-scheduler selectNode over live load + disk/container admission) on its
+ * home node when that node is a candidate, else on any candidate. FIFO per candidate set (a target waiting on
+ * one node never blocks another node's queue), polling while saturated. `gc` prunes idle low-disk workers first.
  */
-export function createLeasedPlacer({ env = process.env, pollMs = PLACEMENT_POLL_MS } = {}) {
-  let queue = Promise.resolve()
+export function createLeasedPlacer({
+  env = process.env,
+  pollMs = PLACEMENT_POLL_MS,
+  perNodeCap = perNodeScanSlots(DEFAULT_WORKERS.length),
+} = {}) {
+  const queues = new Map()
+  const localActive = {}
   const nodesFor = workers => {
     const pool = loadPoolConfig({ env })
     return workers.map(
       w => pool.find(n => n.name === w) ?? { name: w, host: w, local: false, interactive: false },
     )
   }
-  const pickOnce = async (workers, ttlMs) => {
-    const state = await probePool({ nodes: nodesFor(workers) })
-    return pickWithLeases(state, { job: FLASH_JOB_KIND, leasePid: process.pid, leaseTtlMs: ttlMs })
+  const reserve = async (candidates, waitMs) => {
+    const probe = () => probePool({ nodes: nodesFor(candidates) })
+    const spec = { probe, nodes: candidates, jobKind: FLASH_JOB_KIND, perNodeCap, localActive }
+    const slot = await acquireSlot({ ...spec, waitMs, pollMs })
+    if (!slot.node) return { node: null, reason: slot.reason }
+    localActive[slot.node] = (localActive[slot.node] ?? 0) + 1
+    return { ...slot, renewal: startLeaseRenewal(slot) }
   }
   return {
     async gc(workers) {
       const state = await probePool({ nodes: nodesFor(workers) })
       return gcPool(state, leasesDisabled(env) ? [] : readLeaseSnapshot().leases, { exec: sshExec })
     },
-    place({ workers, scans, waitMs }) {
-      const run = async () => {
-        const deadline = Date.now() + waitMs
-        for (;;) {
-          const { decision: d, lease } = await pickOnce(workers, leaseTtlMs(FLASH_JOB_KIND) * scans)
-          if (d.action === 'place')
-            return { node: d.node, host: d.host ?? d.node, leaseId: lease?.id ?? null }
-          if (Date.now() >= deadline) return { node: null, reason: d.reason ?? 'pool_saturated' }
-          await sleep(pollMs)
-        }
-      }
-      const slot = queue.then(run)
-      queue = slot.then(
-        () => null,
-        () => null,
+    place({ preferred, workers, waitMs }) {
+      const candidates = workers.includes(preferred) ? [preferred] : workers
+      const key = candidates.join(',')
+      const slot = (queues.get(key) ?? Promise.resolve()).then(() => reserve(candidates, waitMs))
+      queues.set(
+        key,
+        slot.then(
+          () => null,
+          () => null,
+        ),
       )
       return slot
     },
     release(slot) {
-      if (slot?.leaseId) releasePlacementLease(slot.leaseId)
+      if (!slot?.node) return
+      slot.renewal?.stop()
+      localActive[slot.node] = Math.max(0, (localActive[slot.node] ?? 1) - 1)
     },
   }
 }
@@ -316,8 +328,13 @@ export async function runFleet(opts, deps = {}) {
   const env = deps.env ?? process.env
   const farmScript = env.KOVO_WARM_FARM_SCRIPT || DEFAULT_FARM_SCRIPT
   const repoDir = env.KOVO_REMOTE_REPO_DIR || DEFAULT_REMOTE_REPO_DIR
-  const lanes = partitionTargets(opts.targets, opts.workers)
-  const scanOpts = { ...opts, farmScript, repoDir, record: opts.recordCassettes }
+  const lanes = partitionTargets(
+    opts.targets,
+    opts.workers,
+    deps.topology ?? loadWarmFarmTopology(),
+  )
+  const envPairs = scanEnvPairs(env)
+  const scanOpts = { ...opts, farmScript, repoDir, record: opts.recordCassettes, envPairs }
   const kinds = opts.withTwins ? [false, true] : [false]
   const planned = (worker, t, failure) => kinds.map(twin => blankRow(worker, t, twin, failure))
   if (opts.dryRun) {
@@ -328,20 +345,23 @@ export async function runFleet(opts, deps = {}) {
   const sync = deps.sync ?? syncOne
   const synced = await Promise.all(opts.workers.map(w => sync(w).catch(() => ({ ok: false }))))
   const ready = opts.workers.filter((_, i) => synced[i]?.ok === true)
-  const placer = deps.placer ?? createLeasedPlacer({ env })
+  const perNodeCap = perNodeScanSlots(opts.workers.length)
+  const placer = deps.placer ?? createLeasedPlacer({ env, perNodeCap })
   if (ready.length > 0) await placer.gc?.(ready)
   const preferred = new Map(lanes.flatMap(l => l.targets.map(t => [t, l.worker])))
-  const waitMs = opts.durationMin * 60_000 + SCAN_SLACK_MS
+  // Queue wait covers every slot round ahead of this target on its node (cap-many scans per round).
+  const rounds = Math.ceil(Math.max(1, ...lanes.map(l => l.targets.length)) / perNodeCap)
+  const waitMs = rounds * kinds.length * (opts.durationMin * 60_000 + SCAN_SLACK_MS)
   // A target's clean twin runs right after it, on the same leased worker, under the same lease.
   const runTarget = async t => {
     if (ready.length === 0) return planned(preferred.get(t), t, 'sync_failed')
-    const slot = await placer.place({
-      target: t,
-      preferred: preferred.get(t),
-      workers: ready,
-      scans: kinds.length,
-      waitMs,
-    })
+    let slot
+    try {
+      slot = await placer.place({ target: t, preferred: preferred.get(t), workers: ready, waitMs })
+    } catch (err) {
+      const code = String(err?.code ?? err?.name ?? 'error').replace(/[^A-Za-z0-9_]/g, '_')
+      return planned(null, t, `placement_lease_${code}`) // ledger unusable: fail this target closed
+    }
     if (!slot?.node) return planned(null, t, `placement_${slot?.reason ?? 'failed'}`)
     try {
       const rows = []
