@@ -168,12 +168,25 @@ test('replay mode resolves once at composition; Mode 2 / Mode 3 mode invariants 
   const seeded = { witnessMode: 'victim_seed', anchor: idOnly } as const
   const cross = composeTracePlan(draftOf(idOnly), seeded, NO_AUX, 'write', ps)
   assert.equal(cross.mode, 'delete', 'cross-tenant id-only write settles delete at plan time')
-  const rbac = composeTracePlan(draftOf(idOnly), { witnessMode: 'rbac_setup_free' }, NO_AUX, 'write', ps)
+  const rbac = composeTracePlan(
+    draftOf(idOnly),
+    { witnessMode: 'rbac_setup_free' },
+    NO_AUX,
+    'write',
+    ps,
+  )
   assert.equal(rbac.mode, 'write', 'setup-free RBAC keeps the write lane')
   const listing = step('org_a_owner', 'GET', '/api/docs')
   const baselineRead = { ...anchorPlan(listing), baselineId: 'doc_1', baselineIdPath: null }
   assert.throws(
-    () => composeTracePlan(draftOf(idOnly), { witnessMode: 'baseline_read', baselineRead }, NO_AUX, 'write', ps),
+    () =>
+      composeTracePlan(
+        draftOf(idOnly),
+        { witnessMode: 'baseline_read', baselineRead },
+        NO_AUX,
+        'write',
+        ps,
+      ),
     /baseline_read witness plan requires a read-mode terminal/,
   )
   const secondaryFk: SecondaryFkWriteModePlan = {
@@ -187,7 +200,14 @@ test('replay mode resolves once at composition; Mode 2 / Mode 3 mode invariants 
     requiresRscUpgrade: false,
   }
   assert.throws(
-    () => composeTracePlan(draftOf(idOnly), { witnessMode: 'secondary_fk_write', secondaryFk }, NO_AUX, 'read', ps),
+    () =>
+      composeTracePlan(
+        draftOf(idOnly),
+        { witnessMode: 'secondary_fk_write', secondaryFk },
+        NO_AUX,
+        'read',
+        ps,
+      ),
     /secondary_fk_write witness plan requires a write-mode terminal/,
   )
 })
@@ -233,7 +253,8 @@ async function startDocsApp(
       const id = parts[0] === 'api' && parts[1] === 'docs' ? parts[2] : undefined
       const doc = id ? docs.get(id) : undefined
       if (req.method === 'GET' && id && doc) {
-        if (twin === 'clean' && doc.tenant !== tenant) return reply(res, 404, { error: 'not found' })
+        if (twin === 'clean' && doc.tenant !== tenant)
+          return reply(res, 404, { error: 'not found' })
         return reply(res, 200, { id, title: doc.title })
       }
       return reply(res, 404, { error: 'not found' })
