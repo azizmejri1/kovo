@@ -167,11 +167,13 @@ async function main() {
 }
 
 const invokedDirectly =
-  process.argv[1] !== undefined && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
-if (invokedDirectly) main().catch(err => {
-  const code = /** @type {{ code?: string }} */ (err)?.code
-  process.stderr.write(
-    `[kovo-cli-bridge] fatal: ${code ?? (err instanceof Error ? err.message : String(err))}\n`,
-  )
-  process.exit(1)
-})
+  process.argv[1] !== undefined &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+if (invokedDirectly)
+  main().catch(err => {
+    const code = /** @type {{ code?: string }} */ (err)?.code
+    process.stderr.write(
+      `[kovo-cli-bridge] fatal: ${code ?? (err instanceof Error ? err.message : String(err))}\n`,
+    )
+    process.exit(1)
+  })

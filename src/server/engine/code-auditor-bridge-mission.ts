@@ -91,7 +91,10 @@ const BRIDGE_TASK_ID_HASH_HEX = 16
  */
 export function bridgeTaskId(missionId: string): string {
   if (BRIDGE_TASK_ID_RE.test(missionId)) return missionId
-  const hash = createHash('sha256').update(missionId).digest('hex').slice(0, BRIDGE_TASK_ID_HASH_HEX)
+  const hash = createHash('sha256')
+    .update(missionId)
+    .digest('hex')
+    .slice(0, BRIDGE_TASK_ID_HASH_HEX)
   const slug = missionId
     .replace(/[^A-Za-z0-9._:-]+/g, '-')
     .replace(/^-+|-+$/g, '')
