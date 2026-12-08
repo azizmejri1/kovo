@@ -10,7 +10,8 @@
  *   4. polyglot sources (Python / Go / Java / Ruby / PHP / Rust) from the SAME walk: `polyglot/backend.ts` tokens ->
  *      per-file unit / route / mount / handler facts -> `linkPolyglot` (cross-file mount chains, controller guards);
  *   5. Socket.IO event handlers (`socketio-extractor.ts`) over the same parsed TS/JS sources + import graph;
- *   6. deterministic, deduplicated `RouteGuardIRRecord[]` with `proven` / `inferred` provenance.
+ *   6. deterministic, deduplicated `RouteGuardIRRecord[]` with `proven` / `inferred` provenance; every guarded record
+ *      not already annotated gets `guardOrigins` bound through the import graph (`guard-origins.ts`).
  */
 import ts from 'typescript'
 import { MAX_SERVER_ACTION_BIND_DEPTH } from '../../run-safety-budgets.ts'
@@ -21,6 +22,7 @@ import { createPolyglotBackend, normalizePolyPath, polyglotLanguageOf } from './
 import type { PolyExtractor, PolyFileFacts, PolyHandler, PolyMount, PolyRef, PolyRoute, PolyUnit, PolyglotBackendOptions, PolyglotLanguage } from './polyglot/backend.ts'
 import { PY_GO_JAVA_EXTRACTORS } from './polyglot/py-go-java.ts'
 import { RB_PHP_RUST_EXTRACTORS } from './polyglot/rb-php-rust.ts'
+import { resolveAllGuardOrigins } from './guard-origins.ts'
 import { extractSocketIoRoutes } from './socketio-extractor.ts'
 import { extractFileFacts } from './ts-extractors.ts'
 import type { FileFacts, TrpcChain, TrpcEntry, TrpcRouterFact } from './ts-extractors.ts'
@@ -441,7 +443,8 @@ export function extractRouteGuardIR(options: ExtractRouteGuardIROptions): RouteI
     const dropped = actions.depthDropped
     truncated.push({ budget: 'importDepth', limit: MAX_SERVER_ACTION_BIND_DEPTH, dropped, reason: 'server action binding' })
   }
-  const records = [...sink.byKey.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([, r]) => r)
+  const sorted = [...sink.byKey.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([, r]) => r)
+  const records = resolveAllGuardOrigins(sorted, graph, parsed)
   return {
     records,
     filesScanned: parsed.length + polyFiles.length,
