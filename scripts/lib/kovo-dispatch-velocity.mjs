@@ -1,13 +1,14 @@
 /**
  * kovo-dispatch velocity primitives (all fail closed):
- *   1. `withSeamContractPreamble` — appends the 8-Rule Opus seam-gate checklist to `implement` briefs
+ *   1. `withSeamContractPreamble` — appends the 8-Rule Opus seam-gate checklist (rendered from the shared
+ *      `SEAM_RULES_CONTRACT`) plus the validate-locally / never-loop-merge-gates rule to `implement` briefs
  *      (idempotent via SEAM_CONTRACT_SENTINEL; omitted cleanly when it would exceed the prompt cap).
  *   2. Structured `BLOCKED_OPUS_REVIEW` findings (`extractOpusFindings` / `parseOpusFindingsText`) and the
  *      one-shot repair brief `buildOpusReviewRepairPrompt` consumed by `--auto-repair`.
- *   3. Summary-time exit-42 salvage: `isCleanWorkerCommit` + `verifySalvagedCommit` (tsc + sim-gate in a
- *      detached scratch worktree) -> `salvageSummaryHandoff`. Any doubt keeps the normal 42 handoff; a
+ *   3. Summary-time exit-42 salvage: `isCleanWorkerCommit` + `verifySalvagedCommit` (tsc + sim-gate run
+ *      CONCURRENTLY in a detached scratch worktree) -> `salvageSummaryHandoff`. Any doubt keeps the normal 42 handoff; a
  *      salvaged branch still runs EVERY normal pre-merge gate (R3-05, oxfmt, merge-batch / merge-stream).
- * No imports from the other kovo-dispatch-* modules (they import this one).
+ * No imports from the other kovo-dispatch-* modules (they import this one; helpers reuse `withScratchWorktree`).
  */
 
 import { spawnSync as nodeSpawnSync } from 'node:child_process'
@@ -23,25 +24,31 @@ import {
 import { basename, join } from 'node:path'
 import { HANDOFF_FILENAME } from '../dispatch-worker.mjs'
 import { parseHandoffRecord } from './dispatch-outcome.mjs'
+import {
+  citedSeamRuleIds,
+  renderSeamReviewerRules,
+  renderSeamWorkerRules,
+} from './seam-rules-contract.mjs'
 import { ensureKovoTmpEnv, resolveKovoTmpDir } from './kovo-tmpdir.mjs'
 
 // --- 1. seam-contract preamble ------------------------------------------------------------------
 
 export const SEAM_CONTRACT_SENTINEL = '<!-- kovo:seam-contract -->'
+/** Full merge-time gates an implement worker must NOT loop inside its own coding session. */
+const SEAM_MERGE_ONLY_GATES = Object.freeze([
+  'bash scripts/worker-gate.sh',
+  'node scripts/opus-diff-review.mjs',
+])
+/** Rendered from the ONE shared `SEAM_RULES_CONTRACT` (rule text never lives here; see seam-rules-contract.mjs). */
 export const SEAM_CONTRACT_PREAMBLE = [
   SEAM_CONTRACT_SENTINEL,
   '## Seam contract (8-Rule Opus seam gate) — satisfy it up front to avoid merge bounces',
-  '- R1 No hollow wiring: every new exported function, option, interface field, or return property needs a',
-  '  live production caller/reader in `src/` or `worker/`.',
-  '- R2 Zero keyword/wordlist heuristics: never classify authz, tenancy, privilege, roles, or sensitivity with',
-  '  hardcoded English wordlists or name-matching regexes; use AST, ORM/SQL schema declarations, or attested runtime values.',
-  '- R3 No unregistered magic caps: non-trivial scan/walk ceilings live in `src/server/core/budgets/` (or',
-  '  `run-safety-budgets.ts`) and emit truncation telemetry or fail closed cleanly.',
-  '- R4 Zero target-app vocabulary in `src/server/**`: no target-specific enum/flag/route names or doc examples.',
-  '- R5 Fail closed on errors: no silent `catch {}`, `{}` tool args, or unintended fallbacks.',
-  '- R6 No duplicate primitives: extend the shared primitive and retire dual paths.',
-  '- R7 Deterministic run-scoped disposal of per-run state (maps, sets, handles, timers).',
-  '- R8 Modified files stay <= 800 effective lines; added lines stay <= 140 chars.',
+  ...renderSeamWorkerRules(),
+  '## Validate locally, then hand off (never loop the merge gates)',
+  `- Do NOT loop the full \`${SEAM_MERGE_ONLY_GATES[0]}\` or \`${SEAM_MERGE_ONLY_GATES[1]}\` inside your coding`,
+  '  session: the merge train runs both exactly once on the merged tree.',
+  '- Validate with targeted `node --test <touched test files>` + `npx tsc --noEmit` + `bash scripts/sim-gate.sh`',
+  '  (optionally `bash scripts/worker-gate.sh --preflight` once), then commit and hand off.',
 ].join('\n')
 
 /**
@@ -161,6 +168,9 @@ export function buildOpusReviewRepairPrompt(branch, findings, { stream, rebaseNo
     if (f.edge) lines.push('Edge:', '```', f.edge, '```')
     lines.push('')
   })
+  const cited = citedSeamRuleIds(p0)
+  if (cited.length)
+    lines.push('## Cited seam rules (shared contract)', renderSeamReviewerRules({ ids: cited }), '')
   lines.push(
     '## Rules',
     '- NEVER bypass the review: no `--no-opus-review`, no blanket `Review-override` trailers, no reviewer edits.',
@@ -254,7 +264,7 @@ export function readSalvageHandoff(path) {
   return { ok: true, why: 'handoff-ok', stop: parsed.stopKind }
 }
 
-/** Salvage checks, in order, inside the detached scratch worktree. */
+/** Salvage checks, run CONCURRENTLY inside the detached scratch worktree; a failure is reported in this order. */
 export const SALVAGE_CHECKS = Object.freeze([
   Object.freeze({
     name: 'tsc',
@@ -270,19 +280,65 @@ export const SALVAGE_CHECKS = Object.freeze([
   }),
 ])
 
+/** Backstop past the slowest check's own timeout before the fork-join runner itself is killed. */
+export const CONCURRENT_CHECKS_GRACE_MS = 30 * 1000
 /**
- * Detached scratch worktree at `sha` (node_modules + worker/node_modules symlinked from `repoRoot`):
- * `tsc --noEmit` then `bash scripts/sim-gate.sh`. -> `{ ok, failed? }`; the scratch tree is always removed.
+ * Fork-join runner (one child node process): every check spawns at once, `Promise.all` awaits them, and one
+ * JSON line `[{ name, status }]` is printed. Callers stay synchronous (the job-done salvage seam is sync).
  */
-export function verifySalvagedCommit({
-  repoRoot,
-  sha,
-  env = process.env,
-  git = defaultSalvageGit,
-  spawnSync = nodeSpawnSync,
-}) {
+const CONCURRENT_CHECKS_RUNNER = `const { spawn } = require('node:child_process')
+const checks = JSON.parse(process.argv[1])
+const run = c => new Promise(done => {
+  const p = spawn(c.cmd, c.args, { stdio: 'ignore', timeout: c.timeout })
+  p.on('error', () => done({ name: c.name, status: null }))
+  p.on('close', code => done({ name: c.name, status: code }))
+})
+Promise.all(checks.map(run)).then(r => process.stdout.write(JSON.stringify(r) + '\\n'))`
+
+/**
+ * Run `checks` (`{ name, cmd, args, timeout }`) concurrently in `cwd` -> `{ ok }` or `{ ok: false, failed }`
+ * (`failed` = first failing check in `checks` order, or `runner` when the fork-join output is unreadable).
+ */
+export function runConcurrentChecks(checks, { cwd, env = process.env, spawnSync = nodeSpawnSync }) {
+  const spec = checks.map(({ name, cmd, args, timeout }) => ({ name, cmd, args, timeout }))
+  const r = spawnSync(
+    process.execPath,
+    ['--input-type=commonjs', '-e', CONCURRENT_CHECKS_RUNNER, JSON.stringify(spec)],
+    {
+      cwd,
+      env,
+      encoding: 'utf8',
+      timeout: Math.max(...spec.map(c => c.timeout)) + CONCURRENT_CHECKS_GRACE_MS,
+      maxBuffer: 1 << 20,
+    },
+  )
+  let results
+  try {
+    results = JSON.parse(
+      String(r.stdout ?? '')
+        .trim()
+        .split('\n')
+        .pop() || 'null',
+    )
+  } catch {
+    return { ok: false, failed: 'runner' } // unreadable fork-join output fails closed
+  }
+  if (!Array.isArray(results)) return { ok: false, failed: 'runner' }
+  const status = new Map(results.map(x => [x?.name, x?.status]))
+  const bad = spec.find(c => status.get(c.name) !== 0)
+  return bad ? { ok: false, failed: bad.name } : { ok: true }
+}
+
+/**
+ * Detached scratch worktree at `sha` (node_modules + worker/node_modules symlinked from `repoRoot`) ->
+ * `fn(wt, runEnv)`'s result, or `{ ok: false, failed: 'worktree-add' }`. The scratch tree is always removed.
+ */
+export function withScratchWorktree(
+  { repoRoot, sha, env = process.env, git = defaultSalvageGit, prefix = 'kovo-salvage-' },
+  fn,
+) {
   const runEnv = ensureKovoTmpEnv(env)
-  const scratch = mkdtempSync(join(resolveKovoTmpDir(runEnv), 'kovo-salvage-'))
+  const scratch = mkdtempSync(join(resolveKovoTmpDir(runEnv), prefix))
   const wt = join(scratch, 'wt')
   try {
     if (git(repoRoot, ['worktree', 'add', '--detach', '-f', wt, sha]).code !== 0)
@@ -291,23 +347,30 @@ export function verifySalvagedCommit({
       if (existsSync(join(repoRoot, rel)) && !existsSync(join(wt, rel)))
         symlinkSync(join(repoRoot, rel), join(wt, rel))
     }
-    const heap = `${runEnv.NODE_OPTIONS ?? ''} --max-old-space-size=8192`.trim()
-    for (const c of SALVAGE_CHECKS) {
-      const r = spawnSync(c.cmd, c.args, {
-        cwd: wt,
-        env: { ...runEnv, NODE_OPTIONS: heap },
-        encoding: 'utf8',
-        timeout: c.timeout,
-        maxBuffer: 64 << 20,
-      })
-      if (r.status !== 0) return { ok: false, failed: c.name }
-    }
-    return { ok: true }
+    return fn(wt, runEnv)
   } finally {
     git(repoRoot, ['worktree', 'remove', '--force', wt])
     rmSync(scratch, { recursive: true, force: true })
     git(repoRoot, ['worktree', 'prune'])
   }
+}
+
+/** Scratch worktree at `sha`: `tsc --noEmit` and `bash scripts/sim-gate.sh` concurrently -> `{ ok, failed? }`. */
+export function verifySalvagedCommit({
+  repoRoot,
+  sha,
+  env = process.env,
+  git = defaultSalvageGit,
+  spawnSync = nodeSpawnSync,
+}) {
+  return withScratchWorktree({ repoRoot, sha, env, git }, (wt, runEnv) => {
+    const heap = `${runEnv.NODE_OPTIONS ?? ''} --max-old-space-size=8192`.trim()
+    return runConcurrentChecks(SALVAGE_CHECKS, {
+      cwd: wt,
+      env: { ...runEnv, NODE_OPTIONS: heap },
+      spawnSync,
+    })
+  })
 }
 
 /**

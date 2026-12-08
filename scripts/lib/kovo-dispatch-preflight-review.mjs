@@ -3,7 +3,9 @@
  * `--enqueue-merge`). Runs from the `job-done` hook on an `implement` job that exited 0 (after the R3-05
  * kernel lane, BEFORE any merge) on the job's local worktree:
  *   1. `bash scripts/worker-gate.sh --preflight` (static / AST / size / tsc / unwired) in the worktree.
- *   2. `scripts/opus-diff-review.mjs --json` over `merge-base(main, branch)..branch` (8-Rule seam gate).
+ *      Both the gate (`KOVO_GATE_BASE_REF`) and the review diff against `preflightReviewBase(job)`: the
+ *      `--target-branch` tip when set (integration-branch streams), else `main`.
+ *   2. `scripts/opus-diff-review.mjs --json` over `merge-base(<base>, branch)..branch` (8-Rule seam gate).
  *   3. A failing preflight, or any un-overridden P0 finding / P1 R1–R6 finding, triggers at most
  *      MAX_SELF_REPAIR focused repair turns (pinned Opus dispatch-worker on the same worktree); then
  *      1–2 re-run on the new head. Still dirty -> `{ ok: false }` (the job fails closed, never merges).
@@ -23,6 +25,7 @@ import { fileURLToPath } from 'node:url'
 import { REVIEW_MODEL } from '../opus-diff-review.mjs'
 import { buildReviewerArgv, runKernelReviewChain } from './kovo-dispatch-kernel-review.mjs'
 import { ensureKovoTmpEnv, resolveKovoTmpDir } from './kovo-tmpdir.mjs'
+import { citedSeamRuleIds, renderSeamReviewerRules } from './seam-rules-contract.mjs'
 import {
   PREMERGE_NOTES_REF,
   enqueueBranch,
@@ -30,9 +33,14 @@ import {
 } from './merge-train-queue.mjs'
 import { queuePath } from './merge-train-queue.mjs'
 
+/** Default review / gate base; a `--target-branch` integration ref replaces it (`preflightReviewBase`). */
 export const PREFLIGHT_REVIEW_BASE = 'main'
 export const PREFLIGHT_REVIEW_FAILED = 'preflight-review-failed'
+/** `--target-branch --auto-merge` rows whose fail-fast preflight gate failed (never fast-merged). */
+export const PREFLIGHT_GATE_FAILED = 'preflight-gate-failed'
 export const PREFLIGHT_GATE_CMD = Object.freeze(['bash', 'scripts/worker-gate.sh', '--preflight'])
+/** Custom / hermetic preflight gate command (`bash -c`, in the worktree), like merge-batch's KOVO_MERGE_BATCH_GATE_CMD. */
+export const PREFLIGHT_GATE_CMD_ENV = 'KOVO_PREFLIGHT_GATE_CMD'
 export const REVIEW_SCRIPT_REL = 'scripts/opus-diff-review.mjs'
 /** The dispatcher checkout's reviewer (like merge-batch.mjs), not the branch's possibly-edited copy. */
 const REVIEW_SCRIPT = fileURLToPath(new URL('../opus-diff-review.mjs', import.meta.url))
@@ -44,6 +52,14 @@ export const REPAIR_P1_RULES = Object.freeze(['R1', 'R2', 'R3', 'R4', 'R5', 'R6'
 export const PREFLIGHT_GATE_TIMEOUT_SEC = 900
 /** Backstop for the review subprocess; opus-diff-review enforces its own (smaller) deadline first. */
 export const REVIEW_TIMEOUT_SEC = 600
+/**
+ * The ref a branch's preflight gate + seam review diff against: its integration branch (`reviewBase` on a job
+ * ctx, `targetBranch` on dispatch opts, `targetMerge.into` on a planned job), else `main`.
+ */
+export function preflightReviewBase(src) {
+  return src?.reviewBase || src?.targetBranch || src?.targetMerge?.into || PREFLIGHT_REVIEW_BASE
+}
+
 const NOTE_ID = {
   GIT_AUTHOR_NAME: 'kovo-preflight-review',
   GIT_AUTHOR_EMAIL: 'preflight-review@kovo.local',
@@ -55,9 +71,12 @@ const TAIL_LINES = 20
 const MAX_PROOF_CHARS = 300
 
 export const PREFLIGHT_REVIEW_USAGE = `  --preflight-review     implement jobs that exit 0 (after the R3-05 lane, before any merge): worker-gate.sh
-                         --preflight + the opus-diff-review.mjs seam review on agents/<stream>; a failure or a
+                         --preflight + the opus-diff-review.mjs seam review on agents/<stream> (diffed against
+                         --target-branch when set, else main); a failure or a
                          P0 / P1 R1-R6 finding gets ${MAX_SELF_REPAIR} focused self-repair turn, else the job fails closed.
                          A clean PASS writes a tree+base-bound ${PREMERGE_NOTES_REF} note (merge-batch.mjs).
+  (--target-branch + --auto-merge always runs worker-gate.sh --preflight against the target tip on each green
+   implement branch BEFORE it fast-merges onto the integration branch; a failure fails the row fast.)
   --enqueue-merge        Implies --preflight-review; enqueues the verified head into the rolling merge train
                          (scripts/lib/merge-train-queue.mjs) instead of merging. Not with --auto-merge / --target-branch.
 `
@@ -82,24 +101,36 @@ export function validatePremergeOpts(opts, UsageError) {
 /** Plan-level wiring (null when off). */
 export function premergePlan(opts) {
   if (!opts.preflightReview) return null
+  const base = preflightReviewBase(opts)
   return {
-    gate: PREFLIGHT_GATE_CMD.join(' '),
-    review: `node ${REVIEW_SCRIPT_REL} --base <merge-base ${PREFLIGHT_REVIEW_BASE}> --json`,
+    reviewBase: base,
+    gate: `KOVO_GATE_BASE_REF=<merge-base ${base}> ${PREFLIGHT_GATE_CMD.join(' ')}`,
+    review: `node ${REVIEW_SCRIPT_REL} --base <merge-base ${base}> --json`,
     maxSelfRepair: MAX_SELF_REPAIR,
     note: PREMERGE_NOTES_REF,
     enqueue: Boolean(opts.enqueueMerge),
   }
 }
 
-/** job-done ctx fields: `kernelReview` stays the runJobDone pre-merge seam trigger, `kernelLane` keeps R3-05. */
+/**
+ * job-done ctx fields: `kernelReview` stays the runJobDone pre-merge seam trigger, `kernelLane` keeps R3-05.
+ * An implement job that fast-merges onto `--target-branch` (`targetMerge`) without the full preflight review
+ * gets `targetPreflight` (gate-only fail-fast before `fastMergeOntoTarget`); `reviewBase` is the diff base.
+ */
 export function premergeJobCtx(job, premerge) {
   const kernelLane = Boolean(job.kernelReview)
-  const preflightReview = Boolean(premerge) && job.mode === 'implement'
+  const implement = job.mode === 'implement'
+  const preflightReview = Boolean(premerge) && implement
+  const targetPreflight = !preflightReview && implement && Boolean(job.targetMerge?.into)
   return {
-    kernelReview: kernelLane || preflightReview,
+    kernelReview: kernelLane || preflightReview || targetPreflight,
     kernelLane,
     preflightReview,
     enqueueMerge: preflightReview && Boolean(premerge.enqueue),
+    ...(targetPreflight ? { targetPreflight } : {}),
+    ...(preflightReview || targetPreflight
+      ? { reviewBase: job.targetMerge?.into || preflightReviewBase(premerge) }
+      : {}),
   }
 }
 
@@ -143,6 +174,13 @@ export function buildSelfRepairPrompt({ stream, branch, base, gate, findings }) 
         `- ${f.severity} ${f.ruleId} \`${at}\` — ${String(f.proof).slice(0, MAX_PROOF_CHARS)}`,
       )
     }
+    const cited = citedSeamRuleIds(findings)
+    if (cited.length)
+      lines.push(
+        '',
+        '## Cited seam rules (shared contract)',
+        renderSeamReviewerRules({ ids: cited }),
+      )
     lines.push(
       '',
       'A finding you judge a false positive may instead carry a commit trailer',
@@ -159,20 +197,31 @@ export function buildSelfRepairPrompt({ stream, branch, base, gate, findings }) 
   return lines.join('\n')
 }
 
+/**
+ * `bash scripts/worker-gate.sh --preflight` in `worktree` with `KOVO_GATE_BASE_REF=<base>` (so the size /
+ * contract / trailer / format checks diff against the stream's real base) -> `{ ok, tail }`. Shared by this
+ * chain and the pre-`fastMergeOntoTarget` fail-fast (kovo-dispatch-helpers.mjs).
+ */
+export function runPreflightGate({ worktree, base, env = process.env, spawnSync = nodeSpawnSync }) {
+  const custom = env[PREFLIGHT_GATE_CMD_ENV]
+  const [cmd, ...args] = custom ? ['bash', '-c', custom] : PREFLIGHT_GATE_CMD
+  const r = spawnSync(cmd, args, {
+    env: { ...ensureKovoTmpEnv(env), KOVO_GATE_BASE_REF: base },
+    encoding: 'utf8',
+    maxBuffer: 64 << 20,
+    cwd: worktree,
+    timeout: PREFLIGHT_GATE_TIMEOUT_SEC * 1000,
+  })
+  return { ok: r.status === 0, tail: tail(r) }
+}
+
 /** Default runners (all synchronous: runJobDone calls the pre-merge seam without awaiting). */
 function defaultRunners(deps) {
   const spawnSync = deps.spawnSync ?? nodeSpawnSync
   const env = ensureKovoTmpEnv(deps.env ?? process.env)
   const opts = { env, encoding: 'utf8', maxBuffer: 64 << 20 }
   return {
-    runGate: ({ worktree }) => {
-      const r = spawnSync(PREFLIGHT_GATE_CMD[0], PREFLIGHT_GATE_CMD.slice(1), {
-        ...opts,
-        cwd: worktree,
-        timeout: PREFLIGHT_GATE_TIMEOUT_SEC * 1000,
-      })
-      return { ok: r.status === 0, tail: tail(r) }
-    },
+    runGate: ({ worktree, base }) => runPreflightGate({ worktree, base, env, spawnSync }),
     runReview: ({ worktree, base, head }) => {
       const args = [REVIEW_SCRIPT, '--base', base, '--head', head, '--cwd', worktree, '--json']
       const r = spawnSync(process.execPath, args, {
@@ -248,14 +297,14 @@ function ensureWorktree(job, { repoRoot, env, spawnSync, exists }) {
   return r.status === 0
 }
 
-function resolveRange(repoRoot, branch) {
+function resolveRange(repoRoot, branch, reviewBase) {
   const head = gitIn(repoRoot, [
     'rev-parse',
     '--verify',
     '--quiet',
     `refs/heads/${branch}^{commit}`,
   ]).out
-  const base = gitIn(repoRoot, ['merge-base', PREFLIGHT_REVIEW_BASE, head || branch]).out
+  const base = gitIn(repoRoot, ['merge-base', reviewBase, head || branch]).out
   return SHA_RE.test(head) && SHA_RE.test(base) ? { head, base } : null
 }
 
@@ -275,16 +324,17 @@ export function runPreflightReviewChain(job, deps) {
   if (!ensureWorktree(job, { repoRoot, env, spawnSync, exists: deps.exists ?? existsSync }))
     return fail('worktree re-attach failed')
   const worktree = job.localWorktree
+  const reviewBase = preflightReviewBase(job)
   let repaired = 0
   for (;;) {
-    const range = resolveRange(repoRoot, job.branch)
-    if (!range) return fail(`cannot resolve ${PREFLIGHT_REVIEW_BASE}...${job.branch}`)
+    const range = resolveRange(repoRoot, job.branch, reviewBase)
+    if (!range) return fail(`cannot resolve ${reviewBase}...${job.branch}`)
     const gate = run.runGate({ worktree, ...range })
     const review = run.runReview({ worktree, ...range })
     const round = classifyRound({ gate, review })
     const what = `gate=${gate.ok ? 'PASS' : 'FAIL'} review=${review.verdict} findings=${round.findings.length}`
     say(
-      `[kovo-dispatch] PREFLIGHT_REVIEW job=${job.stream} head=${range.head.slice(0, 12)} ${what}`,
+      `[kovo-dispatch] PREFLIGHT_REVIEW job=${job.stream} base=${reviewBase} head=${range.head.slice(0, 12)} ${what}`,
     )
     if (round.clean) return finishClean(job, { ...range, review, repaired }, { ...deps, say })
     if (repaired >= MAX_SELF_REPAIR)
@@ -348,15 +398,48 @@ function finishClean(job, { head, base, review, repaired }, deps) {
 }
 
 /**
+ * `--target-branch --auto-merge` fail-fast: `worker-gate.sh --preflight` (KOVO_GATE_BASE_REF = merge-base with
+ * the integration branch) on the job worktree BEFORE landRowsOnTarget -> fastMergeOntoTarget. No repair turn:
+ * a failing row is reported, never fast-merged. -> `{ ok, detail?, reason?, head?, base? }`.
+ */
+export function runTargetPreflightGate(job, deps) {
+  const { repoRoot, env = process.env, say = () => {} } = deps
+  const spawnSync = deps.spawnSync ?? nodeSpawnSync
+  const reviewBase = preflightReviewBase(job)
+  const fail = reason => {
+    say(`[kovo-dispatch] PREFLIGHT_GATE_FAILED job=${job.stream} base=${reviewBase} ${reason}`)
+    return { ok: false, detail: PREFLIGHT_GATE_FAILED, reason }
+  }
+  if (!ensureWorktree(job, { repoRoot, env, spawnSync, exists: deps.exists ?? existsSync }))
+    return fail('worktree re-attach failed')
+  const range = resolveRange(repoRoot, job.branch, reviewBase)
+  if (!range) return fail(`cannot resolve ${reviewBase}...${job.branch}`)
+  const runGate = deps.runGate ?? (a => runPreflightGate({ ...a, env, spawnSync }))
+  const gate = runGate({ worktree: job.localWorktree, ...range })
+  if (!gate.ok)
+    return fail(`head=${range.head.slice(0, 12)} gate=FAIL\n${gate.tail || '(no output)'}`)
+  say(
+    `[kovo-dispatch] PREFLIGHT_GATE_PASS job=${job.stream} base=${reviewBase} head=${range.head.slice(0, 12)}`,
+  )
+  return { ok: true, ...range }
+}
+
+/**
  * The job-done pre-merge seam (`runJobDone` deps.runKernelReview): R3-05 kernel lane first (it may add
- * Reviewed-by commits), then the preflight review binds its note to the final head.
+ * Reviewed-by commits), then the preflight review binds its note to the final head, or (int-branch landings
+ * without the review) the gate-only `runTargetPreflightGate` fails the row fast.
  */
 export function runPreMergeChain(job, deps, chains = {}) {
   const kernelLane = job.kernelLane ?? Boolean(job.kernelReview && !job.preflightReview)
+  const next = job.preflightReview
+    ? (chains.preflight ?? runPreflightReviewChain)
+    : job.targetPreflight
+      ? (chains.targetGate ?? runTargetPreflightGate)
+      : null
   if (kernelLane) {
     const k = (chains.kernel ?? runKernelReviewChain)(job, deps)
-    if (!k.ok || !job.preflightReview) return k
+    if (!k.ok || !next) return k
   }
-  if (!job.preflightReview) return { ok: true, skipped: true }
-  return (chains.preflight ?? runPreflightReviewChain)(job, deps)
+  if (!next) return { ok: true, skipped: true }
+  return next(job, deps)
 }

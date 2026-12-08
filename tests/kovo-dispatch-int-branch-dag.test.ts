@@ -562,7 +562,10 @@ process.stdin.on('end', () => {
 
   it('--dag --target-branch --auto-merge --promote-main: wave-0 lands on the int branch, wave-1 branches from it, ONE promotion', async () => {
     const { root, repo, brief, head } = makeRepo({ linkScripts: true })
-    const env = fakeEnv(root)
+    const gateLog = join(root, 'preflight-gate.log')
+    const env = fakeEnv(root, {
+      KOVO_PREFLIGHT_GATE_CMD: `echo "$(git rev-parse --abbrev-ref HEAD) $KOVO_GATE_BASE_REF" >> '${gateLog}'`,
+    })
     const dag = writeDag(root, brief)
     const r = await dispatch(
       [
@@ -616,6 +619,18 @@ process.stdin.on('end', () => {
       'exactly one promotion merge',
     )
     assert.match(r.stderr, /PROMOTE_MAIN_DONE target=agents\/c25-int exit=0/)
+    const gated = readFileSync(gateLog, 'utf8').trim().split('\n').sort()
+    assert.deepEqual(
+      gated.map(l => l.split(' ')[0]),
+      ['agents/w0-producer', 'agents/w0-side', 'agents/w1-caller'],
+      'every landing ran the fail-fast preflight gate before fastMergeOntoTarget',
+    )
+    assert.equal(gated.find(l => l.startsWith('agents/w0-side'))?.split(' ')[1], head)
+    assert.equal(
+      gated.find(l => l.startsWith('agents/w1-caller'))?.split(' ')[1],
+      callerBase,
+      'the gate diffs against merge-base(target, branch), not main',
+    )
   })
 
   it('a transient <synthetic> exit 42 (safetyStops 0) is retried once and lands clean', async () => {

@@ -487,10 +487,14 @@ async function jobDone(fx: Mod, deps: Mod = {}) {
       merges.push([cmd, ...args]),
       { status: 0, stdout: 'merge-stream: PASS', stderr: '' }
     ),
+    // One fork-join spawn runs every salvage check concurrently; the stub reports per-check statuses.
     salvageSpawnSync: (cmd: string, args: string[], o: Mod) => {
-      const name = cmd === 'bash' ? 'sim-gate' : 'tsc'
-      checks.push({ name, cmd, args, cwd: o.cwd, worktree: existsSync(join(o.cwd, 'feature.txt')) })
-      return { status: fail.has(name) ? 1 : 0, stdout: '', stderr: '' }
+      assert.equal(cmd, process.execPath)
+      const spec = JSON.parse(args.at(-1) as string) as Mod[]
+      const worktree = existsSync(join(o.cwd, 'feature.txt'))
+      for (const c of spec) checks.push({ ...c, cwd: o.cwd, worktree, spawns: spec.length })
+      const out = spec.map(c => ({ name: c.name, status: fail.has(c.name) ? 1 : 0 }))
+      return { status: 0, stdout: `${JSON.stringify(out)}\n`, stderr: '' }
     },
     ...deps.extra,
   })
@@ -512,6 +516,10 @@ describe('summary-time exit-42 salvage', () => {
         ['tsc', './node_modules/.bin/tsc', '--noEmit'],
         ['sim-gate', 'bash', 'scripts/sim-gate.sh'],
       ],
+    )
+    assert.ok(
+      checks.every(c => c.spawns === 2),
+      'tsc + sim-gate run concurrently in ONE fork-join spawn',
     )
     assert.ok(
       checks.every(c => c.worktree && c.cwd.startsWith(join(fx.root, 'kt'))),
@@ -615,7 +623,11 @@ describe('summary-time exit-42 salvage', () => {
       const { err, checks, merges, result } = await jobDone(fx, { fail: [failing] })
       assert.equal(result.exit, 42)
       assert.deepEqual(merges, [])
-      assert.equal(checks.at(-1)?.name, failing)
+      assert.deepEqual(
+        checks.map(c => c.name),
+        ['tsc', 'sim-gate'],
+        'both checks ran (concurrently)',
+      )
       assert.match(err, new RegExp(`SALVAGE_FAILED job=s sha=\\w{8} failed=${failing}`))
       assert.equal(
         git(fx.repo, 'worktree', 'list', '--porcelain')
