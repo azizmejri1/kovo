@@ -133,7 +133,7 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
     git('config', 'user.email', 'gate-speedups-test@example.invalid')
     git('config', 'user.name', 'Gate Speedups Tester')
 
-    mkdirSync(join(repo, 'scripts'), { recursive: true })
+    mkdirSync(join(repo, 'scripts/lib'), { recursive: true })
     mkdirSync(join(repo, 'src/server'), { recursive: true })
     mkdirSync(join(repo, 'tests'), { recursive: true })
     mkdirSync(join(repo, 'plans'), { recursive: true })
@@ -178,6 +178,7 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
     for (const rel of [
       'scripts/worker-gate.sh',
       'scripts/merge-stream.sh',
+      'scripts/lib/merge-early-layer1.sh',
       'scripts/run-fast-tests.sh',
       'scripts/test-tiers.ts',
       'scripts/runtime-profile.ts',
