@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { main as arenaMain } from '../scripts/arena-race.ts'
 import { validateExperimentsDir } from '../scripts/check-experiments.ts'
 import {
   evaluateSmokeLiveness,
@@ -375,5 +376,139 @@ describe('experiment-smoke CLI', () => {
     const res = cli(['--engine', 'default', '--telemetry-json', dead, '--json'])
     assert.equal(res.status, 1)
     assert.deepEqual(JSON.parse(res.stdout).failedChecks, ['tool_arg_single_encode'])
+  })
+})
+
+describe('arena-race First-Contact Liveness preflight', () => {
+  const arenaCli = (args: string[]) =>
+    spawnSync(process.execPath, ['scripts/arena-race.ts', ...args], { cwd: ROOT, encoding: 'utf8' })
+  const dryPlan = (extra: string[]) => {
+    const res = arenaCli([
+      ...['--engines', 'default,lead-coordinator', '--apps', 'app1,app2', '--dry-run'],
+      ...extra,
+    ])
+    assert.equal(res.status, 0, res.stderr)
+    return JSON.parse(res.stdout) as {
+      smokePreflight: { enabled: boolean; firstTarget: string; engines: string[] }
+      steps: unknown[]
+    }
+  }
+
+  it('--dry-run plans the preflight on the first app by default', () => {
+    const plan = dryPlan([])
+    assert.deepEqual(plan.smokePreflight, {
+      enabled: true,
+      firstTarget: 'app1',
+      engines: ['lead-coordinator'],
+    })
+    assert.equal(plan.steps.length, 4)
+  })
+
+  it('--dry-run --skip-smoke disables the preflight', () => {
+    assert.equal(dryPlan(['--skip-smoke']).smokePreflight.enabled, false)
+  })
+
+  const runs = { alive: 0, dead: 0 }
+  const server = createServer((req, res) => {
+    res.statusCode = req.headers.authorization === 'Bearer arena-smoke' ? 200 : 401
+    res.setHeader('content-type', 'application/json')
+    res.end('{"id":1}')
+  })
+  let base = ''
+  before(async () => {
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  })
+  after(() => server.close())
+
+  const registerCounted = (id: string, key: keyof typeof runs, healthy: boolean) => {
+    registerExperimentEngine(
+      { ...expManifest(id), status: 'active' },
+      {
+        id,
+        experimental: true,
+        async run(rt, cfg): Promise<KovoEngineResult> {
+          runs[key] += 1
+          if (!healthy) throw new Error('engine plumbing dead')
+          const res = await rt.broker.send('member', { method: 'GET', url: '/api/items/1' })
+          await rt.kernel.prove({
+            oracle: 'not-a-routable-oracle',
+            hypothesis: 'liveness',
+            evidenceRefs: [res.headers['x-kovo-exchange-id']!],
+          })
+          return {
+            engineId: id,
+            target: cfg.target,
+            confirmedCount: 0,
+            nonAuthzConfirmedCount: 0,
+            confirmedByOracle: {},
+            distinct2xxOps: 1,
+            twoXxRate: 1,
+            turnsUsed: 0,
+            spendUsd: 0,
+            elapsedSec: rt.telemetry.elapsedSec(),
+          }
+        },
+      },
+    )
+  }
+  registerCounted('arena-smoke-alive', 'alive', true)
+  registerCounted('arena-smoke-dead', 'dead', false)
+
+  const race = async (extra: string[]) => {
+    const dir = mkdtempSync(join(tmpdir(), 'kovo-arena-smoke-test-'))
+    tmpRoots.push(dir)
+    const personas = join(dir, 'personas.json')
+    const out = join(dir, 'race.json')
+    writeFileSync(
+      personas,
+      JSON.stringify({ member: { headers: { authorization: 'Bearer arena-smoke' } } }),
+    )
+    runs.alive = 0
+    runs.dead = 0
+    const code = await arenaMain([
+      ...['--engines', 'arena-smoke-dead,arena-smoke-alive', '--apps', 'app1,app2,app3'],
+      ...['--local', '--no-llm', '--personas-json', personas, '--out', out],
+      ...['--target-urls', ['app1', 'app2', 'app3'].map(a => `${a}=${base}`).join(',')],
+      ...extra,
+    ])
+    return {
+      code,
+      doc: JSON.parse(readFileSync(out, 'utf8')) as {
+        results: { engineId: string; target: string; distinct2xxOps: number }[]
+        errors: { engineId: string; target: string; error: string }[]
+        smokePreflight: { engineId: string; ok: boolean; failedChecks: string[] }[]
+      },
+    }
+  }
+
+  it('stops an unhealthy engine before burning later targets while healthy engines proceed', async () => {
+    const { code, doc } = await race([])
+    assert.equal(code, 0)
+    assert.equal(runs.dead, 1, 'only the preflight micro-run touched the dead engine')
+    assert.equal(runs.alive, 4, 'healthy engine ran its preflight plus every target')
+    const dead = doc.smokePreflight.find(p => p.engineId === 'arena-smoke-dead')
+    assert.equal(dead?.ok, false)
+    assert.ok(dead?.failedChecks.includes('process_clean_exit'))
+    assert.equal(doc.smokePreflight.find(p => p.engineId === 'arena-smoke-alive')?.ok, true)
+    const deadErrors = doc.errors.filter(e => e.engineId === 'arena-smoke-dead')
+    assert.deepEqual(
+      deadErrors.map(e => e.target),
+      ['app1', 'app2', 'app3'],
+    )
+    assert.ok(deadErrors.every(e => e.error.startsWith('SMOKE_PREFLIGHT_FAIL')))
+    assert.ok(doc.errors.every(e => e.engineId === 'arena-smoke-dead'))
+    const aliveRows = doc.results.filter(r => r.engineId === 'arena-smoke-alive')
+    assert.deepEqual(
+      aliveRows.map(r => r.distinct2xxOps),
+      [1, 1, 1],
+    )
+  })
+
+  it('--skip-smoke runs every cell of the unhealthy engine (debug escape hatch)', async () => {
+    const { doc } = await race(['--skip-smoke'])
+    assert.equal(runs.dead, 3)
+    assert.equal(runs.alive, 3)
+    assert.deepEqual(doc.smokePreflight, [])
   })
 })

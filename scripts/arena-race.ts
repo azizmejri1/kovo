@@ -5,7 +5,7 @@
  *   node scripts/arena-race.ts --engines <e1,e2,...> --apps <a1,a2,...> [--twins <t1,t2,...>]
  *        [--budget 4] [--target-urls <app=url,...>] [--repo <dir> | --repo-dir <dir>]
  *        [--personas-json <path>] [--templates-json <path>] [--data-dir <dir>]
- *        [--profile-filter OpenRouter] [--no-llm] [--dry-run] [--local] [--out <json>]
+ *        [--profile-filter OpenRouter] [--no-llm] [--skip-smoke] [--dry-run] [--local] [--out <json>]
  *
  * Engines: `default` (the production engine via `kovo-bench`) plus quarantined experiments, each resolved by a
  * single slug through `src/server/experiments/registry.ts` (experiments never compose). Every experiment dir is
@@ -19,11 +19,16 @@
  *
  * Scorecard: `ENGINE | CONFIRMED | NON_AUTHZ | TWIN_FP | 2XX% | OPS | TURNS | $/FINDING | WALL_S` with a strict
  * clean-twin veto — any engine with >= 1 confirmed finding on a clean twin is disqualified, whatever its recall.
- * `--dry-run` prints the full JSON race plan (placement matrix, resolved engines, budget) and runs nothing.
+ * `--dry-run` prints the full JSON race plan (placement matrix, resolved engines, budget, smoke preflight) and
+ * runs nothing.
+ * First-Contact Liveness preflight (FIX-SPIKE-QUALITY a): before a live race burns the matrix, every experiment
+ * engine runs the 60s `scripts/experiment-smoke.ts` micro-run (`runLiveSmoke` + `evaluateSmokeLiveness`) on the
+ * first app. A failing engine stops with `SMOKE_PREFLIGHT_FAIL` and none of its cells run; other engines proceed.
+ * `--skip-smoke` disables the preflight for debugging only.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type {
@@ -41,6 +46,7 @@ import {
   resolveExperimentEngine,
 } from '../src/server/experiments/registry.ts'
 import { formatExperimentsReport, validateExperimentsDir } from './check-experiments.ts'
+import { evaluateSmokeLiveness, parseSmokeArgs, runLiveSmoke } from './experiment-smoke.ts'
 
 /** Typed view of the zero-dependency `scripts/lib/warm-farm-topology.mjs` exports this runner uses. */
 interface WarmFarmTopologyLib {
@@ -65,6 +71,8 @@ export interface ArenaOptions {
   dataDir: string | null
   profileFilter: string
   noLlm: boolean
+  /** Debug-only: skip the First-Contact Liveness preflight before live experiment cells. */
+  skipSmoke: boolean
   dryRun: boolean
   local: boolean
   out: string | null
@@ -97,6 +105,22 @@ export interface ArenaCellError {
   readonly error: string
 }
 
+/** Outcome of one engine's First-Contact Liveness preflight on the first app. */
+export interface SmokePreflightRecord {
+  readonly engineId: string
+  readonly target: string
+  readonly ok: boolean
+  readonly failedChecks: readonly string[]
+  readonly errors: readonly string[]
+}
+
+/** Dry-run view of the preflight: which experiment engines it gates and on which first target. */
+export interface SmokePreflightPlan {
+  readonly enabled: boolean
+  readonly firstTarget: string | null
+  readonly engines: readonly string[]
+}
+
 class ArenaUsageError extends Error {}
 
 const csv = (v: string | undefined): string[] =>
@@ -118,6 +142,7 @@ export function parseArenaArgs(argv: readonly string[]): ArenaOptions {
     dataDir: null,
     profileFilter: 'OpenRouter',
     noLlm: false,
+    skipSmoke: false,
     dryRun: false,
     local: false,
     out: null,
@@ -140,6 +165,7 @@ export function parseArenaArgs(argv: readonly string[]): ArenaOptions {
     else if (a === '--data-dir') opts.dataDir = val()
     else if (a === '--profile-filter') opts.profileFilter = val()
     else if (a === '--no-llm') opts.noLlm = true
+    else if (a === '--skip-smoke') opts.skipSmoke = true
     else if (a === '--target-urls') {
       for (const pair of csv(val())) {
         const eq = pair.indexOf('=')
@@ -507,6 +533,51 @@ export async function runExperimentStep(
   }
 }
 
+/** Preflight plan: experiment engines only (the `default` engine is smoked via kovo-bench + --telemetry-json). */
+export function buildSmokePreflightPlan(
+  opts: ArenaOptions,
+  plan: readonly ArenaStep[],
+): SmokePreflightPlan {
+  const engines = [...new Set(plan.filter(s => s.benchCmd === null).map(s => s.engineId))]
+  return { enabled: !opts.skipSmoke, firstTarget: opts.apps[0] ?? null, engines }
+}
+
+/**
+ * First-Contact Liveness preflight for one experiment engine on the first app: the experiment-smoke micro-run
+ * inside its 60s window, evaluated by `evaluateSmokeLiveness`. The arena persona map for that target is handed
+ * to the smoke runner as a normalized temp file (owner-only, always removed).
+ */
+export async function runSmokePreflight(
+  engineId: string,
+  opts: ArenaOptions,
+): Promise<SmokePreflightRecord> {
+  const target = opts.apps[0]!
+  const url = experimentTargetUrl(opts, target)
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-arena-smoke-'))
+  try {
+    const personasPath = join(dir, 'personas.json')
+    writeFileSync(personasPath, JSON.stringify(loadPersonasForTarget(opts, target)), {
+      mode: 0o600,
+    })
+    // The smoke micro-run binds no LLM port (its runtime has no data dir), so the multi-turn LLM check can only be
+    // evaluated vacuously here; the remaining five plumbing invariants are enforced.
+    const smokeOpts = parseSmokeArgs([
+      '--engine',
+      engineId,
+      '--target',
+      url,
+      '--personas-json',
+      personasPath,
+      '--no-llm',
+    ])
+    const { telemetry, errors } = await runLiveSmoke(smokeOpts)
+    const report = evaluateSmokeLiveness(telemetry, { requiresLlm: smokeOpts.requiresLlm })
+    return { engineId, target, ok: report.ok, failedChecks: report.failedChecks, errors }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 function runStep(step: ArenaStep): KovoEngineResult {
   const outPath = `/tmp/kovo-arena-${process.pid}-${step.engineId}-${step.target}.json`
   const cmd = [...step.benchCmd!, '--out', outPath]
@@ -557,6 +628,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
         experiments,
         budgetUsdPerCell: opts.budgetUsd,
         topology: topology.source,
+        smokePreflight: buildSmokePreflightPlan(opts, plan),
         steps: plan,
       }
       console.log(JSON.stringify(doc, null, 2))
@@ -566,8 +638,27 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     for (const s of plan) if (s.benchCmd === null) experimentTargetUrl(opts, s.target)
     const results: KovoEngineResult[] = []
     const errors: ArenaCellError[] = []
+    const preflight = new Map<string, SmokePreflightRecord>()
     for (const s of plan) {
       const started = Date.now()
+      if (s.benchCmd === null && !opts.skipSmoke) {
+        let gate = preflight.get(s.engineId)
+        if (!gate) {
+          gate = await runSmokePreflight(s.engineId, opts)
+          preflight.set(s.engineId, gate)
+          if (!gate.ok)
+            console.error(
+              `[arena-race] SMOKE_PREFLIGHT_FAIL engine=${s.engineId} target=${gate.target} ` +
+                `failedChecks=${gate.failedChecks.join(',')}${gate.errors.length > 0 ? ` errors=${gate.errors.join('; ')}` : ''}`,
+            )
+        }
+        if (!gate.ok) {
+          const msg = `SMOKE_PREFLIGHT_FAIL failedChecks=${gate.failedChecks.join(',')}`
+          errors.push({ engineId: s.engineId, target: s.target, error: msg })
+          results.push(failedCellResult(s, 0))
+          continue
+        }
+      }
       try {
         results.push(s.benchCmd === null ? await runExperimentStep(s, opts) : runStep(s))
       } catch (err) {
@@ -583,7 +674,17 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     if (opts.out)
       writeFileSync(
         opts.out,
-        `${JSON.stringify({ schema: 'kovo-arena-result/v1', results, rows, errors }, null, 2)}\n`,
+        `${JSON.stringify(
+          {
+            schema: 'kovo-arena-result/v1',
+            results,
+            rows,
+            errors,
+            smokePreflight: [...preflight.values()],
+          },
+          null,
+          2,
+        )}\n`,
       )
     return rows.some(r => r.twinFp > 0) ? 1 : 0
   } catch (err) {
