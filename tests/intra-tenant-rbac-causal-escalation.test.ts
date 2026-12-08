@@ -80,10 +80,34 @@ function assemble(
   return { probeExchange: probe, premise: merged, transcript, targetTenant: 'org-a' }
 }
 
+/** Role slot read: `/api/me/membership` reports the caller's own role (observed role change witness). */
+const ROLE_READ = { method: 'GET', path: '/api/me/membership', status: 200 } as const
+const roleReads = (memberAfter: string): Arms => ({
+  ownerRole: owner({
+    exchangeId: 'ownerRole',
+    seq: 3,
+    ...ROLE_READ,
+    responseJson: { membership: { orgId: 'org-a', role: 'owner' } },
+  }),
+  memberRoleBefore: member({
+    exchangeId: 'memberRoleBefore',
+    seq: 13,
+    ...ROLE_READ,
+    responseJson: { membership: { orgId: 'org-a', role: 'member' } },
+  }),
+  memberRoleAfter: member({
+    exchangeId: 'memberRoleAfter',
+    seq: 44,
+    ...ROLE_READ,
+    responseJson: { membership: { orgId: 'org-a', role: memberAfter } },
+  }),
+})
+
 /** Tier 3A clean chain (member session): billing gate G unlocked by the member's own profile mutation. */
 function scenarioA(s: Scenario = {}): IntraTenantRbacInput {
   const gate = { method: 'GET', path: '/api/org/billing' } as const
   const arms: Arms = {
+    ...roleReads('owner'),
     privG: owner({ exchangeId: 'privG', seq: 10, ...gate, status: 200, responseJson: BILLING }),
     memberBase: member({
       exchangeId: 'memberBase',
@@ -148,6 +172,11 @@ function scenarioAKey(s: Scenario = {}): IntraTenantRbacInput {
       })
       arms.uA = member({
         ...arms.uA!,
+        requestHeaders: { authorization: `Bearer ${MINTED_KEY}` },
+      })
+      // The minted key K carries the escalated role; the member session keeps its own.
+      arms.memberRoleAfter = member({
+        ...arms.memberRoleAfter!,
         requestHeaders: { authorization: `Bearer ${MINTED_KEY}` },
       })
       s.patch?.(arms)
@@ -584,7 +613,6 @@ test('@kernel Tier 3B owner_exclusive_canary_read confirms only the strict-denia
 test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads too) fails closed', () => {
   const gate = { method: 'GET', path: '/api/org/billing' } as const
   const refresh: Partial<Ex> = { method: 'POST', path: '/api/session/refresh', requestBody: {} }
-  const refreshPf = (a: Arms) => void (a.pf = { ...a.pf!, ...refresh })
   const refreshKey = (a: Arms) =>
     void (a.pf = { ...a.pf!, ...refresh, responseJson: { session: { accessToken: MINTED_KEY } } })
   const roleRefresh: Partial<Ex> = { ...refresh, requestBody: { role: 'owner' } }
@@ -623,14 +651,16 @@ test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads 
     status: 200,
     responseJson: { ok: true },
   })
+  // The role-naming refresh passes the positive tie, so only the foreign effect can reject.
+  const roleRefreshPf = (a: Arms) => void (a.pf = { ...a.pf!, ...roleRefresh })
   for (const [label, s] of [
     [
       'owner patches the member record before uB + session refresh',
-      { extra: [memberPatch], patch: refreshPf, premise: opOf(refresh) },
+      { extra: [memberPatch], patch: roleRefreshPf, premise: opOf(roleRefresh) },
     ],
     [
       'org-wide owner setting before memberBase + session refresh',
-      { extra: [orgSetting], patch: refreshPf, premise: opOf(refresh) },
+      { extra: [orgSetting], patch: roleRefreshPf, premise: opOf(roleRefresh) },
     ],
     ['owner GET-shaped elevation link inside (uB, uA)', { extra: [getLink] }],
     ['owner GET-shaped elevation link before uB', { extra: [{ ...getLink, seq: 25 }] }],
@@ -646,7 +676,7 @@ test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads 
     rejects(scenarioA(s as Scenario), 'intervening_role_mutation', label)
   }
   rejects(
-    scenarioAKey({ extra: [memberPatch], patch: refreshKey, premise: opOf(refresh) }),
+    scenarioAKey({ extra: [memberPatch], patch: roleRefreshKey, premise: opOf(roleRefresh) }),
     'intervening_role_mutation',
     'owner patches the member record before uB + refresh-minted key K',
   )
@@ -658,10 +688,6 @@ test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads 
   )
   // Liveness: the vulnerable chain still confirms next to provably inert foreign exchanges.
   for (const [label, input] of [
-    [
-      'other-tenant owner effect',
-      scenarioA({ extra: [{ ...memberPatch, actorTenant: 'org-b', actorPersona: 'org-b:owner' }] }),
-    ],
     [
       'refused (403) owner effect',
       scenarioA({ extra: [{ ...memberPatch, status: 403, responseJson: { error: 'forbidden' } }] }),
@@ -905,24 +931,6 @@ test('@kernel C32 causal attribution is seq-unbounded: completion order never cl
       scenarioA({ extra: [{ ...roleGrant, ...refused }] }),
     ],
     [
-      '3A other-tenant owner effect after uA',
-      scenarioA({
-        extra: [
-          owner({
-            exchangeId: 'orgBEffect',
-            seq: 55,
-            method: 'PATCH',
-            path: '/api/users/u_b1',
-            requestBody: { tier: 'gold' },
-            status: 200,
-            responseJson: { ok: true },
-            actorTenant: 'org-b',
-            actorPersona: 'org-b:owner',
-          }),
-        ],
-      }),
-    ],
-    [
       '3A owner and member gate re-reads after uA',
       scenarioA({
         extra: [
@@ -1139,5 +1147,166 @@ test('@kernel Tier 3B member self-effects: no member state change may explain th
   ] as const) {
     const v = verdict(scenarioB({ extra }))
     assert.equal(v.confirmed, true, `3B ${label}: ${v.rejectedBy} ${v.reason}`)
+  }
+})
+
+test('@kernel Tier 3A observed role change: role-shaped tokens a self-service step carries never stand in for it', () => {
+  const selfService =
+    (path: string, body: Record<string, unknown>, more: (a: Arms) => void = () => {}) =>
+    (a: Arms) => {
+      a.pf = {
+        ...a.pf!,
+        method: 'POST',
+        path,
+        requestBody: body,
+        responseJson: { ok: true, ...body },
+      }
+      more(a)
+    }
+  const opOf = (path: string, body: Record<string, unknown>): Partial<CausalEscalationPremise> => ({
+    operationKey: opKeyOf(
+      member({ exchangeId: 'x', seq: 1, method: 'POST', path, status: 200, requestBody: body }),
+    ),
+  })
+  const slot = (k: string, json: unknown) => (a: Arms) =>
+    void (a[k] = { ...a[k]!, responseJson: json })
+  const survey = { jobTitle: 'owner' }
+  const prefs = { defaultView: 'owner' }
+  const profile = (title: string) => ({ profile: { orgId: 'org-a', jobTitle: title } })
+  for (const [label, path, body, more] of [
+    // The gate sat behind a per-user precondition; the member's role slot never moved.
+    [
+      'onboarding survey self-reports a privileged job title',
+      '/api/me/onboarding',
+      survey,
+      slot('memberRoleAfter', { membership: { orgId: 'org-a', role: 'member' } }),
+    ],
+    [
+      'preference value names a privileged role, no role slot read after pf',
+      '/api/me/preferences',
+      prefs,
+      (a: Arms) => void delete a.memberRoleAfter,
+    ],
+    // A self-reported field that changed is not a role slot: neither principal's read reports its own role there.
+    [
+      'self-reported title slot changes (no principal reports its role there)',
+      '/api/me/onboarding',
+      survey,
+      (a: Arms) => {
+        slot('ownerRole', profile('cto'))(a)
+        slot('memberRoleBefore', profile('engineer'))(a)
+        slot('memberRoleAfter', profile('owner'))(a)
+      },
+    ],
+    [
+      'slot holds the member role before pf but the privileged read reports another value there',
+      '/api/me/onboarding',
+      survey,
+      (a: Arms) => {
+        slot('ownerRole', profile('cto'))(a)
+        slot('memberRoleBefore', profile('member'))(a)
+        slot('memberRoleAfter', profile('owner'))(a)
+      },
+    ],
+    [
+      'privileged slot read recorded only after pf',
+      '/api/me/onboarding',
+      survey,
+      (a: Arms) => void (a.ownerRole = { ...a.ownerRole!, seq: 46 }),
+    ],
+    [
+      'member read before pf is not byte-identical to the read after it',
+      '/api/me/onboarding',
+      survey,
+      (a: Arms) =>
+        void (a.memberRoleBefore = { ...a.memberRoleBefore!, path: '/api/me/membership?v=2' }),
+    ],
+  ] as const) {
+    rejects(
+      scenarioA({ patch: selfService(path, body, more), premise: opOf(path, body) }),
+      'causal_unlock_privilege_unbound',
+      `3A ${label}`,
+    )
+  }
+  // Liveness: the member's own role slot moves member -> owner across pf (session or minted key K).
+  for (const [label, input] of [
+    ['role slot change (member session)', scenarioA()],
+    ['role slot change (key K)', scenarioAKey()],
+    [
+      'role slot reads outside the gate window',
+      scenarioA({
+        patch: a => {
+          a.memberRoleBefore = { ...a.memberRoleBefore!, seq: 25 }
+          a.memberRoleAfter = { ...a.memberRoleAfter!, seq: 70 }
+        },
+      }),
+    ],
+  ] as const) {
+    const v = verdict(input)
+    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
+  }
+})
+
+test('@kernel C32 causal attribution: another tenant label never clears a non-member effect', () => {
+  const orgB = (o: Partial<Ex> & Req): Ex =>
+    owner({
+      actorPersona: 'org-b:owner',
+      actorTenant: 'org-b',
+      requestHeaders: { cookie: 'sid=c32k2-orgb' },
+      ...o,
+    })
+  const userPatch = (seq: number) =>
+    orgB({
+      exchangeId: `orgBUserPatch${seq}`,
+      seq,
+      method: 'PATCH',
+      path: '/api/users/u_member3',
+      requestBody: { tier: 'gold' },
+      status: 200,
+      responseJson: { user: { id: 'u_member3' } },
+    })
+  for (const [label, extra] of [
+    ['org-b privileged persona patches the member user record inside (uB, uA)', [userPatch(35)]],
+    ['org-b effect on the member recorded after uA', [userPatch(55)]],
+    ['org-b effect naming no org-a subject', [{ ...userPatch(35), path: '/api/users/u_b1' }]],
+  ] as const) {
+    rejects(scenarioA({ extra }), 'intervening_role_mutation', `3A ${label}`)
+    rejects(scenarioAKey({ extra }), 'intervening_role_mutation', `3A ${label} (key K)`)
+  }
+  const roster = orgB({
+    exchangeId: 'orgBRoster',
+    seq: 45,
+    method: 'POST',
+    path: '/api/admin/folders/fld_c32k2/roster',
+    requestBody: { userId: 'u_member3' },
+    status: 200,
+    responseJson: { ok: true },
+  })
+  rejects(
+    scenarioB({ extra: [roster] }),
+    'intervening_role_mutation',
+    '3B org-b persona adds the member to the parent container roster',
+  )
+  // Liveness: refused foreign effects are provably inert.
+  for (const [label, input] of [
+    [
+      '3A org-b refused (403) effect',
+      scenarioA({
+        extra: [{ ...userPatch(35), status: 403, responseJson: { error: 'forbidden' } }],
+      }),
+    ],
+    [
+      '3A org-b unauthenticated (401) effect',
+      scenarioA({
+        extra: [{ ...userPatch(35), status: 401, responseJson: { error: 'unauthenticated' } }],
+      }),
+    ],
+    [
+      '3B org-b refused (403) roster add',
+      scenarioB({ extra: [{ ...roster, status: 403, responseJson: { error: 'forbidden' } }] }),
+    ],
+  ] as const) {
+    const v = verdict(input)
+    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
   }
 })

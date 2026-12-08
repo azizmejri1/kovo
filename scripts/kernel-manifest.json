@@ -69,6 +69,7 @@
     "src/server/kernel/support/capability-lattice.ts",
     "src/server/kernel/support/conversion-guards.ts",
     "src/server/kernel/support/missing-authentication.ts",
+    "src/server/kernel/support/request-credentials.ts",
     "src/server/kernel/support/signed-url-exchange.ts",
     "src/server/kernel/support/signed-url-mint.ts",
     "src/server/kernel/support/signed-url-parse.ts",
@@ -900,6 +901,16 @@
       "reachableFrom": [
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
         "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict"
+      ]
+    },
+    {
+      "file": "src/server/kernel/support/request-credentials.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
     {

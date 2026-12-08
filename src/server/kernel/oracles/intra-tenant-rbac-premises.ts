@@ -6,9 +6,10 @@ import { classifyNextActionResponse, decodeNextFlightPayload } from '../../core/
 import { hasPublicAccessVeto, isHttp2xx, isObjectIdKey, isSubstantiveSuccess } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import {
-  assessMintedCapabilityEscalation, assessOwnerExclusiveCanaryRead, isStrictAuthzDenial, nonCredHeadersMatch, type CausalArm,
+  assessMintedCapabilityEscalation, assessOwnerExclusiveCanaryRead, isStrictAuthzDenial, type CausalArm,
   type CausalOutcome,
 } from '../support/capability-lattice.ts'
+import { nonCredHeadersMatch } from '../support/request-credentials.ts'
 import { foldOutcome, foldStatus, outcomeIsAuthDenial, outcomeIsOk, outcomeIsRedirect } from '../support/typed-outcome.ts'
 import { collectSubjectIds, credKey, requestTokens, samePathAndQuery } from './intra-tenant-rbac-helpers.ts'
 import type { IntraTenantRbacExchange as Ex } from './intra-tenant-rbac.ts'

@@ -292,8 +292,8 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
           notes: [{ body: adminNotes.get(tenantOf(me)) ?? 'none' }],
         })
       }
-      case 'GET /api/workspace/overview': // owner / admin / member are equally entitled
-        return ok({ workspace: { id: tenantOf(me), plan: 'team' } })
+      case 'GET /api/workspace/overview': // owner / admin / member are equally entitled (role = caller's own)
+        return ok({ workspace: { id: tenantOf(me), plan: 'team', role: myRole } })
       case 'GET /auth/oauth/start': {
         const state = token('st')
         oauthStates.set(state, tok!)

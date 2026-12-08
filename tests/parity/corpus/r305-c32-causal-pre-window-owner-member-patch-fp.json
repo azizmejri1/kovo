@@ -7,7 +7,8 @@
     "files": [
       "src/server/kernel/oracles/intra-tenant-rbac.ts",
       "src/server/kernel/oracles/intra-tenant-rbac-premises.ts",
-      "src/server/kernel/support/capability-lattice.ts"
+      "src/server/kernel/support/capability-lattice.ts",
+      "src/server/kernel/support/request-credentials.ts"
     ],
     "classes": [
       "bfla",
@@ -160,7 +161,9 @@
           "seq": 40,
           "method": "POST",
           "path": "/api/session/refresh",
-          "requestBody": {},
+          "requestBody": {
+            "role": "owner"
+          },
           "status": 200,
           "responseJson": {
             "session": {
@@ -180,6 +183,66 @@
           "uAId": "uA"
         },
         "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-owner"
+            },
+            "exchangeId": "ownerRole",
+            "seq": 3,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberRoleBefore",
+            "seq": 13,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "member"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberRoleAfter",
+            "seq": 44,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
           {
             "origin": "http://127.0.0.1",
             "actorPersona": "org-a:owner",
@@ -327,7 +390,9 @@
           "seq": 40,
           "method": "POST",
           "path": "/api/session/refresh",
-          "requestBody": {},
+          "requestBody": {
+            "role": "owner"
+          },
           "status": 200,
           "responseJson": {
             "session": {
@@ -347,6 +412,66 @@
           "uAId": "uA"
         },
         "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-owner"
+            },
+            "exchangeId": "ownerRole",
+            "seq": 3,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberRoleBefore",
+            "seq": 13,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "member"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberRoleAfter",
+            "seq": 44,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
           {
             "origin": "http://127.0.0.1",
             "actorPersona": "org-a:owner",
@@ -514,6 +639,66 @@
           "uAId": "uA"
         },
         "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-owner"
+            },
+            "exchangeId": "ownerRole",
+            "seq": 3,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberRoleBefore",
+            "seq": 13,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "member"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberRoleAfter",
+            "seq": 44,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
           {
             "origin": "http://127.0.0.1",
             "actorPersona": "org-a:owner",

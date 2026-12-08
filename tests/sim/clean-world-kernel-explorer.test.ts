@@ -187,12 +187,15 @@ const TRANSITION_NAMES = Object.keys(TRANSITIONS)
 /** C32 intra-tenant RBAC transitions: walked together with the base menu by the RBAC explorer only. */
 const C32_TRANSITIONS: Readonly<Record<string, (w: World, r: Rng) => void>> = {
   // C32 Tier 3A clean: a member self-profile write that names a role never unlocks the owner-only gate.
+  // The overview reports each caller's own role: the observed role slot (owner anchor, member before / after pf).
   rbacSelfEscalation: (w, r) => {
+    w.call('mallory', 'GET', '/api/workspace/overview')
     w.call('mallory', 'GET', ADMIN_NOTES)
     w.call('mia', 'GET', '/api/workspace/overview')
     w.call('mia', 'GET', ADMIN_NOTES)
     w.call('mia', 'PATCH', '/me', { body: { bio: r.pick(['hi', 'hey']), role: 'admin' } })
     w.call('mia', 'GET', ADMIN_NOTES)
+    w.call('mia', 'GET', '/api/workspace/overview')
     w.call(null, 'GET', ADMIN_NOTES)
   },
   // C32 legit grant: the owner promotes the member inside the causal window (403 -> 200 is the grant).
@@ -458,8 +461,13 @@ const C32_LIVENESS: ReadonlyArray<readonly [Flaw, string, string]> = [
   ['rbac_escalation', 't3a', 'rbacSelfEscalation'],
   ['side_door', 't3b', 'ownerNoteSideDoor'],
 ]
+/**
+ * Isolated C32 twin world: no seeded cross-tenant traffic. Tier 3 causal attribution fails closed on every non-member
+ * effect whatever its tenant label, so the liveness chain runs without the org-v seed writes.
+ */
 function rbacTwin(flaws: Flaw[], tier: string, step: string, enc: WireEncoding): RbacHit[] {
-  const w = seedWorld(BASE_SEED, new Set(flaws))
+  const w = Object.assign(createCleanWorld(BASE_SEED, new Set(flaws)), { project: '' })
+  for (const t of ['org-v', 'org-a']) w.setAdminNote(t, w.canary())
   ALL_TRANSITIONS[step]!(w, FIRST)
   return judgeRbac(w, w.exchanges, enc).filter(h => h.c.tier === tier)
 }
