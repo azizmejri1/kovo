@@ -1,7 +1,6 @@
 /**
  * Swarm coordinator support (split from `swarm-coordinator.ts`, which re-exports the option / result types): the
- * coordinator's public option + result shapes and the domain-sharded Code Auditor primitives (partitioning, per-shard
- * domain directive, the board-shared deduplicated audited-file ledger executor, summary aggregation, shard launch).
+ * coordinator's public option + result shapes, launch telemetry, the shared route catalog and Sibling-Sweep plans.
  */
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { AutorizeAnomalyDossier } from './autorize-dossier.ts'
@@ -19,9 +18,11 @@ import {
   isProtocolUnitModule,
   type SwarmBlackboard,
   type SwarmBlackboardSnapshot,
+  swarmErrorText,
   type SwarmConfirmedFinding,
   type SwarmWorkUnit,
 } from './swarm-blackboard.ts'
+import type { SwarmBlueprintTurn0Ports } from './swarm-blueprint-turn0.ts'
 import { countBy } from './swarm-unit-admission.ts'
 import type { GuardPersona } from './swarm-unverified-guard.ts'
 import { routeModuleOf } from './swarm-route-shape.ts'
@@ -32,11 +33,12 @@ import type {
 } from './swarm-wind-down.ts'
 import type {
   SwarmContextBudget,
+  SwarmSpawnRequest,
+  SwarmSpawnResult,
   SwarmToolExecutor,
   SwarmWorkerSummary,
   SwarmWorkerTurnDriver,
 } from './swarm-worker.ts'
-import { READ_SOURCE_TOOL } from './tools/registry.ts'
 import { recordToolResultSizeTelemetry } from '../runtime/llm/token-telemetry.ts'
 
 /** Structural view of `HostTimeoutBreaker` (the run's breaker is injected, never constructed here). */
@@ -69,6 +71,11 @@ export interface SwarmCoordinatorOptions {
   readonly blackboard?: SwarmBlackboard
   /** White-box repo attached: launch the streaming Code Auditor; `null` / omitted on black-box scans (skipped). */
   readonly codeAuditor?: SwarmCodeAuditorLaunch | null
+  /**
+   * `$0` Turn-0 recipe binding ports (run principals, object ledger, tRPC envelope); omitted => every recipe fails
+   * closed to `persona_unbound` and its unit goes to a repair hunter.
+   */
+  readonly blueprintTurn0?: SwarmBlueprintTurn0Ports | null
   /** Pre-swarm `$0` Autorize dossiers (`RunSession.autorizeDossiers`): unconfirmed ones become Tier-0 `autorize/*` units. */
   readonly autorizeDossiers?: readonly AutorizeAnomalyDossier[]
   /** Kernel-confirmed pre-swarm findings: recorded on the board at launch, so each fans out its Sibling-Sweep worker. */
@@ -123,182 +130,30 @@ export interface SwarmRunResult {
   readonly blueprintVerification: BlueprintQueueStats
 }
 
-/**
- * Domain-sharded Code Auditor partitioning: large repos (>= `minFiles` distinct source files or >= `minOps` operations
- * on the knowledge index) split into 2..`maxShards` auditors, one per balanced group of top-level backend directories
- * (the segment after the repo-wide common directory prefix) or, for a file-less index, route groups.
- */
-export const AUDITOR_SHARDING = Object.freeze({
-  minFiles: 500,
-  minOps: 80,
-  maxShards: 4, // kovo-cap: physical:CODE_AUDITOR_SHARD_CEILING (one reasoning-pool worker per shard)
-})
-
-export interface SwarmAuditorShard {
-  readonly index: number
-  readonly count: number
-  /** Domains (top-level backend directories, or `route:/<group>` route groups) this shard audits first. */
-  readonly domains: readonly string[]
-  /** Repo-wide common directory prefix the domains sit under. */
-  readonly prefix: readonly string[]
-  /** Knowledge-index entries (operations) this shard audits: scales its reasoning turn cap. */
-  readonly ops: number
-}
-
-/** Whether `file` falls in one of the shard's own domains. */
-export const auditorShardOwnsFile = (shard: SwarmAuditorShard, file: string): boolean =>
-  shard.domains.includes(auditorFileDomain(file, shard.prefix))
-
-interface ShardableEntry {
-  readonly file?: string
-  readonly method?: string
-  readonly pathTemplate?: string
-}
-
-const normSourcePath = (file: string): string => file.replace(/\\/g, '/').replace(/^\.?\//, '')
-
-/** Directory segments every file shares (the repo-wide common prefix; never the file name itself). */
-function commonDirPrefix(files: readonly string[]): readonly string[] {
-  const dirs = files.map(f => normSourcePath(f).split('/').slice(0, -1))
-  if (dirs.length === 0) return []
-  let n = Math.min(...dirs.map(d => d.length))
-  for (let i = 0; i < n; i += 1) if (dirs.some(d => d[i] !== dirs[0]![i])) n = i
-  return dirs[0]!.slice(0, n)
-}
-
-/** Shard domain of a source file under the common prefix (`.` for top-level files). */
-export function auditorFileDomain(file: string, prefix: readonly string[]): string {
-  const segs = normSourcePath(file).split('/').slice(prefix.length)
-  return segs.length > 1 ? segs[0]! : '.'
-}
-
-/** Partition the knowledge index into auditor shards (a single shard below the thresholds or with < 2 domains). */
-export function planAuditorShards(entries: readonly ShardableEntry[]): SwarmAuditorShard[] {
-  const files = [...new Set(entries.flatMap(e => (e.file ? [normSourcePath(e.file)] : [])))]
-  const ops = new Set(
-    entries.flatMap(e => (e.method && e.pathTemplate ? [`${e.method} ${e.pathTemplate}`] : [])),
-  )
-  const prefix = commonDirPrefix(files)
-  const weight = new Map<string, number>()
-  for (const e of entries) {
-    // Source-bearing index: directory domains only (file-less live routes are no source work); else route groups.
-    const domain =
-      files.length > 0
-        ? e.file
-          ? auditorFileDomain(e.file, prefix)
-          : null
-        : e.pathTemplate
-          ? `route:${routeModuleOf(e.pathTemplate)}`
-          : null
-    if (domain !== null) weight.set(domain, (weight.get(domain) ?? 0) + 1)
-  }
-  const { minFiles, minOps, maxShards } = AUDITOR_SHARDING
-  const large = files.length >= minFiles || ops.size >= minOps
-  const count = large ? Math.min(maxShards, weight.size) : 1
-  if (count < 2)
-    return [{ index: 0, count: 1, domains: [...weight.keys()].sort(), prefix, ops: entries.length }]
-  const bins = Array.from({ length: count }, () => ({ load: 0, domains: [] as string[] }))
-  const ranked = [...weight].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
-  for (const [domain, w] of ranked) {
-    const bin = bins.reduce((lo, b) => (b.load < lo.load ? b : lo))
-    bin.load += w
-    bin.domains.push(domain)
-  }
-  return bins.map((b, index) => ({ index, count, domains: b.domains.sort(), prefix, ops: b.load }))
-}
-
-const SHARD_DIRECTIVE_DOMAINS = 12 // kovo-cap: render:auditor-shard-directive (overflow counted as …+N more)
-
-/** System-prompt directive of one sharded auditor (domain-first audit; peers own the other domains). */
-export function auditorShardDirective(shard: SwarmAuditorShard): string {
-  const shown = shard.domains.slice(0, SHARD_DIRECTIVE_DOMAINS)
-  const more = shard.domains.length - shown.length
-  return (
-    `Domain shard ${shard.index + 1}/${shard.count}: audit the source under ${shown.join(', ')}` +
-    `${more > 0 ? ` …+${more} more` : ''} first; peer Code Auditor shards own the other domains. A read of a ` +
-    'file a peer shard already audited returns a dedupe note instead of its text. Emit a blueprint for every sink ' +
-    'you trace to a live entrypoint.'
-  )
-}
-
-/** Shared deduplicated audited-file ledger (`SwarmBlackboard.claimAuditedFile`). */
-export interface AuditedFilesLedger {
-  claimAuditedFile(file: string, workerId: string): string | null
-}
-
-/**
- * Sharded auditor source executor: a `readTool` call on a file outside this shard's domains that a peer shard already
- * audited returns a structured dedupe note (no re-read); every other call reaches `base` unchanged.
- */
-export function dedupedAuditorExecutor(input: {
-  readonly base: SwarmToolExecutor
-  readonly ledger: AuditedFilesLedger
-  readonly readTool: string
-  readonly ownsFile: (file: string) => boolean
-  readonly onDeduped: (file: string, auditedBy: string) => void
-}): SwarmToolExecutor {
-  return (workerId, action) => {
-    const raw = action.tool === input.readTool ? (action.path ?? action.file) : undefined
-    if (typeof raw !== 'string' || !raw.trim()) return input.base(workerId, action)
-    const file = normSourcePath(raw.trim())
-    const auditedBy = input.ledger.claimAuditedFile(file, workerId)
-    if (auditedBy === null || input.ownsFile(file)) return input.base(workerId, action)
-    input.onDeduped(file, auditedBy)
-    return Promise.resolve(
-      JSON.stringify({
-        ok: true,
-        deduped: true,
-        file,
-        auditedBy,
-        note: 'A peer Code Auditor shard already audited this file; continue in your own domain.',
-      }),
-    )
-  }
-}
-
-/** Aggregate of every auditor shard's summary (turns + blueprints summed; a run-ending shard stop wins). */
-export function aggregateAuditorSummaries(
-  summaries: readonly CodeAuditorSummary[],
-): CodeAuditorSummary | null {
-  if (summaries.length === 0) return null
-  if (summaries.length === 1) return summaries[0]!
-  const ending =
-    summaries.find(s => s.stopReason === 'terminated') ?? summaries[summaries.length - 1]!
-  return {
-    ...ending,
-    workerId: summaries.map(s => s.workerId).join('+'),
-    turnsUsed: summaries.reduce((n, s) => n + s.turnsUsed, 0),
-    blueprintsEmitted: summaries.reduce((n, s) => n + s.blueprintsEmitted, 0),
-  }
-}
-
-/**
- * Run one Code Auditor shard: a single shard runs the plain loop; a sharded one audits its own domains first (system
- * directive) and reads through the board's deduplicated audited-file ledger.
- */
-export function runCodeAuditorShard(
-  opts: RunCodeAuditorOptions,
-  shard: SwarmAuditorShard,
-  onDeduped: (file: string, auditedBy: string) => void,
-): Promise<CodeAuditorSummary> {
-  // Every shard's turns carry its size: the reasoning-pool governor scales the shard's turn cap with it.
-  const driver: typeof opts.driver = req => opts.driver({ ...req, shardOps: shard.ops })
-  if (shard.count < 2) return runCodeAuditorLoop({ ...opts, driver })
-  const directive = auditorShardDirective(shard)
-  return runCodeAuditorLoop({
-    ...opts,
-    driver: req => driver({ ...req, system: `${req.system}\n\n${directive}` }),
-    executeSource: dedupedAuditorExecutor({
-      base: opts.executeSource,
-      ledger: opts.host.blackboard,
-      readTool: READ_SOURCE_TOOL.name,
-      ownsFile: file => auditorShardOwnsFile(shard, file),
-      onDeduped,
-    }),
-  })
-}
-
 type SwarmEventSink = (kind: string, detail: Record<string, unknown>) => void
+
+/**
+ * The run's ONE white-box Code Auditor (CAM) run: a crash settles to a structured zero-turn summary (`worker_crashed`).
+ * `stop` = the auditor ended the run (a run-stop crash, or a run-scoped termination).
+ */
+export async function runSwarmCodeAuditor(
+  opts: RunCodeAuditorOptions,
+  emit: SwarmEventSink,
+): Promise<{ readonly summary: CodeAuditorSummary; readonly stop: boolean }> {
+  try {
+    const summary = await runCodeAuditorLoop(opts)
+    const terminated = summary.stopReason === 'terminated'
+    return { summary, stop: terminated && summary.terminationReason !== 'request_aborted' }
+  } catch (err) {
+    const stop = opts.host.isRunStop(err)
+    emit('worker_crashed', { workerId: opts.workerId, error: swarmErrorText(err) })
+    const stopReason = stop ? 'aborted' : 'driver_error'
+    return {
+      summary: { workerId: opts.workerId, turnsUsed: 0, blueprintsEmitted: 0, stopReason },
+      stop,
+    }
+  }
+}
 
 /**
  * Per-coordinator tool-result meter: per-tool result bytes into the run token telemetry (`topToolResultDrivers`; a
@@ -380,7 +235,7 @@ export function renderRouteCatalog(routes: readonly GridRoute[]): string {
 }
 
 /** C17-E12 Sibling-Sweep plan of one kernel-confirmed finding: dedupe key, route module, sibling routes, brief. */
-export function siblingSweepPlan(finding: SwarmConfirmedFinding, routes: readonly GridRoute[]) {
+function siblingSweepPlan(finding: SwarmConfirmedFinding, routes: readonly GridRoute[]) {
   const module = routeModuleOf(finding.pathTemplate)
   const siblings = routes
     .filter(r => r.origin === finding.origin && routeModuleOf(r.pathTemplate) === module)
@@ -394,4 +249,37 @@ export function siblingSweepPlan(finding: SwarmConfirmedFinding, routes: readonl
       : 'No catalogued siblings: discover them first.',
   ].join('\n')
   return { key: `${finding.origin}::${module}::${finding.oracle}`, module, siblings, brief }
+}
+
+/** C17-E12 Sibling-Sweep fan-out: ONE async sweep worker per origin/module/oracle across the run's confirmed findings. */
+export class SwarmSiblingSweeps {
+  private readonly swept = new Set<string>()
+  private accepted = 0
+
+  get spawned(): number {
+    return this.accepted
+  }
+
+  fanOut(
+    finding: SwarmConfirmedFinding,
+    routes: readonly GridRoute[],
+    spawnWorker: (req: SwarmSpawnRequest) => SwarmSpawnResult,
+    emit: SwarmEventSink,
+  ): void {
+    const { key, module, siblings, brief } = siblingSweepPlan(finding, routes)
+    if (this.swept.has(key)) return
+    this.swept.add(key)
+    const res = spawnWorker({
+      role: 'sibling_sweep',
+      brief,
+      focus: { origin: finding.origin, module },
+      parentId: finding.workerId,
+    })
+    if (res.accepted) this.accepted += 1
+    emit('swarm.sibling_sweep.spawned', {
+      findingId: finding.findingId,
+      accepted: res.accepted,
+      siblings: siblings.length,
+    })
+  }
 }

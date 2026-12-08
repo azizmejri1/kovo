@@ -51,7 +51,6 @@ import {
   SWARM_HIGH_IMPACT_MIN_SHARE,
   SWARM_WORK_CLASS_LEASES,
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
-import { planAuditorShards } from '../src/server/engine/swarm-coordinator-helpers.ts'
 
 /** A standard 15m run: the duration-scaled global turn budget (900s x 1.2 turns/s). */
 const STANDARD_RUN_TURNS = 1080
@@ -472,18 +471,7 @@ describe('Code Auditor reasoning pool', () => {
     assert.equal(cap(Number.NaN, Number.POSITIVE_INFINITY).cap, 24, 'non-finite inputs => default')
   })
 
-  it('planned shards carry their size into the governor; a larger shard keeps the reasoning pool longer', async () => {
-    const dirs = ['billing', 'accounts']
-    const entries = Array.from({ length: 900 }, (_, i) => ({
-      file: `srv/api/${dirs[i % 3 === 0 ? 0 : 1]}/h${i}.ts`,
-    }))
-    const shards = planAuditorShards(entries)
-    assert.deepEqual(
-      shards.map(s => s.ops),
-      [600, 300],
-      'bin-packed domain load',
-    )
-    assert.equal(planAuditorShards(entries.slice(0, 40))[0]!.ops, 40, 'single shard = every entry')
+  it('a mission carries its size into the governor; a larger mission keeps the reasoning pool longer', async () => {
     const h = harness(true, null)
     for (let i = 0; i < 70; i += 1) {
       await h.drive('code-auditor-small', 'reasoning', 0, 300)
