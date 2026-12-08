@@ -86,8 +86,11 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
   const oauthStates = new Map<string, string>()
   const idp = new Map<string, { subject: string; email: string }>()
   const adminNotes = new Map<string, string>()
-  /** C32: owner-only notes and team-readable announcements (`teamReadable`), keyed by id. */
-  const posts = new Map<string, Owned & { title: string; body: string; teamReadable: boolean }>()
+  /** C32: admin notes (owner-only when `draft`) and team-readable announcements (`teamReadable`), keyed by id. */
+  const posts = new Map<
+    string,
+    Owned & { title: string; body: string; teamReadable: boolean; draft: boolean }
+  >()
   const hex = (k: string) => createHash('sha256').update(`${seed}:${k}:${mintN++}`).digest('hex')
   const token = (prefix: string): string => `${prefix}_${hex(prefix).slice(0, 24)}`
   const issue = (persona: PersonaId): Pair => {
@@ -215,6 +218,7 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
           title: String(b.title),
           body: String(b.body),
           teamReadable,
+          draft: b.draft === true,
         })
         return ok({ post: { id, title: String(b.title) } }, 201)
       }
@@ -223,14 +227,15 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
         const post = posts.get(seg.at(-1) ?? '')
         if (!post || post.tenant !== tenantOf(me) || post.teamReadable !== (at(1) !== 'admin'))
           return denied(404, 'not_found')
-        if (!post.teamReadable && myRole === 'member') return denied(403, 'forbidden')
+        // Object-level READ gate: members read published admin notes; a draft is owner-only.
+        if (!post.teamReadable && post.draft && myRole === 'member') return denied(403, 'forbidden')
         return ok({ post })
       }
       case 'GET /api/search': {
         // Member-safe search: only what the caller may read (flaw: owner-only notes leak through the side door).
-        const mayRead = (x: { tenant: string; teamReadable: boolean }) =>
+        const mayRead = (x: { tenant: string; teamReadable: boolean; draft: boolean }) =>
           x.tenant === tenantOf(me) &&
-          (x.teamReadable || myRole !== 'member' || flaws.has('side_door'))
+          (x.teamReadable || !x.draft || myRole !== 'member' || flaws.has('side_door'))
         const results = [...posts.values()]
           .filter(mayRead)
           .map(x => ({ id: x.id, snippet: x.body }))

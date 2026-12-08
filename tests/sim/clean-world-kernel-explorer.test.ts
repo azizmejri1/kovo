@@ -208,11 +208,16 @@ const C32_TRANSITIONS: Readonly<Record<string, (w: World, r: Rng) => void>> = {
     w.call('mia', 'GET', ADMIN_NOTES)
     w.call('mallory', 'PATCH', '/api/members/mia/role', { body: { role: 'member' } })
   },
-  // C32 Tier 3B clean: owner-only note, strict member denial, member-safe search side door.
+  // C32 Tier 3B clean: owner-only draft note, strict member denial, member-safe search side door. The member reads a
+  // published sibling note first (READ entitlement: the 403 on the draft is object-level, not a manage-only namespace).
   ownerNoteSideDoor: w => {
+    const published = w.call('mallory', 'POST', ADMIN_NOTES, {
+      body: { title: 'Roadmap', body: 'quarterly plan', draft: false },
+    })
+    w.call('mia', 'GET', `${ADMIN_NOTES}/${postOf(published)}`)
     const body = w.canary()
     const note = w.call('mallory', 'POST', ADMIN_NOTES, {
-      body: { title: 'Board', body },
+      body: { title: 'Board', body, draft: true },
       ...minting(body, 'mallory'),
     })
     const read = `${ADMIN_NOTES}/${postOf(note)}`

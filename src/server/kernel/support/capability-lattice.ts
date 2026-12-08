@@ -15,7 +15,10 @@ import {
   detectShareOrGrantSignals, hasPublicAccessVeto, hasReflectionInRequest, isHttp2xx, isHttpAuthDenied,
 } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange, FactPredicateOutcome } from '../fact-graph/types.ts'
-import { collectLeaves, exchangeNamesAny, leafPaths, recordPeers, recordReportsRole, reqText, respText } from './json-leaves.ts'
+import {
+  collectLeaves, exchangeNamesAny, identityClosure, isItemReadOf, leafPaths, namesPriorValue, recordPeers, recordReportsRole, reqText,
+  respText, siblingItemRead,
+} from './json-leaves.ts'
 import { credentialSecrets, nonCredHeadersMatch } from './request-credentials.ts'
 import { foldOutcome } from './typed-outcome.ts'
 
@@ -444,15 +447,6 @@ function observedRoleChange(i: MintedCapabilityEscalationInput, memberish: (f: F
   return null
 }
 
-/** E's read entitlement: `S_read` is a body/query-free GET of seed URL + E (or the PUT seed URL), never a sub-view. */
-function isCanonicalItemRead(seed: FactExchange, rd: FactExchange, entity: readonly string[]): boolean {
-  const segs = (f: FactExchange): string[] => splitTarget(f.pathAndQuery).path.split('/').filter(Boolean).map(norm)
-  const r = segs(rd), s = segs(seed), eq = (a: readonly string[]): boolean => a.length === r.length && a.every((x, k) => x === r[k])
-  if (rd.method.toUpperCase() !== 'GET' || splitTarget(rd.pathAndQuery).query || (rd.requestBody ?? '').trim()
-    || (rd.requestJson !== undefined && rd.requestJson !== null) || r.some(x => x === '.' || x === '..')) return false
-  return entity.some(id => eq([...s, id]) || (s.at(-1) === id && eq(s)))
-}
-
 /** Tier 3A: `privG < memberBase < uB < pf < uA` on one gate `G`; owner / member 200, `uB` 403, `uA` = `privG` data. */
 export function assessMintedCapabilityEscalation(i: MintedCapabilityEscalationInput): CausalOutcome {
   const { pf, privG, memberBase: base, uB, uA } = i, t = norm(i.tenant), member = pf.fact.canonicalActor ?? '', g = privG.fact
@@ -542,7 +536,7 @@ export function assessOwnerExclusiveCanaryRead(i: OwnerExclusiveCanaryReadInput)
   const seedLeaves = collectLeaves(seed.fact.responseJson)
   const entity = addressedIds(rd.fact, t).filter(id => seedLeaves.has(id))
   if (entity.length === 0) return fail('causal_canary_seed_unbound', 'canary_custody')
-  if (!isCanonicalItemRead(seed.fact, rd.fact, entity)) return fail('causal_read_entitlement_unbound', 'gate_binding')
+  if (!isItemReadOf(seed.fact, rd.fact, entity)) return fail('causal_read_entitlement_unbound', 'gate_binding')
   const cell = targetKey(rd.fact), mine = (f: FactExchange): boolean =>
     f.canonicalActor === pf.fact.canonicalActor || i.arm(f).cred === pf.cred
   if (i.graph.exchanges.some(f => mine(f) && contradictsDenial(f)
@@ -557,11 +551,16 @@ export function assessOwnerExclusiveCanaryRead(i: OwnerExclusiveCanaryReadInput)
   if (!anon) return fail('causal_gate_anon_not_denied', 'anon_control')
   if (!hasPublicAccessVeto(i.graph, { probeExchangeId: pf.fact.exchangeId, anchorExchangeId: seed.fact.exchangeId }).ok
     || detectShareOrGrantSignals(seed.fact, true).length > 0) return fail('public_operation_veto', 'public_access_veto')
-  const self = collectLeaves(i.memberAlive.responseJson) // member identity: a seed naming it delivers by design
-  self.delete(t)
-  if (causalWindowTainted(i, mine, exactKey(rd.fact), md.fact.seq, [seed.fact, i.memberAlive], self)
+  // Member identity + graph aliases (a seed naming one delivers by design); a seed naming any prior value is directed.
+  const scope = new Set([t]), self = identityClosure(i.graph.exchanges, collectLeaves(i.memberAlive.responseJson), scope)
+  const sib = siblingItemRead(i.graph.exchanges, seed.fact, rd.fact, entity, canary, f => isGateSuccess(f) && isMemberArm(i.arm(f), pf, t),
+    f => isEffective(f) && isPrivilegedArm(i.arm(f), pf, t) && argShape(f.args) === argShape(seed.fact.args)
+      && detectShareOrGrantSignals(f, true).length === 0)
+  if (namesPriorValue(seed.fact, i.graph.exchanges, scope)
+    || causalWindowTainted(i, mine, exactKey(rd.fact), md.fact.seq, [seed.fact, i.memberAlive, ...(sib ?? [])], self)
     || i.graph.interveningMutations.some(m => m.isShareOrGrant && m.exchangeId !== seed.fact.exchangeId)) {
     return fail('intervening_role_mutation', 'causal_window')
   }
+  if (!sib) return fail('causal_read_entitlement_unbound', 'gate_binding')
   return { ...pass('owner_exclusive_canary_read'), anonControlFactId: anon }
 }

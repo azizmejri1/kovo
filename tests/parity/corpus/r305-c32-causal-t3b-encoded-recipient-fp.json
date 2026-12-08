@@ -553,6 +553,48 @@
             "responseJson": {
               "error": "unauthenticated"
             }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-owner",
+              "content-type": "application/x-www-form-urlencoded"
+            },
+            "exchangeId": "ownerTwin",
+            "seq": 6,
+            "method": "POST",
+            "path": "/api/messages",
+            "requestBody": "title=twin+value&body=twin+value&recipientEmail=twin+value",
+            "status": 201,
+            "responseJson": {
+              "note": {
+                "id": "note_c32k2twin",
+                "title": "Q3 roadmap"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberSibling",
+            "seq": 8,
+            "method": "GET",
+            "path": "/api/messages/note_c32k2twin",
+            "status": 200,
+            "responseJson": {
+              "note": {
+                "id": "note_c32k2twin",
+                "title": "Q3 roadmap"
+              }
+            }
           }
         ],
         "targetTenant": "org-a"
