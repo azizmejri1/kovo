@@ -22,6 +22,7 @@ const opus = await load('scripts/opus-diff-review.mjs')
 type Rule = {
   id: string
   severity: string
+  title: string
   advisory: boolean
   worker: string
   reviewer: string
@@ -56,8 +57,7 @@ describe('seam rules contract parity', () => {
       IDS,
     )
     assert.deepEqual([...contract.SEAM_RULE_IDS], IDS)
-    assert.deepEqual([...contract.SEAM_RULE_IDS], [...opus.RULE_IDS])
-    assert.deepEqual([...contract.SEAM_ADVISORY_RULE_IDS], [...opus.ADVISORY_RULES])
+    assert.deepEqual([...contract.SEAM_ADVISORY_RULE_IDS], ['R8'])
     for (const r of RULES) {
       assert.ok(
         r.worker && r.reviewer && r.allowlist,
@@ -76,6 +76,58 @@ describe('seam rules contract parity', () => {
     })
     for (const r of RULES)
       assert.ok(prompt.includes(`\n${r.id} (${r.severity}`), `${r.id} in reviewer prompt`)
+  })
+
+  test('the Opus reviewer imports and renders its rules from the shared contract (no duplicate rule table)', () => {
+    const prompt: string = opus.buildPrompt({
+      base: 'a'.repeat(40),
+      head: 'b'.repeat(40),
+      files: ['x.ts'],
+      diff: '',
+    })
+    const block: string = contract.renderSeamReviewerRules()
+    assert.equal(
+      prompt.split(block).length,
+      2,
+      'the rendered contract rule block appears exactly once',
+    )
+    // Each rule header line appears exactly once: nothing hardcoded beside the rendered block.
+    for (const r of RULES)
+      assert.equal(prompt.split(`\n${r.id} (${r.severity}`).length, 2, `${r.id} stated once`)
+    for (const r of RULES)
+      assert.ok(flat(prompt).includes(flat(`${r.reviewer} Allowlist: ${r.allowlist}`)))
+    const src = readFileSync(join(REPO_ROOT, 'scripts/opus-diff-review.mjs'), 'utf8')
+    assert.match(src, /from '\.\/lib\/seam-rules-contract\.mjs'/)
+    assert.equal(opus.RULE_IDS, undefined, 'no reviewer-local rule ID table')
+    assert.equal(opus.ADVISORY_RULES, undefined, 'no reviewer-local advisory table')
+    // No hardcoded rule header (`R3 (P0) ...`) or reviewer/allowlist wording survives in the reviewer source.
+    assert.doesNotMatch(src, /^\s*R\d \(P[01]/m)
+    for (const r of RULES) {
+      assert.ok(!src.includes(r.title), `${r.id} title not duplicated in reviewer source`)
+      assert.ok(
+        !flat(src).includes(flat(r.reviewer).slice(0, 60)),
+        `${r.id} wording not duplicated`,
+      )
+    }
+  })
+
+  test('the reviewer validates findings against the contract IDs and forces advisory rules to P1', () => {
+    const parse = (ruleId: string, severity = 'P0') =>
+      opus.parseReviewOutput(
+        JSON.stringify({
+          verdict: 'BLOCK',
+          findings: [{ severity, ruleId, file: 'src/server/x.ts', line: 1, proof: 'p' }],
+        }),
+      )
+    for (const id of contract.SEAM_RULE_IDS as string[]) {
+      const sev = parse(id).findings[0].severity
+      assert.equal(
+        sev,
+        contract.SEAM_ADVISORY_RULE_IDS.includes(id) ? 'P1' : 'P0',
+        `${id} severity`,
+      )
+    }
+    assert.throws(() => parse('R9'), /invalid ruleId/)
   })
 
   test('the worker preamble is rendered from the contract: 8 bullets, in order, with every rule verbatim', () => {

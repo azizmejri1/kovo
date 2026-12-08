@@ -40,6 +40,7 @@ import {
   RUNAWAY_CEILING_SEC, SHARD_DIFF_BYTES, STALL_TIMEOUT_SEC, armReviewWatchdog, cutAtLine, findDeltaState, planDeltaShard, planDiffShards,
   readShardCache, resolveReviewCacheDir, reviewerIdentity, sha256, shardCacheKey, writeDeltaState, writeShardCache,
 } from './lib/opus-review-cache.mjs'
+import { SEAM_ADVISORY_RULE_IDS, SEAM_RULE_IDS, renderSeamReviewerRules } from './lib/seam-rules-contract.mjs'
 import { writeFileAtomic } from './sync-priorities.mjs'
 
 /** Per-shard runaway ceiling (`--timeout-sec`); merge-batch sizes its backstop from it. */
@@ -47,9 +48,16 @@ export const DEFAULT_TIMEOUT_SEC = RUNAWAY_CEILING_SEC
 /** Per-shard no-output stall watchdog (`--stall-sec`). */
 export const DEFAULT_STALL_SEC = STALL_TIMEOUT_SEC
 export const REVIEW_MODEL = DEFAULT_EXPECTED_MODEL
-export const RULE_IDS = Object.freeze(['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8'])
-/** R8 (layer / god-file creep) is advisory: always P1, never blocks a merge. */
-export const ADVISORY_RULES = Object.freeze(['R8'])
+/**
+ * Rule IDs, severities, advisory rules, and reviewer wording all come from the shared seam contract
+ * (`scripts/lib/seam-rules-contract.mjs`) — the same source the worker preamble renders from.
+ */
+const REVIEWER_RULES_TEXT = renderSeamReviewerRules()
+const RULE_SPAN = `${SEAM_RULE_IDS[0]}-${SEAM_RULE_IDS.at(-1)}`
+const VERDICT_SHAPE =
+  '{"verdict":"PASS"|"BLOCK","findings":[{"severity":"P0"|"P1",' +
+  `"ruleId":"${SEAM_RULE_IDS[0]}".."${SEAM_RULE_IDS.at(-1)}","file":"repo/relative/path","line":123,` +
+  '"edge":"optional caller->callee edge","proof":"concise proof"}]}'
 /** Bounded audit history kept in the queue file (`entries` from this gate, `waves` from wave-post-review). */
 export const QUEUE_MAX_ENTRIES = 500
 export const QUEUE_MAX_WAVES = 200
@@ -150,35 +158,15 @@ VERIFICATION CONTRACT (full depth, no turn budget):
 - Report only findings you verified; drop a candidate only after you falsified it.
 
 EXHAUSTIVE CONTRACT (one pass, no follow-up rounds):
-- Check EVERY rule R1-R8 against EVERY file in the diff below, file by file. Do not stop after the first one or
+- Check EVERY rule ${RULE_SPAN} against EVERY file in the diff below, file by file. Do not stop after the first one or
   two findings: report EVERY P0 violation in EVERY file shown, each as its own finding.
 - A missed violation costs a full extra merge round; a complete list in this single reply is the goal.
 
 Rules (report a finding only when the rule is clearly violated AND not covered by its allowlist):
-R1 (P0) Hollow wiring & orphan exports: a new export/tool/option/return field with no live production caller in
-   src/ or worker/, or a caller that silently drops a meaningful return field (e.g. redirect, SurfaceDelta,
-   credentialFingerprint, codeLocations). Allowlist: test helpers under tests/; CLI entry points in scripts/.
-R2 (P0) Semantic regex / keyword heuristics: regexes or hardcoded English word lists that guess auth, roles,
-   sensitivity, PII, or error semantics (e.g. matching words like admin/owner/billing/secret, or a path
-   substring check for an admin segment). Allowlist: wire/protocol/syntax parsers (HTTP headers, URL
-   templates, UUID/JWT format, ANSI stripping, AST tokens, git trailers, CLI flags).
-R3 (P0) Arbitrary unscaled caps: magic .slice(0, N), fixed limits, or silent array truncation in src/server/**
-   or worker/**. Allowlist: ceilings registered in src/server/run-safety-budgets.ts with truncation telemetry.
-R4 (P0) Target-app heuristics: hardcoded benchmark/target app names or app-specific routes/tables inside
-   src/server/** or worker/**. Allowlist: benchmarks/**, foundry/**, tests/**.
-R5 (P0) Pipeline feature flags & dual paths: new default-OFF pipeline/stage flags (KOVO_V*, KOVO_ENABLE_*, ...)
-   or a second implementation added beside an existing path instead of replacing it. Allowlist: operational
-   config (KOVO_DATA_DIR, timeouts, KOVO_OFFLINE, opt-out kill switches).
-R6 (P0) Mode parity & silent fallbacks: catch {} error erasure, silent {} tool-arg fallback, or a shared
-   capability wired into only agentic or only --no-llm mode. Allowlist: explicit non-fatal telemetry in
-   telemetry.ts; best-effort cleanup catches with a comment.
-R7 (P0 for leaks that grow per run, else P1) State / cache / budget leaks: mutating messages[0] (KV prefix
-   drift), unbounded per-run maps/buffers, missing canaryRunId or cleanup.
-R8 (P1 only, never blocks) Layer & god-file creep: leaky cross-layer imports (e.g. engine/ running raw SQL),
-   duplicated tool/contract tables, new god-functions.
+${REVIEWER_RULES_TEXT}
 
 Reply with STRICT JSON ONLY (no prose, no markdown fences), exactly this shape:
-{"verdict":"PASS"|"BLOCK","findings":[{"severity":"P0"|"P1","ruleId":"R1".."R8","file":"repo/relative/path","line":123,"edge":"optional caller->callee edge","proof":"concise proof"}]}
+${VERDICT_SHAPE}
 Use "verdict":"PASS" with "findings":[] when nothing qualifies.
 
 Changed production files (${allFiles.length}):
@@ -197,7 +185,7 @@ Report a prior finding again (same ruleId + file) when it still holds; omit it o
 ` : ''}${deltaFrom ? `
 DELTA RE-REVIEW: the diff below is ONLY the delta ${deltaFrom}..${head} of this shard (${deltaFiles.length} changed file(s));
 the rest of the shard was reviewed last round and was clean apart from the prior findings above. Check every
-rule R1-R8 exhaustively against the delta; do not re-audit unchanged code beyond what verifying them needs.
+rule ${RULE_SPAN} exhaustively against the delta; do not re-audit unchanged code beyond what verifying them needs.
 ` : ''}${truncated ? `
 DIFF EXCERPT: showing ${diffBytes} of ${totalDiffBytes} bytes (per-file cap ${MAX_PROMPT_DIFF_BYTES}). The diff of each file below
 alone exceeds the cap and is shown as a leading excerpt; Grep them ONLY for the newly introduced symbols named
@@ -210,7 +198,9 @@ ${diff}
 }
 
 /** Review-contract version for the verdict cache: any prompt/contract edit invalidates every cached verdict. */
-export const REVIEW_CONTRACT_VERSION = sha256([buildPrompt.toString(), MAX_PROMPT_DIFF_BYTES, REVIEW_MODEL].join('\n')).slice(0, 16)
+export const REVIEW_CONTRACT_VERSION = sha256(
+  [buildPrompt.toString(), REVIEWER_RULES_TEXT, VERDICT_SHAPE, MAX_PROMPT_DIFF_BYTES, REVIEW_MODEL].join('\n'),
+).slice(0, 16)
 
 /** Compact `git diff --stat` over the whole range, bounded by MAX_PROMPT_DIFF_STAT_BYTES. */
 export function collectDiffStat(cwd, base, head) {
@@ -265,8 +255,14 @@ export function parseReviewOutput(stdout, { cwd = '', expectedModel = REVIEW_MOD
   const findings = obj.findings.map((f, i) => {
     const ruleId = String(f?.ruleId || '').toUpperCase()
     const severity = String(f?.severity || '').toUpperCase()
-    if (!RULE_IDS.includes(ruleId) || !['P0', 'P1'].includes(severity)) throw new Error(`finding #${i} has invalid ruleId/severity`)
-    const out = { severity: ADVISORY_RULES.includes(ruleId) ? 'P1' : severity, ruleId, file: normalizeFile(f.file, cwd), line: Number.isInteger(f.line) ? f.line : null, proof: String(f.proof || '') }
+    if (!SEAM_RULE_IDS.includes(ruleId) || !['P0', 'P1'].includes(severity)) throw new Error(`finding #${i} has invalid ruleId/severity`)
+    const out = {
+      severity: SEAM_ADVISORY_RULE_IDS.includes(ruleId) ? 'P1' : severity,
+      ruleId,
+      file: normalizeFile(f.file, cwd),
+      line: Number.isInteger(f.line) ? f.line : null,
+      proof: String(f.proof || ''),
+    }
     if (f.edge) out.edge = String(f.edge)
     return out
   })
