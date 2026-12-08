@@ -185,18 +185,58 @@ gate runs once, on the merged tree (`merge-stream.sh` / `merge-batch.mjs`; for a
 cutover wave, once on `agents/c<N>-cutover`). The same rule lives in
 `room-manager` pace rule 7.
 
-**`<= 15m` wave slices + split-on-timeout.** Size every DAG stream to finish in
-`<= 15` minutes (one seam, `<= 2` files, one milestone) and give it a
+**Pre-launch `<= 4–5` file / `<= 12m` slices + split-on-timeout.** Size every
+DAG stream BEFORE launch to `<= 4–5` leased files and `<= 12` minutes (one seam,
+one milestone). Split an oversized stream at planning time; never launch it and
+wait for a 20–25m timeout to split it. Keep multi-stream cross-edge cutovers on
+`agents/c<N>-cutover`. Give every stream a
 `"lease": ["<glob>", …]` in the `--dag` manifest — `kovo-dispatch --dag`
 rejects concurrent jobs with overlapping lease globs and fails a job whose
-commits leave its lease (`DAG_LEASE_VIOLATION`). A stream that hits
+own commits leave its lease (`DAG_LEASE_VIOLATION`). The audit counts only the
+job's own commits against its merge target, so a rebase onto a newer `main` is
+never charged with other streams' work. Auto-maintained ledgers
+(`scripts/path-moves.json`, `strict-scope-baseline.json`, `clone-baseline.json`)
+pass unless the job sets `"allowLedgers": false`. A stream that hits
 `--timeout-sec` (exit `124`) or exits `42` without a new commit is split into
-`<= 15m` slices (disjoint leases, or a `dependsOn` chain when they share files),
+`<= 12m` slices (disjoint leases, or a `dependsOn` chain when they share files),
 never re-run whole with a longer timeout. A red merged-tree gate greens via
 `node scripts/kovo-dispatch-greening.mjs --gate-log <log> [--opus-json <p0.json>]
 --out <dag.json> [--base-ref agents/c<N>-cutover]` (disjoint leased micro-repairs
 + one serialized `ratchet` node), dispatched with `kovo-dispatch.mjs --dag`
 (see `room-manager` pace rule 8).
+
+### 5. Mid-Wave Telemetry Checkpoint + Mandatory 4-Lens Seam Audit
+
+- **Mid-wave checkpoint.** When the Wave-0 non-kernel spine streams land, run
+  one fast live/cassette checkpoint on the merged tree (the 2–3m single-target
+  `kovo-bench --record-cassettes` loop, or `$0` `--playback-cassettes`, plus
+  `recall-death-map.mjs`). Feed the measured gaps directly into Wave-1 briefs
+  instead of waiting for the end-of-wave cert.
+- **The 4-lens seam audit is never optional.** Green per-stream `worker-gate.sh`
+  runs do not prove that the seams are wired. Always run the ~2.5m read-only
+  4-lens seam audit ([`room-manager` §6 B](../room-manager/SKILL.md#anti-debt-protocol-execution)) on the
+  merged tree. Close every `hollow` / `broken` edge before ticking `Exit Gate`.
+
+### 6. Kernel Councils: Adversarial Clean-Twin Counterexample Checklist
+
+Any council whose blueprint touches `src/server/kernel/**` MUST include a
+counterexample proof table in its blueprint. Each row is a clean twin that must
+stay `confirmed: false`, plus the guard that rejects it:
+
+| Counterexample | Must hold |
+| :--- | :--- |
+| Self-ID attestation | A foreign or membership-wrapper ID can never stand in for the caller's own attested ID |
+| Parent / FK ID aliasing | A parent or foreign-key ID matching the target ID is not an ownership proof |
+| Non-REST transport parity | GraphQL / RPC / form transports go through the same premises as REST |
+| Intervening grants | A grant issued between the control and variant requests refutes the finding |
+| Create-into-restricted-collection | A create that lands in a collection the actor may legitimately write is not a bypass |
+| Missing-header CSRF `403` | A `403` caused by a missing CSRF header is neither a bypass nor an authorization-denial premise |
+
+Every R3-05 kernel stream's initial lease also pre-includes
+`src/server/verify/leads/reject-lattice.ts`,
+`src/server/verify/leads/refuted-reject-codes.ts`,
+`scripts/kernel-manifest.json`, and `scripts/kernel-guards-baseline.json`.
+This avoids mid-wave lease bounces when new reject codes or guards are added.
 
 ---
 
@@ -256,8 +296,17 @@ Launch it as **one** background task from the repo checkout
 (`WaitMsBeforeAsync: 500`):
 
 ```bash
-node scripts/kovo-dispatch.mjs --batch "<artifactDir>/scratch/council-<slug>.jobs.json" --timeout-sec 3600
+node scripts/kovo-dispatch.mjs --batch "<artifactDir>/scratch/council-<slug>.jobs.json" --pool remote --timeout-sec 3600
 ```
+
+- **`--pool remote` is the council default** so read-only seats never stall
+  behind the `local` `POOL_FLOOR`; drop it only when every remote node is down.
+- **Claude seats print, never `Write`.** Each Claude prompt file ends with
+  "print your complete 6-section markdown proposal as your final stdout answer".
+  `--mode research` sessions are read-only (`Read,Grep,Glob`): telling them to
+  call `Write` or save to `scratch/` makes them burn turns or end with a stub.
+  `kovo-dispatch --out` captures stdout. Only the Gemini seats write to
+  `scratch/` ([Step 2b](#step-2b--always-spawn-the-2-gemini-seats-in-parallel)).
 
 - `scripts/kovo-dispatch.mjs` places each seat through `scripts/pool-scheduler.mjs`
   on the node with the most headroom (`local` vs `kovo-worker-1`), runs it
@@ -347,7 +396,7 @@ Write `<artifactDir>/<slug>-architecture.md` with `ArtifactMetadata: { UserFacin
    across the whole blueprint into Wave 0 (launched simultaneously in one `--batch`), and auto-chain only hard-dependent
    / atomic-cutover streams into Wave 1+ the instant their blocker merges. Only separate a wave behind an experimental
    gate when a concrete, named falsifying unknown genuinely makes downstream code speculative. Every wave carries hard
-   numeric exit criteria, and every stream is a `<= 15m` slice with a declared file `lease`
+   numeric exit criteria, and every stream is a `<= 4–5` file / `<= 12m` slice with a declared file `lease`
    ([§4](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard)). Apply the [Zero-Bounce
    rule](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard): each Wave-0 stream is either a self-contained
    wired vertical slice reachable from a real `main` entrypoint, or lands on the shared `agents/c<N>-cutover` integration
