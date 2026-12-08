@@ -87,11 +87,12 @@ describe('sync-remote-main: pool discovery + CLI parsing', () => {
     assert.deepEqual(sync.resolveTargets(sync.parseArgs(['--remote-repo', '/x/y']), { env }).map((t: { repoDir: string }) => t.repoDir), ['/x/y', '/x/y'])
   })
 
-  it('reads compute-pool.json from KOVO_STATE_DIR, else defaults to kovo-worker-1 + kovo-worker-2 at ~/guardian-lab/repo', () => {
+  it('reads compute-pool.json from KOVO_STATE_DIR, else defaults to kovo-worker-1..3 at ~/guardian-lab/repo', () => {
     const state = fresh('pool')
     assert.deepEqual(sync.resolveTargets(sync.parseArgs([]), { env: { KOVO_STATE_DIR: state } }), [
       { name: 'kovo-worker-1', host: 'kovo-worker-1', repoDir: '~/guardian-lab/repo' },
       { name: 'kovo-worker-2', host: 'kovo-worker-2', repoDir: '~/guardian-lab/repo' },
+      { name: 'kovo-worker-3', host: 'kovo-worker-3', repoDir: '~/guardian-lab/repo' },
     ])
     writeFileSync(join(state, 'compute-pool.json'), JSON.stringify({ nodes: ['local', 'box-a', { name: 'box-b', disabled: true }] }))
     assert.deepEqual(sync.resolveTargets(sync.parseArgs([]), { env: { KOVO_STATE_DIR: state } }).map((t: { host: string }) => t.host), ['box-a'])
