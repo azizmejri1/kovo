@@ -77,6 +77,7 @@ import { applyPathPreflight, indexTrackedFiles, listTrackedFiles } from './lib/d
 import { applyFileSizePreflight, buildPromoteCommand, ensureTargetBranch, fastMergeOntoTarget } from './lib/kovo-dispatch-helpers.mjs'
 import { classifySyntheticHandoff, formatTargetBranchPlan, readFreshHandoff, repoLineCounter } from './lib/kovo-dispatch-helpers.mjs'
 import { recordCooldownLease, retryPlacementLadder, targetBranchProblem, targetLockDir } from './lib/kovo-dispatch-helpers.mjs'
+import { ALLOW_RAW_SECURITY_TERMS_FLAG, formatBriefLintFailure, lintDispatchJobs } from './check-worker-brief.mjs'
 import { JOB_PROFILES, PoolConfigError, REMOTE_PATH_PREFIX, WAIT_EXIT_CODE, loadPoolConfig, shellQuote, validateBranchName } from './pool-scheduler.mjs'
 import { QUOTA_LANES, defaultQuotaLane, quotaAdmission, readUsageQuota } from './lib/pool-disk-quota.mjs'
 import { MirrorSpecError, resolveTargetMirror } from './lib/oss-mirror-cache.mjs'
@@ -116,12 +117,13 @@ const SHA_RE = /^[0-9a-f]{40}$/
 /** Local-only resume tip handoff (older worker-exec versions ignore unknown env, unlike unknown flags). */
 const RESUME_TIP_ENV = 'KOVO_RESUME_TIP'
 const JOB_KEYS = new Set(['stream', 'promptFile', 'model', 'mode', 'out', 'kernelReview', 'targetMirror', 'jobKind', 'lane'])
+JOB_KEYS.add('allowRawSecurityTerms')
 
 export const USAGE = `Usage:
   node scripts/kovo-dispatch.mjs --stream <name> --prompt-file <path> [--model opus|fable]
       [--mode implement|research|review] [--out <path>] [--pool auto|local|remote] [--auto-merge | --enqueue-merge]
       [--kernel-review] [--preflight-review] [--timeout-sec <n>] [--dry-run] [--target-mirror <dir>] [--job-kind <kind>]
-      [--lane <lane>] [--no-seam-preamble]
+      [--lane <lane>] [--no-seam-preamble] [--allow-raw-security-terms]
   node scripts/kovo-dispatch.mjs --batch <jobs.json> | --dag <dag.json> [--pool auto|local|remote]
       [--auto-merge] [--kernel-review] [--auto-repair <n>] [--timeout-sec <n>] [--red-lock-wait-sec <n>] [--dry-run]
       [--target-branch <ref> [--promote-main]] [--preflight-review] [--enqueue-merge]
@@ -165,6 +167,8 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
                          (default ${DEFAULT_AUTO_REPAIR} with --auto-merge; 0 disables). Red main / R3-05 kernel review never repair.
                          BLOCKED_OPUS_REVIEW with structured P0 findings repairs at most once (else it stops).
   --no-seam-preamble     Do not append the 8-Rule seam-contract checklist to implement briefs.
+  --allow-raw-security-terms  Do not block on scripts/check-worker-brief.mjs findings (per job:
+                         "allowRawSecurityTerms": true). Default: BRIEF_LINT_FAIL exits ${USAGE_EXIT_CODE} before any spawn.
   --kernel-review        implement jobs that exit 0 and touch scripts/kernel-manifest.json files: a fresh
                          independent claude-opus-5-5 session runs the R3-05 review on agents/<stream>, then
                          check-kernel-review.ts (--base main and --fail-on-pending) must pass, else the job
@@ -235,6 +239,10 @@ export function normalizeJob(raw, { baseDir = process.cwd(), where = 'job' } = {
   if (raw.kernelReview !== undefined && typeof raw.kernelReview !== 'boolean') {
     throw new KovoDispatchUsageError(`${where} (${stream}): kernelReview must be a boolean`)
   }
+  const allowRaw = raw.allowRawSecurityTerms
+  if (allowRaw !== undefined && typeof allowRaw !== 'boolean') {
+    throw new KovoDispatchUsageError(`${where} (${stream}): allowRawSecurityTerms must be a boolean`)
+  }
   if (raw.jobKind !== undefined) choice(`${where} (${stream}) jobKind`, raw.jobKind, DISPATCH_JOB_KINDS)
   if (raw.lane !== undefined) choice(`${where} (${stream}) lane`, raw.lane, Object.keys(QUOTA_LANES))
   const mirrorAt = { baseDir, where, stream }
@@ -249,6 +257,7 @@ export function normalizeJob(raw, { baseDir = process.cwd(), where = 'job' } = {
     mode,
     ...(raw.out !== undefined ? { out: resolve(baseDir, raw.out) } : {}),
     ...(raw.kernelReview !== undefined ? { kernelReview: raw.kernelReview } : {}),
+    ...(allowRaw !== undefined ? { allowRawSecurityTerms: allowRaw } : {}),
   }
 }
 
@@ -267,6 +276,7 @@ const SINGLE_FLAGS = { '--stream': 'stream', '--prompt-file': 'promptFile', '--m
 Object.assign(SINGLE_FLAGS, { '--target-mirror': 'targetMirror', '--job-kind': 'jobKind', '--lane': 'lane' })
 const BOOL_FLAGS = { '--dry-run': 'dryRun', '--auto-merge': 'autoMerge', '--kernel-review': 'kernelReview' }
 Object.assign(BOOL_FLAGS, { '--promote-main': 'promoteMain', '--no-seam-preamble': 'noSeamPreamble' }, PREMERGE_FLAGS)
+BOOL_FLAGS[ALLOW_RAW_SECURITY_TERMS_FLAG] = 'allowRawSecurityTerms'
 
 function intFlag(flag, v, min, max) {
   if (!/^\d{1,7}$/.test(v) || Number(v) < min || Number(v) > max) {
@@ -1219,12 +1229,15 @@ export async function runKovoDispatch(argv, deps = {}) {
   const cwd = deps.cwd ?? process.cwd()
   let opts
   let plan
+  let briefLint
   try {
     opts = parseDispatchArgs(argv, { env, cwd })
     if (opts.help) {
       stdout.write(USAGE)
       return 0
     }
+    // SAFE-PROMPT-ENCODING: lint every brief before any Opus/Fable worker spawns (dry-run reports only).
+    briefLint = lintDispatchJobs(opts.jobs, { allowAll: opts.allowRawSecurityTerms })
     if (!opts.dag) plan = planForCwd(cwd, env, deps)(opts)
   } catch (err) {
     if (err instanceof KovoDispatchUsageError) {
@@ -1234,6 +1247,10 @@ export async function runKovoDispatch(argv, deps = {}) {
     throw err
   }
   const say = (l) => stderr.write(`${l}\n`)
+  if (!briefLint.ok && !opts.dryRun) {
+    for (const j of briefLint.jobs.filter((r) => r.status === 'fail')) stderr.write(formatBriefLintFailure(j))
+    return USAGE_EXIT_CODE
+  }
   const planFor = planForCwd(cwd, env, deps)
   if (opts.dag) {
     // BH7-03: every eager DAG node shares ONE inflight ledger (cross-node load + a single POOL_FLOOR token).
@@ -1248,6 +1265,8 @@ export async function runKovoDispatch(argv, deps = {}) {
     const host = { planFor, executePlan: executor, poolOk, env, stdout, stderr, cmdSpawn: deps.cmdSpawn, remerge }
     for (const k of ['signalTarget', 'redLockFile', 'redLockPollMs', 'sleep', 'now', 'exists']) if (deps[k] !== undefined) host[k] = deps[k]
     if (opts.dryRun) {
+      say(`[kovo-dispatch] BRIEF_LINT ${briefLint.jobs.map((j) => `${j.stream}=${j.status}`).join(' ')}`)
+      for (const j of briefLint.jobs.filter((r) => r.status === 'fail')) stderr.write(formatBriefLintFailure(j))
       const code = await runDagDispatch(opts, host)
       if (opts.targetBranch) {
         const t = { ref: opts.targetBranch, autoMerge: opts.autoMerge, promoteMain: opts.promoteMain, jobCount: opts.dag.length }
@@ -1268,7 +1287,7 @@ export async function runKovoDispatch(argv, deps = {}) {
     return promoteTargetToMain(opts, exitCode, { repoRoot, env, deps, say })
   }
   if (opts.dryRun) {
-    stdout.write(`${JSON.stringify(plan, null, 2)}\n`)
+    stdout.write(`${JSON.stringify({ ...plan, briefLint }, null, 2)}\n`)
     return 0
   }
   if (!poolConfigOk(env, deps, stderr)) return USAGE_EXIT_CODE

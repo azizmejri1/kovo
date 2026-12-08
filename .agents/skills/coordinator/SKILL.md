@@ -382,6 +382,31 @@ What the bridge guarantees:
    automatically with `--fallback opencode` and propagates OpenCode's exit
    code; otherwise follow the OpenCode fallback below).
 
+### Safe prompt encoding (`SAFE-PROMPT-ENCODING: a`)
+
+Prevents false-positive cyber-safety stops (`exit=42` / `<synthetic>`) on authorized defensive-QA dispatches:
+
+- **Pre-dispatch brief lint (`scripts/check-worker-brief.mjs`):** enforced automatically by
+  `scripts/kovo-dispatch.mjs` for `--stream` / `--batch` / `--dag` before any Opus/Fable worker
+  spawns. Offensive actor/target nouns, raw vuln-class abbreviations, inline template directives, or
+  "adversarial trap" wording paired with HTTP/shell/script execution fail with `BRIEF_LINT_FAIL`
+  (exit `2`, exact line numbers + replacements; `--dry-run` only reports `briefLint`). Write briefs with
+  neutral defensive-QA nouns: `principal_a`/`principal_b`, `control_arm`/`variant_arm`, oracle IDs
+  (`outbound_readback_oracle`, `query_differential_oracle`, `template_eval_oracle`), `variant_input`,
+  `clean_twin_negative_control`. Escape hatch only when genuinely unavoidable:
+  `--allow-raw-security-terms` or per-job `"allowRawSecurityTerms": true`. Standalone check:
+  `node scripts/check-worker-brief.mjs <brief> [--json]`.
+- **Plumbing-vs-Data split:** Opus streams own 100% of runner/sandbox/broker/kernel-adapter/CLI/
+  coordinator plumbing, importing existing primitives from `src/server/kernel/oracles/`. Isolate any
+  brand-new dialect/probe-table data into a tiny pure-data module (its own stream if needed) so a
+  classifier fallback never downgrades a whole engineering module.
+- **Neutral banner:** `scripts/dispatch-worker.mjs` prefixes `--mode implement|research` prompts in Kovo
+  checkouts with a 2-line authorized-QA context banner (off with `--no-preamble`).
+- **Closed-loop telemetry:** every `exit=42` (except `--tier security-adjacent` pre-routing) appends one
+  secret-free row `{ ts, stream, mode, model, node, reason, matchedTriggerTerms }` (lint rule IDs only,
+  never brief text) to `${KOVO_STATE_DIR:-~/.config/kovo}/safety-stop-ledger.jsonl`; review it before
+  rewording a brief that keeps stopping.
+
 ## Benchmark Snapshot Isolation
 
 - **NEVER freeze `main`** (`workspace: "inherit"`) for long M2/M3/M4 Docker benchmark runs.

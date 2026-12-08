@@ -51,6 +51,9 @@ interface DispatchVelocityModule {
   CLAUDE_KILL_SWITCH_ENV: Record<string, string>
 }
 const dispatch = (await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'dispatch-worker.mjs')).href)) as DispatchVelocityModule
+const { DEFENSIVE_QA_BANNER } = (await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'check-worker-brief.mjs')).href)) as {
+  DEFENSIVE_QA_BANNER: string
+}
 
 const tmpRoots: string[] = []
 after(() => {
@@ -477,6 +480,8 @@ describe('dispatch-worker velocity preamble and headroom', () => {
     assert.equal(res.exitCode, 0)
     assert.deepEqual(res.plan!.workerEnv, { KOVO_FAST_TEST_JOBS: '4' })
     assert.deepEqual(res.plan!.velocity.headroom.map(h => h.file), ['src/server/execution.ts'])
-    assert.equal(res.plan!.promptChars, res.plan!.velocity.preambleChars + 'Touch execution.ts'.length)
+    // Worker prompt = defensive-QA banner + velocity preamble + task (banner gated like the preamble; default mode is implement).
+    assert.ok(DEFENSIVE_QA_BANNER.length > 0)
+    assert.equal(res.plan!.promptChars, DEFENSIVE_QA_BANNER.length + res.plan!.velocity.preambleChars + 'Touch execution.ts'.length)
   })
 })
