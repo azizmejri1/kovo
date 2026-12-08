@@ -5,10 +5,12 @@
  * + ranked top-3 slate), quietly refreshes warm-farm telemetry first (`REFRESH_DATA_FIRST`), or stays
  * 100% silent (`YIELD`). Never vibe-scheduled: every branch is a threshold on structured signals.
  *
- * Signals: `main-red.lock`, `priorities.md` `## Plan C<N>` sections (active councils, Wave-0 %), the
- * next-council ledger (proposals, snoozes, last warm-farm sweep), `recall-death-map.mjs` JSON (reject
- * clusters, UB gaps, coverage, clean-twin FP), `pool-scheduler.mjs status --json` (headless headroom),
- * and `parallel-pulse.sh --json` (`repeatPatchEscalations`).
+ * Signals: `main-red.lock`, `priorities.md` `## Plan C<N>` sections (coding councils, Wave-0 %), the
+ * next-council ledger (proposals, deliberating councils, snoozes, last warm-farm sweep),
+ * `recall-death-map.mjs` JSON (reject clusters, UB gaps, coverage, clean-twin FP),
+ * `pool-scheduler.mjs status --json` (headless headroom, weekly Claude quota), and
+ * `parallel-pulse.sh --json` (`repeatPatchEscalations`). Pipeline full = `codingCouncils >= 3 ||
+ * deliberatingCouncils >= 2` (`--max-coding-councils` / `--max-deliberating-councils`).
  * State: atomic JSON ledger `${KOVO_STATE_DIR:-~/.config/kovo}/next-council-ledger.json` (`--ledger`).
  * Usage: [--json] [--ledger p] [--red-lock p] [--priorities p] [--death-map-json p | --runs-dir d]
  *   [--pool-json p] [--pulse-json p] [--now iso] [--skip-telemetry-probe] [signal overrides...]
@@ -22,11 +24,37 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { computeDelta } from './bug-hunt-gate.mjs'
-import { atomicWriteFile, fail, isObj } from './lib/fingerprint-ledger.mjs'
+import { fail, isObj } from './lib/fingerprint-ledger.mjs'
+import {
+  cmpStr,
+  countCouncils,
+  finiteOrNull,
+  HOUR_MS,
+  isoMs,
+  loadLedger,
+  nowIso,
+  parsePrioritiesCouncilState,
+  pruneSnoozes,
+  recordProposal,
+  round1,
+  markSweep,
+  snoozeTopic,
+} from './lib/next-council-ledger.mjs'
 import { baseApp, homeNodeFor, loadWarmFarmTopology } from './lib/warm-farm-topology.mjs'
 
+export {
+  countCouncils,
+  emptyLedger,
+  LEDGER_SCHEMA,
+  loadLedger,
+  markSweep,
+  parsePrioritiesCouncilState,
+  PROPOSAL_STATUSES,
+  recordProposal,
+  snoozeTopic,
+} from './lib/next-council-ledger.mjs'
+
 export const SCHEMA = 'kovo.next-council-gate/v1'
-export const LEDGER_SCHEMA = 'kovo.next-council-ledger/v1'
 /** The canonical 8-app warm-farm certification fleet. */
 export const CANONICAL_APPS = Object.freeze([
   ...['formbricks', 'twenty', 'documenso', 'directus'],
@@ -36,9 +64,13 @@ export const CORE_VULN_CLASSES = Object.freeze([
   ...['authz', 'ssrf', 'ssti'],
   ...['sqli', 'file_upload', 'auth_state_machine'],
 ])
-export const PROPOSAL_STATUSES = Object.freeze(['proposed', 'launched', 'snoozed', 'completed'])
 export const DEFAULT_THRESHOLDS = Object.freeze({
+  /** Legacy combined cap, used only when a caller passes `activeCouncils` without the split counters. */
   maxActiveCouncils: 2,
+  maxCodingCouncils: 3,
+  maxDeliberatingCouncils: 2,
+  /** Consumed share of the weekly Claude quota at which the gate yields (`claude_quota_guard`). */
+  maxClaudeQuotaWeeklyPct: 60,
   recallTargetPct: 80,
   minHeadroomPct: 25,
   maxSweepAgeHours: 24,
@@ -54,11 +86,7 @@ export const DEFAULT_THRESHOLDS = Object.freeze({
   maxNetLocDelta: 3000,
 })
 const TOP_N = 3
-const MAX_PROPOSALS = 200
-const MAX_SNOOZES = 200
 const LOC_WINDOW_COUNCILS = 3
-const TOPIC_RE = /^[A-Za-z0-9_.:/-]{1,120}$/
-const HOUR_MS = 3_600_000
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url))
 const CONFIG_DIR = join(homedir(), '.config', 'kovo')
 const STATE_DIR = process.env.KOVO_STATE_DIR || CONFIG_DIR
@@ -75,237 +103,10 @@ const ANTI_FP = Object.freeze({
     'Read-only deliberation; any resulting stream is gated by the 0-FP clean-twin sweep.',
 })
 
-const finiteOrNull = v => (typeof v === 'number' && Number.isFinite(v) ? v : null)
-const round1 = x => Math.round(x * 10) / 10
-const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
-const isoMs = v => (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null)
 const sanitizeTopicPart = s =>
   String(s)
     .replace(/[^A-Za-z0-9_.:/-]/g, '_')
     .slice(0, 96)
-
-// ---------------------------------------------------------------------------------------------
-// Ledger
-// ---------------------------------------------------------------------------------------------
-
-export function emptyLedger() {
-  return {
-    schema: LEDGER_SCHEMA,
-    proposals: [],
-    snoozedTopics: {},
-    lastSweepAt: null,
-    lastSweepSha: null,
-    appsCovered: [],
-    recallPct: null,
-    cleanTwinFp: null,
-    camCompletionPct: null,
-    confirmationConversionPct: null,
-    confirmedByVulnClass: null,
-  }
-}
-
-/** Missing ledger -> empty; unparseable / non-object ledger fails closed (exit 2, never overwritten). */
-export function loadLedger(path) {
-  if (!existsSync(path)) return emptyLedger()
-  let raw
-  try {
-    raw = JSON.parse(readFileSync(path, 'utf8'))
-  } catch (err) {
-    throw fail(`corrupt ledger ${path}: ${err.message} (fix or delete it)`, 2)
-  }
-  if (!isObj(raw)) throw fail(`corrupt ledger ${path}: top level must be an object`, 2)
-  const base = emptyLedger()
-  return {
-    ...base,
-    ...raw,
-    schema: LEDGER_SCHEMA,
-    proposals: Array.isArray(raw.proposals) ? raw.proposals.filter(isObj) : [],
-    snoozedTopics: isObj(raw.snoozedTopics) ? raw.snoozedTopics : {},
-    appsCovered: Array.isArray(raw.appsCovered)
-      ? raw.appsCovered.filter(a => typeof a === 'string')
-      : [],
-  }
-}
-
-const saveLedger = (path, ledger) => atomicWriteFile(path, `${JSON.stringify(ledger, null, 2)}\n`)
-
-function nowIso(now) {
-  const ms = isoMs(now)
-  if (now !== undefined && ms === null) throw fail(`--now: invalid ISO timestamp`)
-  return new Date(ms ?? Date.now()).toISOString()
-}
-
-/** Keep only unexpired snoozes (bounded), so the ledger never grows without limit. */
-function pruneSnoozes(snoozed, nowMs) {
-  const live = Object.entries(snoozed).filter(([, until]) => (isoMs(until) ?? 0) > nowMs)
-  return Object.fromEntries(live.sort((a, b) => cmpStr(b[1], a[1])).slice(0, MAX_SNOOZES))
-}
-
-export function recordProposal({ ledgerPath, proposal, now }) {
-  const at = nowIso(now)
-  const id =
-    typeof proposal.id === 'string' && proposal.id.trim() ? proposal.id.trim() : proposal.slug
-  if (typeof id !== 'string' || !id.trim())
-    throw fail('--record-proposal: needs a non-empty `id` or `slug`')
-  if (typeof proposal.topic !== 'string' || !TOPIC_RE.test(proposal.topic))
-    throw fail('--record-proposal: `topic` must match [A-Za-z0-9_.:/-]{1,120}')
-  const status = proposal.status ?? 'proposed'
-  if (!PROPOSAL_STATUSES.includes(status))
-    throw fail(`--record-proposal: status must be ${PROPOSAL_STATUSES.join('|')}`)
-  const snoozeUntilIso = proposal.snoozeUntilIso ?? null
-  if (snoozeUntilIso !== null && isoMs(snoozeUntilIso) === null)
-    throw fail('--record-proposal: `snoozeUntilIso` must be an ISO timestamp')
-  const ledger = loadLedger(ledgerPath)
-  const prev = ledger.proposals.find(p => p.id === id) ?? {}
-  const entry = {
-    ...prev,
-    ...proposal,
-    id,
-    status,
-    triggerReasons: Array.isArray(proposal.triggerReasons)
-      ? proposal.triggerReasons
-      : (prev.triggerReasons ?? []),
-    createdAt: proposal.createdAt ?? prev.createdAt ?? at,
-    updatedAt: at,
-    snoozeUntilIso,
-  }
-  ledger.proposals = [...ledger.proposals.filter(p => p.id !== id), entry].slice(-MAX_PROPOSALS)
-  if (status === 'snoozed' && snoozeUntilIso) ledger.snoozedTopics[entry.topic] = snoozeUntilIso
-  ledger.snoozedTopics = pruneSnoozes(ledger.snoozedTopics, Date.parse(at))
-  saveLedger(ledgerPath, ledger)
-  return { action: 'RECORDED_PROPOSAL', proposal: entry, ledger: ledgerPath }
-}
-
-export function snoozeTopic({ ledgerPath, topic, hours = 24, now }) {
-  if (typeof topic !== 'string' || !TOPIC_RE.test(topic))
-    throw fail('--snooze: topic must match [A-Za-z0-9_.:/-]{1,120}')
-  if (!Number.isFinite(hours) || hours <= 0) throw fail('--hours must be a positive number')
-  const at = Date.parse(nowIso(now))
-  const until = new Date(at + hours * HOUR_MS).toISOString()
-  const ledger = loadLedger(ledgerPath)
-  ledger.snoozedTopics = pruneSnoozes({ ...ledger.snoozedTopics, [topic]: until }, at)
-  saveLedger(ledgerPath, ledger)
-  return { action: 'SNOOZED', topic, snoozeUntilIso: until, ledger: ledgerPath }
-}
-
-export function markSweep({ ledgerPath, sweep, now }) {
-  const at = sweep.lastSweepAt ?? nowIso(now)
-  if (isoMs(at) === null) throw fail('--mark-sweep: `lastSweepAt` must be an ISO timestamp')
-  const apps = sweep.appsCovered
-  if (!Array.isArray(apps) || !apps.every(a => typeof a === 'string'))
-    throw fail('--mark-sweep: `appsCovered` must be an array of app names')
-  for (const k of ['recallPct', 'cleanTwinFp', 'camCompletionPct', 'confirmationConversionPct']) {
-    if (sweep[k] !== undefined && sweep[k] !== null && finiteOrNull(sweep[k]) === null)
-      throw fail(`--mark-sweep: \`${k}\` must be a number`)
-  }
-  if (sweep.confirmedByVulnClass !== undefined && !isObj(sweep.confirmedByVulnClass))
-    throw fail('--mark-sweep: `confirmedByVulnClass` must be an object')
-  const ledger = loadLedger(ledgerPath)
-  const pick = k => (sweep[k] === undefined ? null : sweep[k])
-  Object.assign(ledger, {
-    lastSweepAt: new Date(isoMs(at)).toISOString(),
-    lastSweepSha: typeof sweep.lastSweepSha === 'string' ? sweep.lastSweepSha : null,
-    appsCovered: [...new Set(apps.map(a => baseApp(a.toLowerCase())))].sort(),
-    recallPct: pick('recallPct'),
-    cleanTwinFp: pick('cleanTwinFp'),
-    camCompletionPct: pick('camCompletionPct'),
-    confirmationConversionPct: pick('confirmationConversionPct'),
-    confirmedByVulnClass: pick('confirmedByVulnClass'),
-  })
-  saveLedger(ledgerPath, ledger)
-  return {
-    action: 'MARKED_SWEEP',
-    lastSweepAt: ledger.lastSweepAt,
-    appsCovered: ledger.appsCovered,
-    ledger: ledgerPath,
-  }
-}
-
-// ---------------------------------------------------------------------------------------------
-// priorities.md council state
-// ---------------------------------------------------------------------------------------------
-
-const CLOSED_RE =
-  /^\s*status\s*:\s*\**\s*(done|closed|complete|completed|superseded|abandoned|cancell?ed)\b/i
-
-/**
- * Parse `## Plan C<N>: <Title>` council sections (room-manager Proactive Reflex #7 format): top-level
- * `- [ ]` items are waves, nested items their streams, `Exit Gate` closes the plan.
- */
-export function parsePrioritiesCouncilState(text) {
-  const plans = []
-  let cur = null
-  let fence = false
-  for (const line of String(text ?? '').split(/\r?\n/)) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      fence = !fence
-      continue
-    }
-    if (fence) continue
-    const h = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line)
-    if (h && h[1].length <= 2) {
-      const m = /^plan\s+(c\d+)\b[\s:—–-]*(.*)$/i.exec(h[2])
-      cur = m
-        ? { id: m[1].toUpperCase(), title: m[2].trim().slice(0, 160), closed: false, items: [] }
-        : null
-      if (cur) plans.push(cur)
-      continue
-    }
-    if (!cur) continue
-    if (CLOSED_RE.test(line)) cur.closed = true
-    const it = /^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(line)
-    if (it)
-      cur.items.push({
-        indent: it[1].replace(/\t/g, '  ').length,
-        checked: it[2] !== ' ',
-        text: it[3].trim(),
-      })
-  }
-  const out = plans.map(p => {
-    const top = p.items.length ? Math.min(...p.items.map(i => i.indent)) : 0
-    const stages = []
-    for (const it of p.items) {
-      if (it.indent <= top || !stages.length) stages.push({ head: it, children: [] })
-      else stages[stages.length - 1].children.push(it)
-    }
-    // A checked wave head ticks all of its streams; otherwise each leaf reports its own box.
-    const leavesOf = st =>
-      (st.children.length ? st.children : [st.head]).map(l => st.head.checked || l.checked)
-    const leaves = stages.flatMap(leavesOf)
-    const done = leaves.filter(Boolean).length
-    const plain = st => st.head.text.replace(/[`*_]/g, '')
-    const exitChecked = stages.some(st => /^exit\s+gate\b/i.test(plain(st)) && st.head.checked)
-    const wave0 = stages.find(st => /^wave\s*0\b/i.test(plain(st)))
-    const w0 = wave0 ? leavesOf(wave0) : null
-    const complete = p.closed || exitChecked || (leaves.length > 0 && done === leaves.length)
-    return {
-      id: p.id,
-      title: p.title,
-      done,
-      total: leaves.length,
-      complete,
-      queued: !complete && done === 0,
-      wave0Pct: w0 ? round1((100 * w0.filter(Boolean).length) / w0.length) : null,
-    }
-  })
-  const active = out.filter(p => !p.complete)
-  const w0s = active.map(p => p.wave0Pct).filter(v => v !== null)
-  return {
-    plans: out,
-    activePlanIds: active.map(p => p.id),
-    activeWave0Pct: w0s.length ? Math.max(...w0s) : null,
-    queuedBlueprints: active.filter(p => p.queued).length,
-  }
-}
-
-/** Active = unfinished priorities councils + ledger `launched` councils not yet written into priorities. */
-export function countActiveCouncils(prioritiesState, ledger) {
-  const known = new Set(prioritiesState.plans.map(p => p.id))
-  const launched = ledger.proposals.filter(
-    p => p.status === 'launched' && !known.has(String(p.planId ?? p.id).toUpperCase()),
-  )
-  return prioritiesState.activePlanIds.length + launched.length
-}
 
 // ---------------------------------------------------------------------------------------------
 // Telemetry projection (death-map, pool, pulse)
@@ -372,6 +173,18 @@ export function headlessHeadroomPct(pool) {
   return ratios.length ? round1(Math.max(...ratios) * 100) : 0
 }
 
+/**
+ * Consumed % of the weekly Claude quota from `pool-scheduler.mjs status --json`: an explicit
+ * `claudeQuotaWeeklyPct` (consumed) wins, else `100 - usageQuota.weeklyPct` (pool reports remaining).
+ */
+export function claudeQuotaWeeklyUsedPct(pool) {
+  if (!isObj(pool)) return null
+  const used = finiteOrNull(pool.claudeQuotaWeeklyPct)
+  if (used !== null) return used
+  const remaining = finiteOrNull(pool.usageQuota?.weeklyPct)
+  return remaining === null ? null : round1(100 - remaining)
+}
+
 /** Net non-test LOC over the last 3 completed councils; a simplification pass resets the window. */
 export function netLocAcrossCouncils(ledger) {
   const done = ledger.proposals
@@ -392,12 +205,14 @@ export function netLocAcrossCouncils(ledger) {
 function leaseStatusFor(candidate, s) {
   const activeText = (s.activePlanTitles ?? []).join(' \n ')
   const key = candidate.topic.split(':').slice(1).join(':')
+  // Only coding councils hold file leases; read-only deliberation never blocks a cutover.
+  const coding = s.codingCouncils ?? s.activeCouncils ?? 0
   if (
-    s.activeCouncils > 0 &&
+    coding > 0 &&
     (candidate.trigger === 'ARCH_DEBT_TRIPWIRE' || (key && activeText.includes(key)))
   )
     return 'WAIT_FOR_CUTOVER'
-  return s.activeCouncils === 0 ? 'SAFE_TO_CODE_NOW' : 'SAFE_TO_PLAN_NOW'
+  return coding === 0 ? 'SAFE_TO_CODE_NOW' : 'SAFE_TO_PLAN_NOW'
 }
 
 /** Slate titles by topic kind (`<kind>:<key>`). */
@@ -508,8 +323,15 @@ export function evaluateNextCouncilGate(signals, thresholds = {}) {
   const s = { ...signals }
   const nowMs = Date.parse(s.now)
   const base = { schema: SCHEMA, now: s.now }
+  // Split counters are authoritative; a bare legacy `activeCouncils` keeps the old combined cap.
+  const split = s.codingCouncils != null || s.deliberatingCouncils != null
+  const coding = split ? (s.codingCouncils ?? 0) : null
+  const deliberating = split ? (s.deliberatingCouncils ?? 0) : null
   const summary = {
-    activeCouncils: s.activeCouncils,
+    activeCouncils: split ? coding + deliberating : s.activeCouncils,
+    codingCouncils: coding,
+    deliberatingCouncils: deliberating,
+    claudeQuotaWeeklyPct: finiteOrNull(s.claudeQuotaWeeklyPct),
     activeWave0Pct: s.activeWave0Pct ?? null,
     queuedBlueprints: s.queuedBlueprints ?? 0,
     headroomPct: s.headroomPct ?? null,
@@ -523,7 +345,12 @@ export function evaluateNextCouncilGate(signals, thresholds = {}) {
   const yieldOn = reason => ({ ...base, action: 'YIELD', reason, signals: summary, candidates: [] })
   if (s.redLock?.present)
     return { ...yieldOn('main_red_lock'), redLockReason: s.redLock.reason ?? null }
-  if (s.activeCouncils >= t.maxActiveCouncils) return yieldOn('council_pipeline_full')
+  const full = split
+    ? coding >= t.maxCodingCouncils || deliberating >= t.maxDeliberatingCouncils
+    : s.activeCouncils >= t.maxActiveCouncils
+  if (full) return yieldOn('council_pipeline_full')
+  if ((summary.claudeQuotaWeeklyPct ?? -1) >= t.maxClaudeQuotaWeeklyPct)
+    return yieldOn('claude_quota_guard')
   const covered = (s.appsCovered ?? []).filter(a => CANONICAL_APPS.includes(a))
   if (
     (s.recallPct ?? -1) >= t.recallTargetPct &&
@@ -653,6 +480,22 @@ async function loadDeathMap(o, sources) {
   return { report: await buildReport({ runsDir: o.runsDir }), mtimeMs }
 }
 
+/**
+ * Council load signals. Split overrides (`--coding-councils` / `--deliberating-councils`) win per
+ * counter; a lone legacy `--active-councils` keeps the combined counter (and its combined cap).
+ */
+function councilLoad(ov, counted) {
+  const legacy = ov.codingCouncils === undefined && ov.deliberatingCouncils === undefined
+  if (legacy && ov.activeCouncils !== undefined) return { activeCouncils: ov.activeCouncils }
+  const codingCouncils = ov.codingCouncils ?? counted.codingCouncils
+  const deliberatingCouncils = ov.deliberatingCouncils ?? counted.deliberatingCouncils
+  return {
+    activeCouncils: codingCouncils + deliberatingCouncils,
+    codingCouncils,
+    deliberatingCouncils,
+  }
+}
+
 /** Gather every gate input from host state; overrides (`o.overrides`) win for hermetic tests. */
 export async function collectSignals(o) {
   const now = nowIso(o.now)
@@ -709,7 +552,8 @@ export async function collectSignals(o) {
   return {
     now,
     redLock,
-    activeCouncils: ov.activeCouncils ?? countActiveCouncils(pri, ledger),
+    ...councilLoad(ov, countCouncils(pri, ledger, nowMs)),
+    claudeQuotaWeeklyPct: claudeQuotaWeeklyUsedPct(pool),
     activePlanTitles: pri.plans.filter(p => !p.complete).map(p => `${p.id} ${p.title}`),
     activeWave0Pct: ov.activeWave0Pct ?? pri.activeWave0Pct,
     queuedBlueprints: ov.queuedBlueprints ?? pri.queuedBlueprints,
@@ -795,6 +639,10 @@ const OPTIONS = {
   'non-test-commits-since-sweep': { type: 'string' },
   'net-loc-delta': { type: 'string' },
   'active-councils': { type: 'string' },
+  'coding-councils': { type: 'string' },
+  'deliberating-councils': { type: 'string' },
+  'max-coding-councils': { type: 'string' },
+  'max-deliberating-councils': { type: 'string' },
   'active-wave0-pct': { type: 'string' },
   'queued-blueprints': { type: 'string' },
   'max-sweep-age-hours': { type: 'string' },
@@ -833,6 +681,8 @@ export async function main(argv = process.argv.slice(2), out = s => process.stdo
         nonTestCommitsSinceSweep: num('non-test-commits-since-sweep'),
         netLocDelta: num('net-loc-delta', { min: -Infinity }),
         activeCouncils: num('active-councils'),
+        codingCouncils: num('coding-councils'),
+        deliberatingCouncils: num('deliberating-councils'),
         activeWave0Pct: num('active-wave0-pct', { int: false }),
         queuedBlueprints: num('queued-blueprints'),
       }
@@ -841,6 +691,8 @@ export async function main(argv = process.argv.slice(2), out = s => process.stdo
           maxSweepAgeHours: num('max-sweep-age-hours', { int: false }),
           maxCommitsSinceSweep: num('max-commits-since-sweep'),
           minApps: num('min-apps'),
+          maxCodingCouncils: num('max-coding-councils', { min: 1 }),
+          maxDeliberatingCouncils: num('max-deliberating-councils', { min: 1 }),
         }).filter(([, n]) => n !== undefined),
       )
       const opt = p => (p === undefined ? undefined : resolve(p))

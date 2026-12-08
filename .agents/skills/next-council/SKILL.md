@@ -35,7 +35,8 @@ node scripts/next-council-gate.mjs --json --runs-dir <warm-farm-runs-dir> --puls
 ```
 
 Inputs: `recall-death-map.mjs` (in-process via `--runs-dir`, or a precomputed `--death-map-json`),
-`pool-scheduler.mjs status --json` (live with a short SSH timeout, or `--pool-json`), the pulse
+`pool-scheduler.mjs status --json` (headroom + weekly Claude quota; live with a short SSH timeout,
+or `--pool-json`), the pulse
 `repeatPatchEscalations`, `priorities.md`, and the ledger. Unavailable probes are listed in
 `probeErrors` — never silently treated as healthy.
 
@@ -43,7 +44,7 @@ Inputs: `recall-death-map.mjs` (in-process via `--runs-dir`, or a precomputed `-
 
 | `action` | Fires when (first match wins) | Do |
 | --- | --- | --- |
-| `YIELD` | `main_red_lock` · `council_pipeline_full` (`>= 2` active councils: unfinished `Plan C<N>` + `launched` ledger entries) · `recall_target_met` (`>= 80%` recall at `0` clean-twin FP on all 8 apps) · `low_cluster_headroom` (max headless headroom `< 25%`) · `no_triggers_fired` | **Stop with zero user output.** No card, no status line, no ledger write. |
+| `YIELD` | `main_red_lock` · `council_pipeline_full` (`codingCouncils >= 3 \|\| deliberatingCouncils >= 2`: coding = unfinished `Plan C<N>` + `launched` ledger entries not in `phase: "deliberating"`; deliberating = `deliberating` entries touched within 48h; `--max-coding-councils` / `--max-deliberating-councils`) · `claude_quota_guard` (weekly Claude quota `>= 60%` consumed per `pool-scheduler.mjs status --json`) · `recall_target_met` (`>= 80%` recall at `0` clean-twin FP on all 8 apps) · `low_cluster_headroom` (max headless headroom `< 25%`) · `no_triggers_fired` | **Stop with zero user output.** No card, no status line, no ledger write. |
 | `REFRESH_DATA_FIRST` | no death-map data, sweep `> 24h` old, `> 20` non-test commits since the sweep, or `< 4` of the 8 canonical apps covered (`formbricks twenty documenso directus chatwoot label-studio xwiki grafana`) | Quietly re-sweep every `refreshPlan` app on its home headless node (`kovo-worker-1..2`), then `--mark-sweep` and re-run Step 1. Never ping the user. |
 | `PROPOSE_NEXT_COUNCIL` | any non-snoozed trigger: `RUNWAY_PIPELINING` (Wave 0 `>= 70%` with `0` queued blueprints) · `FUNNEL_CLIFF` (reject code `>= 5` across `>= 2` apps, any `ubCeiling > confirmed`, or fleet recall `< 60%`) · `BREADTH_CONVERSION_GAP` (CAM `>= 75%` with `< 25%` conversion, or `>= 2` core classes at `0` live confirmations) · `ARCH_DEBT_TRIPWIRE` (`ESCALATE ARCHITECTURE MOVE`, or `> 3000` net non-test LOC over the last 3 councils without a simplification pass) | Step 3 with the returned `candidates` (top 3, ranked by `impactScore`). |
 
@@ -73,7 +74,8 @@ node scripts/next-council-gate.mjs --record-proposal '{"id":"C<N>","topic":"<can
 
 Fenced here for illustration; emit real cards unfenced. On approval follow
 [`council-plan/SKILL.md`](../council-plan/SKILL.md), then `--record-proposal` with
-`"status":"launched"` (and `"planId":"C<N>"`); on `completed`, include `netLocDelta` and
+`"status":"launched"` (and `"planId":"C<N>"`; a read-only council still deliberating is
+`"status":"deliberating"` and holds a deliberation slot, not a coding slot); on `completed`, include `netLocDelta` and
 `simplificationPass` so `ARCH_DEBT_TRIPWIRE` can measure LOC creep. On snooze:
 
 ```bash
@@ -96,7 +98,7 @@ A snoozed topic is excluded from the slate (and cannot fire its trigger alone) u
   `REFRESH_DATA_FIRST`.
 - Council deliberation is read-only (`--pool remote`, stdout-direct), so it always overlaps Wave-1
   coding safely. `leaseStatus` governs the *implementation* that follows: `SAFE_TO_CODE_NOW` (no
-  active council), `SAFE_TO_PLAN_NOW` (plan now, queue coding behind active leases),
+  active coding council), `SAFE_TO_PLAN_NOW` (plan now, queue coding behind active leases),
   `WAIT_FOR_CUTOVER` (topic or refactor collides with an in-flight council — plan only, code after
   its cutover).
 - Refresh sweeps run only on idle headless nodes and never touch an active implementation lease.

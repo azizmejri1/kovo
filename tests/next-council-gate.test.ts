@@ -31,6 +31,8 @@ const gate = (await import(pathToFileURL(SCRIPT).href)) as {
   rankCouncilCandidates: Fn
   parsePrioritiesCouncilState: Fn
   deathMapSignals: Fn
+  countCouncils: Fn
+  claudeQuotaWeeklyUsedPct: Fn
   CANONICAL_APPS: string[]
 }
 
@@ -139,6 +141,53 @@ describe('next-council-gate YIELD branch', () => {
     )
     assert.equal(evaluate({ ...cliff, headroomPct: 24.9 }).reason, 'low_cluster_headroom')
     assert.equal(evaluate({ ...cliff, headroomPct: null }).action, 'PROPOSE_NEXT_COUNCIL')
+  })
+
+  it('splits coding vs deliberating councils: 3 coding or 2 deliberating fill the pipeline', () => {
+    const two = evaluate({ ...cliff, codingCouncils: 2, deliberatingCouncils: 0, headroomPct: 50 })
+    assert.equal(two.action, 'PROPOSE_NEXT_COUNCIL')
+    assert.equal(two.signals.codingCouncils, 2)
+    assert.equal(two.signals.deliberatingCouncils, 0)
+    assert.equal(two.signals.activeCouncils, 2)
+    const coding3 = evaluate({ ...cliff, codingCouncils: 3, deliberatingCouncils: 0 })
+    assert.equal(coding3.reason, 'council_pipeline_full')
+    const delib2 = evaluate({ ...cliff, codingCouncils: 0, deliberatingCouncils: 2 })
+    assert.equal(delib2.reason, 'council_pipeline_full')
+    assert.equal(
+      evaluate({ ...cliff, codingCouncils: 2, deliberatingCouncils: 1 }).action,
+      'PROPOSE_NEXT_COUNCIL',
+    )
+    const custom = gate.evaluateNextCouncilGate(base({ ...cliff, codingCouncils: 2 }), {
+      maxCodingCouncils: 2,
+    })
+    assert.equal(custom.reason, 'council_pipeline_full')
+  })
+
+  it('claude_quota_guard yields at >= 60% weekly quota consumed', () => {
+    assert.equal(evaluate({ ...cliff, claudeQuotaWeeklyPct: 60 }).reason, 'claude_quota_guard')
+    assert.equal(evaluate({ ...cliff, claudeQuotaWeeklyPct: 59.9 }).action, 'PROPOSE_NEXT_COUNCIL')
+    assert.equal(evaluate({ ...cliff, claudeQuotaWeeklyPct: null }).action, 'PROPOSE_NEXT_COUNCIL')
+    assert.equal(gate.claudeQuotaWeeklyUsedPct({ claudeQuotaWeeklyPct: 70 }), 70)
+    assert.equal(gate.claudeQuotaWeeklyUsedPct({ usageQuota: { weeklyPct: 35 } }), 65)
+    assert.equal(gate.claudeQuotaWeeklyUsedPct({ usageQuota: { weeklyPct: null } }), null)
+    assert.equal(gate.claudeQuotaWeeklyUsedPct(null), null)
+  })
+
+  it('counts launched ledger councils as coding and fresh deliberating entries separately', () => {
+    const pri = gate.parsePrioritiesCouncilState('## Plan C7: Live\n- [ ] Wave 0\n')
+    const at = (h: number) => new Date(Date.parse(NOW) - h * 3_600_000).toISOString()
+    const proposals = [
+      { id: 'C7', status: 'launched', updatedAt: at(1) },
+      { id: 'C8', status: 'launched', updatedAt: at(1) },
+      { id: 'C9', status: 'launched', phase: 'deliberating', updatedAt: at(1) },
+      { id: 'C10', status: 'deliberating', updatedAt: at(2) },
+      { id: 'C11', status: 'deliberating', updatedAt: at(72) },
+      { id: 'C12', status: 'proposed', updatedAt: at(1) },
+    ]
+    assert.deepEqual(gate.countCouncils(pri, { proposals }, Date.parse(NOW)), {
+      codingCouncils: 2,
+      deliberatingCouncils: 2,
+    })
   })
 
   it('yields silently when no trigger fires', () => {
@@ -422,6 +471,14 @@ describe('next-council-gate CLI', () => {
     assert.deepEqual(m.json.appsCovered, ['grafana', 'xwiki'])
     const r = cli(sb, ['--json', '--skip-telemetry-probe', '--non-test-commits-since-sweep', '0'])
     assert.equal(r.json.signals.activeCouncils, 1)
+    assert.equal(r.json.signals.codingCouncils, 1)
+    assert.equal(r.json.signals.deliberatingCouncils, 0)
+    const flagged = ['--json', '--skip-telemetry-probe']
+    const full = cli(sb, [...flagged, '--coding-councils', '3'])
+    assert.equal(full.json.reason, 'council_pipeline_full')
+    const legacy = cli(sb, [...flagged, '--active-councils', '2'])
+    assert.equal(legacy.json.reason, 'council_pipeline_full')
+    assert.equal(legacy.json.signals.codingCouncils, null)
     assert.equal(r.json.action, 'REFRESH_DATA_FIRST')
     assert.deepEqual(r.json.staleReasons, ['apps_covered_below_min'])
     assert.equal(cli(sb, ['--record-proposal', '{"id":"x","topic":"bad topic!"}']).code, 1)
