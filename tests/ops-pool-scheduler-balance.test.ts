@@ -100,7 +100,8 @@ describe('pool-scheduler balance: active heavy slots reduce headroom', () => {
     const h = pool.computeHeadroom(w, tracked['kovo-worker-1'])
     assert.equal(h.heavyBurstCores, 0)
     assert.equal(h.activeSlots, 2)
-    assert.equal(h.inflightCores, 2 * pool.HEAVY_PROC_BURST_CORES)
+    // A settled coding worker is I/O-bound (claude tokens): billed IO_BOUND_JOB_COST, not the burst reserve.
+    assert.equal(h.inflightCores, 2 * pool.IO_BOUND_JOB_COST.cores * pool.INFLIGHT_RESIDUAL)
   })
 
   it('equal headroom ties break toward the node with fewer active slots', () => {
