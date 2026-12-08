@@ -167,6 +167,9 @@ describe('pool-leases: cross-process ledger', () => {
       false,
     )
     assert.equal(leases.leasesDisabled({}), false)
+    // --test-isolation=none batches carry no NODE_TEST_CONTEXT: the `--test` execArgv still disables.
+    assert.equal(leases.leasesDisabled({}, ['--test', '--test-isolation=none']), true)
+    assert.equal(leases.leasesDisabled({ KOVO_POOL_LEASES_PATH: path }, ['--test']), false)
     // KOVO_STATE_DIR places the default ledger; KOVO_POOL_LEASES_PATH overrides it.
     const stateDir = dirname(path)
     seedLease({ env: { KOVO_STATE_DIR: stateDir }, now: Date.now() }, 'local', spec)

@@ -63,12 +63,18 @@ function leasesPath(env = process.env) {
 }
 
 /**
- * Off when KOVO_POOL_LEASES_OFF=1, or under the `node --test` runner (NODE_TEST_CONTEXT) without an
- * explicit KOVO_POOL_LEASES_PATH, so tests that spawn `pick` never touch the operator's real ledger.
+ * Off when KOVO_POOL_LEASES_OFF=1, or under the `node --test` runner without an explicit
+ * KOVO_POOL_LEASES_PATH, so tests never touch the operator's real ledger. The runner is detected by
+ * NODE_TEST_CONTEXT (per-file child processes) or, for this process's own env, a `--test` execArgv
+ * (`--test-isolation=none` batches set no NODE_TEST_CONTEXT).
  */
-export function leasesDisabled(env = process.env) {
+export function leasesDisabled(
+  env = process.env,
+  execArgv = env === process.env ? process.execArgv : [],
+) {
   if (/^(1|true|yes)$/i.test(String(env.KOVO_POOL_LEASES_OFF ?? ''))) return true
-  return !!env.NODE_TEST_CONTEXT && !env.KOVO_POOL_LEASES_PATH
+  if (env.KOVO_POOL_LEASES_PATH) return false
+  return !!env.NODE_TEST_CONTEXT || execArgv.some(a => a === '--test' || a.startsWith('--test='))
 }
 
 const emptyLedger = () => ({ version: LEASES_VERSION, leases: [], lastPlacedAt: {} })
