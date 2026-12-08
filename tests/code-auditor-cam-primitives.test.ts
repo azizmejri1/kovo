@@ -45,10 +45,24 @@ import { mintVariantSweepMission } from '../src/server/engine/code-auditor-varia
 import { resolveCodeAuditorTurnCeiling } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
 import { resolveSwarmGlobalTurnCeiling } from '../src/server/engine/option7-coordinator.ts'
 import {
+  CAM_GRAPHQL_DI_OPS_PER_MISSION,
+  CAM_SKEPTIC_BUDGET_BYTES,
   CODE_AUDITOR_POOL_BOUNDS,
-  CODE_AUDITOR_SKEPTIC_BOUNDS,
   NEXT_ACTION_ON_DEMAND_BOUNDS,
 } from '../src/server/core/budgets/run-safety-budgets-swarm.ts'
+import {
+  RECIPE_REJECTED_PRE_GATE,
+  serveEmitBlueprint,
+  type BlueprintAdmission,
+} from '../src/server/engine/code-auditor-emit.ts'
+import {
+  KICKOFF_CONTEXT_PACKED,
+  renderCamKickoff,
+  type CamRunState,
+} from '../src/server/engine/code-auditor-cam.ts'
+import type { CamVerificationRecipeV1 } from '../src/server/engine/code-auditor-recipe.ts'
+import type { AppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
+import { SwarmBlackboard, type SwarmExploitBlueprint } from '../src/server/engine/swarm-blackboard.ts'
 import type { CodeCallSite } from '../src/server/discovery/graph/code-graph-port.ts'
 
 const route = (
@@ -547,7 +561,9 @@ describe('two-gate blueprint admission', () => {
     sinkLine: 3,
     traceChain: [{ file: 'src/items/handler.ts', line: 2 }],
     guardChain: [{ file: 'src/mw/check.ts', line: 2 }],
-  }
+    guardGapKind: 'missing_ownership_check',
+    dominatingPredicateKind: 'ownership_check',
+  } as const
   const llm = (answer: string | Error, seen: string[] = []): SkepticLlmPort => ({
     complete: async req => {
       seen.push(req.user)
@@ -564,18 +580,43 @@ describe('two-gate blueprint admission', () => {
     })
     assert.equal(admit.decision, 'admit')
     assert.equal(admit.failSafe, undefined)
-    assert.ok(admit.sliceBytes > 0 && admit.sliceBytes <= 8 * 1024)
+    assert.ok(admit.sliceBytes > 0 && admit.sliceBytes <= CAM_SKEPTIC_BUDGET_BYTES)
     assert.ok(
       seen[0]!.includes('src/mw/check.ts lines') && seen[0]!.includes('src/items/handler.ts lines'),
     )
     const refute = await runFlashSkeptic(claim, {
       repoDir,
       llm: llm(
-        'Sure: {"decision":"refute","counterLine":"src/mw/check.ts:2","reason":"dominating check"}',
+        'Sure: {"decision":"refute","counterLine":"src/mw/check.ts:2","predicateKind":"ownership_check",' +
+          '"reason":"dominating check"}',
       ),
     })
     assert.equal(refute.decision, 'refute')
     assert.deepEqual(refute.counterLine, { file: 'src/mw/check.ts', line: 2 })
+    assert.equal(refute.invariantMatched, true)
+  })
+
+  it('Gate B: an authentication guard never refutes a tenant / owner (BOLA) or role ceiling (BFLA) claim', async () => {
+    const authn = llm(
+      '{"decision":"refute","counterLine":"src/mw/check.ts:2","predicateKind":"auth_middleware","reason":"401"}',
+    )
+    for (const dominatingPredicateKind of ['tenant_scope_filter', 'role_guard'] as const) {
+      const out = await runFlashSkeptic({ ...claim, dominatingPredicateKind }, { repoDir, llm: authn })
+      assert.equal(out.decision, 'admit', dominatingPredicateKind)
+      assert.equal(out.invariantMatched, false)
+      assert.equal(out.citedPredicateKind, 'auth_middleware')
+    }
+    const missingAuthn = await runFlashSkeptic(
+      { ...claim, guardGapKind: 'missing_authentication', dominatingPredicateKind: 'auth_middleware' },
+      { repoDir, llm: authn },
+    )
+    assert.equal(missingAuthn.decision, 'refute')
+    assert.equal(missingAuthn.invariantMatched, true)
+    const unnamed = await runFlashSkeptic(claim, {
+      repoDir,
+      llm: llm('{"decision":"refute","counterLine":"src/mw/check.ts:2","reason":"r"}'),
+    })
+    assert.ok(unnamed.decision === 'admit' && unnamed.failSafe)
   })
 
   it('Gate B counts cited locations the slice budget could not show (omittedLocations)', async () => {
@@ -585,10 +626,10 @@ describe('two-gate blueprint admission', () => {
     write('src/wide/a.ts', wide)
     const chain = [13, 40, 67].map(line => ({ file: 'src/wide/a.ts', line }))
     const out = await runFlashSkeptic(
-      { vulnClass: 'idor', sinkFile: 'src/wide/a.ts', traceChain: chain },
+      { ...claim, sinkFile: 'src/wide/a.ts', sinkLine: undefined, traceChain: chain, guardChain: [] },
       { repoDir, llm: llm('{"decision":"admit","reason":"r"}') },
     )
-    assert.ok(out.sliceBytes <= CODE_AUDITOR_SKEPTIC_BOUNDS.sliceBudgetBytes)
+    assert.ok(out.sliceBytes <= CAM_SKEPTIC_BUDGET_BYTES)
     assert.ok(out.omittedLocations >= 1, JSON.stringify(out))
     assert.equal((await runFlashSkeptic(claim, { repoDir, llm: llm('{}') })).omittedLocations, 0)
   })
@@ -831,5 +872,157 @@ describe('Tier-D variant sweep missions', () => {
       'the 17th call site rides a second mission instead of being dropped',
     )
     assert.equal(small.overflowCallSites, 0)
+  })
+})
+
+describe('C34 recipe emission + packed kickoff context', () => {
+  const repoDir = mkdtempSync(join(tmpdir(), 'kovo-cam-recipe-'))
+  after(() => rmSync(repoDir, { recursive: true, force: true }))
+  const write = (rel: string, body: string) => {
+    mkdirSync(dirname(join(repoDir, rel)), { recursive: true })
+    writeFileSync(join(repoDir, rel), body)
+  }
+  write(
+    'src/ws/ws.resolver.ts',
+    [
+      'export class WsResolver {',
+      '  updateWorkspace(id, input) {',
+      '    return this.svc.update(id, input)',
+      '  }',
+      '}',
+    ].join('\n'),
+  )
+  const knowledge = {
+    entries: [],
+    surface: {
+      serverActions: [],
+      trpcProcedures: [],
+      graphqlMounts: ['/metadata'],
+      graphqlOperations: [],
+      tenantHeaders: [],
+      rolePremises: [],
+      sinkHypotheses: [],
+    },
+    graphqlMountByOp: new Map([['mutation:updateWorkspace', '/metadata']]),
+    routeIr: [],
+  } as unknown as AppKnowledgeIndex
+  const draft = (over: Record<string, unknown> = {}) => ({
+    schema: 'kovo.cam.recipe/v1',
+    wireTarget: { transport: 'graphql', method: 'POST', endpoint: '/graphql#gql:mutation:updateWorkspace' },
+    requestTemplate: { contentType: 'json', headers: { Authorization: 'Bearer x' } },
+    prereqSteps: [],
+    defect: {
+      vulnClass: 'bola',
+      oracle: 'tenancy_canary',
+      proveMethod: 'ctx.prove.mutation',
+      attackerRole: 'cross_tenant_member',
+    },
+    guardAnchor: {
+      sinkFile: 'src/ws/ws.resolver.ts',
+      sinkLine: 3,
+      handlerSymbol: 'WsResolver.updateWorkspace',
+      traceChain: ['src/ws/ws.resolver.ts:2'],
+      guardChain: [],
+      guardGapKind: 'missing_tenant_scope',
+    },
+    cleanTwinFalsifier: { dominatingPredicateKind: 'tenant_scope_filter', expectedCleanBehavior: 'deny' },
+    ...over,
+  })
+  const harness = () => {
+    const board = new SwarmBlackboard()
+    const enqueued: SwarmExploitBlueprint[] = []
+    board.onBlueprintUnit((_u, bp) => enqueued.push(bp))
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const admission: BlueprintAdmission = {
+      repoDir,
+      ledger: board.blueprintGate,
+      readFiles: new Set(['src/ws/ws.resolver.ts']),
+      fileLineCounts: new Map([['src/ws/ws.resolver.ts', 5]]),
+      admitted: new Map(),
+    }
+    const host = {
+      blackboard: board,
+      knowledge,
+      origins: ['http://app.test'],
+      onEvent: (k: string, d: Readonly<Record<string, unknown>>) => void events.push([k, d]),
+    }
+    const scope = { workerId: 'mission:C/ops/ws', tier: 'C' as const, emitted: 0 }
+    return { board, enqueued, events, admission, host, scope }
+  }
+
+  it('enqueues the full canonical recipe (mount-resolved, credential-free) without prose flattening', async () => {
+    const h = harness()
+    const out = JSON.parse(
+      await serveEmitBlueprint(h.host, h.admission, h.scope, { tool: 'emit_blueprint', ...draft() }),
+    )
+    assert.equal(out.ok, true, JSON.stringify(out))
+    assert.equal(h.enqueued.length, 1)
+    const bp = h.enqueued[0] as SwarmExploitBlueprint & { recipe: CamVerificationRecipeV1 }
+    assert.equal(bp.endpoint, '/metadata')
+    assert.equal(bp.oracleId, 'tenancy_canary')
+    assert.equal(bp.requestShape, undefined)
+    assert.equal(bp.recipe.wireTarget.origin, 'http://app.test')
+    assert.equal(bp.recipe.wireTarget.operation, 'updateWorkspace')
+    assert.equal(bp.recipe.requestTemplate.headers, undefined)
+    assert.equal(bp.recipe.cleanTwinFalsifier.dominatingPredicateKind, 'tenant_scope_filter')
+    assert.equal(h.admission.admitted.get('POST /metadata')?.helperSymbol, 'WsResolver.updateWorkspace')
+  })
+
+  it('a draft the canonicalizer refuses never reaches Gate A and is reported pre-gate', async () => {
+    const h = harness()
+    const bad = draft({ defect: { vulnClass: 'bola', oracle: 'made_up', proveMethod: 'mutation' } })
+    const out = JSON.parse(
+      await serveEmitBlueprint(h.host, h.admission, h.scope, { tool: 'emit_blueprint', ...bad }),
+    )
+    assert.equal(out.error, 'RECIPE_REJECTED')
+    assert.equal(h.enqueued.length, 0)
+    const rejected = h.events.find(([k]) => k === RECIPE_REJECTED_PRE_GATE)
+    assert.deepEqual(rejected?.[1], { workerId: 'mission:C/ops/ws', code: 'INVALID_ENUM', field: 'defect.oracle' })
+    assert.ok(!h.events.some(([k]) => k === 'swarm.blueprint_gate.evaluated'))
+  })
+
+  it('packs resolved GraphQL mounts + depth-2 call chains into the kickoff and reports them', () => {
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const ops = Array.from({ length: CAM_GRAPHQL_DI_OPS_PER_MISSION + 2 }, (_, i) => ({
+      kind: 'operation' as const,
+      key: `graphql:POST /graphql#gql:mutation:updateWorkspace${i}`,
+      file: 'src/ws/ws.resolver.ts',
+      line: 2,
+      method: 'POST',
+      pathTemplate: i === 0 ? '/graphql#gql:mutation:updateWorkspace' : `/graphql#gql:query:op${i}`,
+      transport: 'graphql' as const,
+    }))
+    const mission = {
+      id: 'C/ops/ws',
+      tier: 'C' as const,
+      cohort: 'ops/ws',
+      priority: 1,
+      targets: ops,
+      files: ['src/ws/ws.resolver.ts'],
+      lenses: [],
+    }
+    const board = new SwarmBlackboard()
+    const state = {
+      admission: { ledger: board.blueprintGate },
+      runtime: { repoDir },
+      guardContracts: [],
+      serverActionShapes: () => [],
+      onEvent: (k: string, d: Readonly<Record<string, unknown>>) => void events.push([k, d]),
+    } as unknown as CamRunState
+    const kick = renderCamKickoff(state, mission, knowledge)
+    assert.ok(kick.bytes <= CODE_AUDITOR_POOL_BOUNDS.kickoffBytes)
+    assert.match(kick.kickoff, /GraphQL mounts: \/metadata/)
+    assert.match(kick.kickoff, /POST \/metadata \[graphql mutation updateWorkspace\]/)
+    assert.match(kick.kickoff, /Call chains \(depth 2/)
+    assert.match(kick.kickoff, /src\/ws\/ws\.resolver\.ts:2/)
+    assert.doesNotMatch(kick.kickoff, /Server Actions declared/)
+    const packed = events.find(([k]) => k === KICKOFF_CONTEXT_PACKED)?.[1] as {
+      callchainsPacked: number
+      mountsInjected: number
+      omitted: { callchains: number }
+    }
+    assert.equal(packed.callchainsPacked, CAM_GRAPHQL_DI_OPS_PER_MISSION)
+    assert.equal(packed.omitted.callchains, 2)
+    assert.ok(packed.mountsInjected > ops.length)
   })
 })

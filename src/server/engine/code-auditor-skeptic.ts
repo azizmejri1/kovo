@@ -8,8 +8,20 @@
  * it was actually shown (anti-hallucination: an uncited or out-of-slice refutation admits). Any LLM timeout, error,
  * or unparseable answer fails safe to `admit` (`failSafe: true`): the live kernel still decides every finding, so the
  * skeptic can only shed noise, never suppress a lead on its own failure.
+ *
+ * C34 invariant binding: the claim carries the recipe's `guardGapKind` and its clean twin's `dominatingPredicateKind`;
+ * a refutation must name the predicate kind of its cited check (`predicateKind`), and counts only when that kind
+ * enforces the SAME invariant family (`invariantMatched: true`). An authentication guard can never refute a tenant /
+ * ownership binding (BOLA) or a role / permission ceiling (BFLA) claim: such an answer admits (`invariantMismatch`).
+ * Slices use the C34 CAM skeptic window (`CAM_SKEPTIC_SLICE_RADIUS_LINES`, `CAM_SKEPTIC_BUDGET_BYTES`).
  */
-import { CODE_AUDITOR_SKEPTIC_BOUNDS } from '../core/budgets/run-safety-budgets-swarm.ts'
+import {
+  CAM_SKEPTIC_BUDGET_BYTES,
+  CAM_SKEPTIC_SLICE_RADIUS_LINES,
+  CODE_AUDITOR_SKEPTIC_BOUNDS,
+} from '../core/budgets/run-safety-budgets-swarm.ts'
+// Type-only: the recipe module imports the emit module, which imports this one (no runtime cycle).
+import type { CamDominatingPredicateKind, CamGuardGapKind } from './code-auditor-recipe.ts'
 import { readJailedSourceWindow } from './source-tools.ts'
 import { swarmErrorText } from './swarm-blackboard.ts'
 
@@ -25,7 +37,37 @@ export interface SkepticClaim {
   readonly traceChain: readonly SkepticLocation[]
   readonly guardChain?: readonly SkepticLocation[]
   readonly rationale?: string
+  /** The recipe's guard gap (`guardAnchor.guardGapKind`). */
+  readonly guardGapKind: CamGuardGapKind
+  /** The predicate kind whose presence would clear the lead (`cleanTwinFalsifier.dominatingPredicateKind`). */
+  readonly dominatingPredicateKind: CamDominatingPredicateKind
 }
+
+/**
+ * Invariant family each dominating predicate kind enforces (closed enum -> closed enum, no name matching). A cited
+ * check refutes a claim only within the claim's own family.
+ */
+export type SkepticInvariantFamily =
+  | 'authn_principal'
+  | 'tenant_or_owner_bind'
+  | 'role_or_permission_ceiling'
+  | 'input_neutralization'
+export const SKEPTIC_INVARIANT_FAMILY: Readonly<
+  Record<CamDominatingPredicateKind, SkepticInvariantFamily>
+> = Object.freeze({
+  auth_middleware: 'authn_principal',
+  step_up_check: 'authn_principal',
+  tenant_scope_filter: 'tenant_or_owner_bind',
+  ownership_check: 'tenant_or_owner_bind',
+  signed_token_binding: 'tenant_or_owner_bind',
+  role_guard: 'role_or_permission_ceiling',
+  field_scope_policy: 'role_or_permission_ceiling',
+  parameterized_query: 'input_neutralization',
+  input_allowlist: 'input_neutralization',
+  output_encoding: 'input_neutralization',
+})
+/** Every recipe dominating predicate kind (the exhaustive keys of the family table). */
+const PREDICATE_KINDS = Object.keys(SKEPTIC_INVARIANT_FAMILY) as CamDominatingPredicateKind[]
 
 export interface SkepticLlmRequest {
   readonly system: string
@@ -44,6 +86,10 @@ export interface SkepticDecision {
   readonly reason: string
   readonly counterLine?: SkepticLocation
   readonly failSafe?: true
+  /** Refute: the cited check enforces the claim's invariant family. Admit: set `false` on an off-invariant refutation. */
+  readonly invariantMatched?: boolean
+  /** Predicate kind the skeptic attributed to its cited check (refutations only). */
+  readonly citedPredicateKind?: CamDominatingPredicateKind
   readonly costUsd: number
   readonly sliceBytes: number
   /** Cited locations the slice budget could not show (budget exhausted or the window overran what was left). */
@@ -54,9 +100,13 @@ export const CODE_AUDITOR_SKEPTIC_SYSTEM: string =
   'You are a skeptical reviewer in an authorized defensive code audit. You get one claim that a code path is ' +
   'reachable without an effective check, plus the only source slices you may use. Try to FALSIFY it: find one ' +
   'check, predicate, or sanitizer that dominates EVERY path from the entry to the sink and neutralizes the claim. ' +
-  'If you find one, answer refute and cite its exact file:line from the slices. If no slice shows such a dominating ' +
-  'check, answer admit. Answer with one JSON object only: ' +
-  '{"decision":"admit"|"refute","counterLine":"<file>:<line>","reason":"<one sentence>"}.'
+  'The claim names the invariant that must be enforced (its clean-twin predicate kind): only a check enforcing THAT ' +
+  'invariant refutes it. Authentication of the caller never proves tenant / ownership binding or a role ceiling. ' +
+  'If you find one, answer refute, cite its exact file:line from the slices and name its predicateKind. If no slice ' +
+  'shows such a dominating check, answer admit. Answer with one JSON object only: ' +
+  '{"decision":"admit"|"refute","counterLine":"<file>:<line>","predicateKind":"' +
+  PREDICATE_KINDS.join('"|"') +
+  '","reason":"<one sentence>"}.'
 
 interface Slice {
   readonly file: string
@@ -67,7 +117,6 @@ interface Slice {
 
 /** Jailed slices around every cited location (deduped, budgeted; unreadable locations are skipped, cut ones counted). */
 function collectSkepticSlices(repoDir: string, claim: SkepticClaim) {
-  const b = CODE_AUDITOR_SKEPTIC_BOUNDS
   const locs: SkepticLocation[] = [
     ...(claim.guardChain ?? []),
     ...claim.traceChain,
@@ -80,14 +129,14 @@ function collectSkepticSlices(repoDir: string, claim: SkepticClaim) {
     slices.some(s => s.file === l.file && l.line >= s.startLine && l.line <= s.endLine)
   for (const loc of locs) {
     if (!loc.file || !Number.isInteger(loc.line) || loc.line < 1 || covered(loc)) continue
-    const remaining = b.sliceBudgetBytes - used
+    const remaining = CAM_SKEPTIC_BUDGET_BYTES - used
     if (remaining <= 0) {
       omitted += 1
       continue
     }
     const read = readJailedSourceWindow(repoDir, loc.file, {
-      startLine: Math.max(1, loc.line - b.sliceRadiusLines),
-      endLine: loc.line + b.sliceRadiusLines,
+      startLine: Math.max(1, loc.line - CAM_SKEPTIC_SLICE_RADIUS_LINES),
+      endLine: loc.line + CAM_SKEPTIC_SLICE_RADIUS_LINES,
       maxContentBytes: remaining,
     })
     if (!read.ok) continue
@@ -111,6 +160,8 @@ function renderSkepticUser(claim: SkepticClaim, slices: readonly Slice[]): strin
   const at = (l: SkepticLocation) => `${l.file}:${l.line}`
   return [
     `Claim: ${claim.vulnClass} at ${claim.sinkFile}${claim.sinkLine ? `:${claim.sinkLine}` : ''}.`,
+    `Guard gap: ${claim.guardGapKind}. Invariant to enforce: ${claim.dominatingPredicateKind} ` +
+      `(${SKEPTIC_INVARIANT_FAMILY[claim.dominatingPredicateKind]}).`,
     claim.rationale ? `Auditor rationale: ${claim.rationale}` : '',
     `Trace: ${claim.traceChain.map(at).join(' -> ') || '(none)'}`,
     `Cited checks: ${(claim.guardChain ?? []).map(at).join(', ') || '(none)'}`,
@@ -201,5 +252,25 @@ export async function runFlashSkeptic(
   if (!counter || !shown) {
     return admitFailSafe('refutation cited no line from the provided slices', costUsd, stats)
   }
-  return { decision: 'refute', reason, counterLine: counter, costUsd, ...stats }
+  const cited = PREDICATE_KINDS.find(k => k === parsed.predicateKind)
+  if (!cited) return admitFailSafe('refutation named no predicateKind', costUsd, stats)
+  const want = SKEPTIC_INVARIANT_FAMILY[claim.dominatingPredicateKind]
+  if (SKEPTIC_INVARIANT_FAMILY[cited] !== want)
+    return {
+      decision: 'admit',
+      reason: `cited ${cited} does not enforce ${want}`,
+      invariantMatched: false,
+      citedPredicateKind: cited,
+      costUsd,
+      ...stats,
+    }
+  return {
+    decision: 'refute',
+    reason,
+    counterLine: counter,
+    invariantMatched: true,
+    citedPredicateKind: cited,
+    costUsd,
+    ...stats,
+  }
 }
