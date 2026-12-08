@@ -29,7 +29,6 @@ test('facade keeps the exact runtime export surface, re-exporting each sub-modul
     'ANALYZERS',
     'ANALYZER_NAMES',
     'buildCallGraphFromFiles',
-    'diffResponse',
     'dnsTakeoverAnalyze',
     'exceedsJsAstNestingDepth',
     'graphqlParse',
@@ -49,7 +48,6 @@ test('facade keeps the exact runtime export surface, re-exporting each sub-modul
     'jwtInspect',
     'graphqlParse',
     'openapiParse',
-    'diffResponse',
     'dnsTakeoverAnalyze',
     'techFingerprint',
   ] as const) {
@@ -60,7 +58,6 @@ test('facade keeps the exact runtime export surface, re-exporting each sub-modul
     'jwt-inspect',
     'graphql-parse',
     'openapi-parse',
-    'diff-response',
     'dns-takeover',
     'secret-scan',
     'tech-fingerprint',

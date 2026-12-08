@@ -51,7 +51,6 @@ const RESIDUAL_UPWARD_EDGES: ReadonlyMap<string, ReadonlySet<string>> = new Map(
     'src/server/verify/inline/exec-verify.ts',
     new Set(['src/server/orchestration/exec-exchange.ts']),
   ],
-  ['src/server/verify/floor/floor-recipe-engine.ts', new Set(['worker/analyzers.ts'])],
 ])
 
 describe('remediation/verify DAG inversion', () => {

@@ -336,7 +336,12 @@ test('Dockerfile COPY guard: fails closed on a dockerignored runtime file and on
 test('real repo Dockerfile: the runtime stage carries every repo-local runtime file (and the guard catches a dropped COPY like worker/analyzers.ts)', () => {
   const scan = realRepoScanSources()
   assert.ok(scan.sources.some(s => s.rel === 'scripts/cli.ts'), 'scan set must include scripts/cli.ts')
-  assert.ok(scan.sources.some(s => s.rel === 'worker/analyzers.ts'), 'closure must follow src/server/** into worker/analyzers.ts')
+  // worker/analyzers.ts is reached only via parser-worker-entry.ts's lazy `import()` (the control-vs-variant
+  // diff lives host-side in core/text/response-diff.ts), so it is a recorded local import rather than a traversed source.
+  assert.ok(
+    scan.localImports.some(i => i.target === 'worker/analyzers.ts' && i.from === 'src/server/parser-worker-entry.ts'),
+    'scan must record the src/server/** import of worker/analyzers.ts',
+  )
   const fixed = checkRepoDockerfileCopies(ROOT, scan)
   assert.ok(fixed, 'repo root must have a Dockerfile')
   assert.equal(fixed.stage, 'runtime')
@@ -355,7 +360,7 @@ test('real repo Dockerfile: the runtime stage carries every repo-local runtime f
     isDirectory: rel => ['src', 'scripts', 'build', 'public', 'drizzle', 'worker', 'worker/kovo_verify'].includes(rel),
   })
   assert.deepEqual(broken.violations.map(v => [v.file, v.reason, v.importedBy]), [
-    ['worker/analyzers.ts', 'not-copied', 'src/server/verify/floor/floor-recipe-engine.ts'],
+    ['worker/analyzers.ts', 'not-copied', 'src/server/parser-worker-entry.ts'],
   ])
   assert.match(broken.violations[0].detail, /COPY --from=builder \/app\/worker\/analyzers\.ts \.\/worker\/analyzers\.ts/)
 })

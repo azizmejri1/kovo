@@ -1,6 +1,7 @@
 /**
- * Preserved v3 analyzers: secret-scan, jwt-inspect, graphql-parse, openapi-parse, diff-response,
- * dns-takeover, and tech-fingerprint.
+ * Preserved v3 analyzers: secret-scan, jwt-inspect, graphql-parse, openapi-parse, dns-takeover, and
+ * tech-fingerprint. (The control-vs-variant response diff lives host-side only, in
+ * `src/server/core/text/response-diff.ts`.)
  *
  * Sub-module of `worker/analyzers.ts` (public facade); keep every import a relative `.ts` path so the
  * worker image boots under Node type stripping.
@@ -193,45 +194,6 @@ export function openapiParse(content: string): Record<string, unknown> {
     }
   } catch {
     return { error: 'OpenAPI input must be valid JSON.' }
-  }
-}
-
-export function diffResponse(
-  control: { status?: number; body?: string; mediaType?: string },
-  probe: { status?: number; body?: string; mediaType?: string },
-): Record<string, unknown> {
-  const cBody = control.body ?? ''
-  const pBody = probe.body ?? ''
-  const tokenize = (s: string) =>
-    new Set(
-      s
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, ' ')
-        .trim()
-        .split(/\s+/)
-        .filter(t => t.length > 2)
-        .slice(0, 1500),
-    )
-  const a = tokenize(cBody)
-  const b = tokenize(pBody)
-  let intersect = 0
-  for (const token of a) if (b.has(token)) intersect += 1
-  const union = a.size + b.size - intersect
-  const jaccard = union === 0 ? 1 : Number((intersect / union).toFixed(4))
-  const likelySpaCatchall =
-    control.status === 200 &&
-    probe.status === 200 &&
-    (control.mediaType ?? '').includes('html') &&
-    (probe.mediaType ?? '').includes('html') &&
-    jaccard >= 0.85
-  return {
-    statusChanged: control.status !== probe.status,
-    controlStatus: control.status,
-    probeStatus: probe.status,
-    mediaTypeChanged: control.mediaType !== probe.mediaType,
-    lengthDelta: pBody.length - cBody.length,
-    tokenSimilarity: jaccard,
-    likelySpaCatchall,
   }
 }
 

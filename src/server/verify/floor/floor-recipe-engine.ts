@@ -20,7 +20,7 @@
  * Siblings: `-tier1`, `-results`, `-runner-support`, `-replay-steps`, `-cache`, `-auth`, `-auth-runner`.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { diffResponse } from '../../../../worker/analyzers.ts'
+import { diffResponse } from '../../core/text/response-diff.ts'
 import type { StateChangeApprovalContext } from '../../boundary/transport/approval-judge.ts'
 import { rolePrivilegeRank } from '../../floor-heuristics.ts'
 import { CUT3_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_ID_SET, brokerFloorRecipeDeps, cut3FloorRecipe, floorRecipe, runCut3Recipe, runFloorRecipe } from './floor-recipes.ts'
@@ -272,16 +272,19 @@ async function runRunnerSpaCatchall(input: {
   input.recordExchange(catchallEx)
   const comparisons: Record<string, Record<string, unknown>> = {}
   let allProbesMatchedCatchall = input.targets.length > 0
+  let tokenDiffTruncated = false
   for (const target of input.targets) {
     const diff = diffResponse(
       { status: catchallEx.status, body: catchallEx.body, mediaType: catchallEx.mediaType },
       { status: target.exchange.status, body: target.exchange.body, mediaType: target.exchange.mediaType },
     )
     comparisons[target.id] = diff
+    if (diff.truncated) tokenDiffTruncated = true
     if (!diff.likelySpaCatchall) allProbesMatchedCatchall = false
   }
   return {
-    summary: { path: catchallPath, ...summarizeExchange(catchallEx), comparisons, allProbesMatchedCatchall },
+    // `tokenDiffTruncated`: some comparison hit `RESPONSE_DIFF_MAX_TOKENS` (prefix-only similarity), surfaced in the payload.
+    summary: { path: catchallPath, ...summarizeExchange(catchallEx), comparisons, allProbesMatchedCatchall, tokenDiffTruncated },
     allProbesMatchedCatchall,
   }
 }

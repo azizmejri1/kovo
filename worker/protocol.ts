@@ -43,7 +43,6 @@ export type AnalyzerName =
   | 'jwt-inspect'
   | 'graphql-parse'
   | 'openapi-parse'
-  | 'diff-response'
   | 'dns-takeover'
   | 'secret-scan'
   | 'tech-fingerprint'
