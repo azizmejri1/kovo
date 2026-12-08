@@ -584,3 +584,178 @@ describe('next-council-gate CLI', () => {
     assert.match(human.stdout, /^next-council-gate: YIELD \(main_red_lock\)/)
   })
 })
+
+describe('next-council-gate RECOMMEND_TRAJECTORY_AUDIT (diminishing returns)', () => {
+  const snap = (id: string, recallPct: number, extra: Record<string, unknown> = {}) => ({
+    id,
+    completedAt: `2026-12-0${id.slice(1)}T00:00:00.000Z`,
+    recallPct,
+    netLocDelta: null,
+    confirmedByVulnClass: null,
+    ...extra,
+  })
+  const traj = (series: unknown[], over: Record<string, unknown> = {}) => ({
+    councilTrajectory: { series, auditOpen: false, lastAuditAt: null, ...over },
+  })
+  const flat = traj([snap('C1', 40), snap('C2', 40), snap('C3', 38)])
+
+  it('flat / regressed recall across consecutive completed councils recommends the audit', () => {
+    const r = evaluate({ ...cliff, recallPct: 38, ...flat })
+    assert.equal(r.action, 'RECOMMEND_TRAJECTORY_AUDIT')
+    assert.equal(r.reason, 'recall_plateau_across_councils')
+    assert.equal(r.skill, '.agents/skills/trajectory-audit/SKILL.md')
+    assert.match(r.instruction, /hold incremental seam councils/)
+    assert.equal(r.trajectoryAudit.recommended, true)
+    assert.deepEqual(
+      r.trajectoryAudit.evidence.window.map((w: any) => [w.id, w.recallPct]),
+      [
+        ['C2', 40],
+        ['C3', 38],
+      ],
+    )
+    assert.ok(r.candidates.length >= 1 && r.candidates.length <= 3, 'top-3 slate kept as context')
+    assert.deepEqual(r.triggers, ['FUNNEL_CLIFF'])
+    // Fires even when no incremental trigger has a live candidate.
+    assert.equal(evaluate({ recallPct: 70, ...flat }).action, 'RECOMMEND_TRAJECTORY_AUDIT')
+    // --plateau-councils widens the window: C1 -> C2 -> C3 is still non-increasing, 4 needs more data.
+    const t3 = gate.evaluateNextCouncilGate(base({ ...flat }), { plateauCouncils: 3 })
+    assert.equal(t3.action, 'RECOMMEND_TRAJECTORY_AUDIT')
+    const t4 = gate.evaluateNextCouncilGate(base({ ...flat }), { plateauCouncils: 4 })
+    assert.equal(t4.reason, 'no_triggers_fired')
+    assert.equal(t4.trajectoryAudit.recommended, false)
+  })
+
+  it('improving recall never recommends the audit (normal PROPOSE / YIELD path)', () => {
+    const up = traj([snap('C1', 30), snap('C2', 40), snap('C3', 45)])
+    const p = evaluate({ ...cliff, recallPct: 45, ...up })
+    assert.equal(p.action, 'PROPOSE_NEXT_COUNCIL')
+    assert.deepEqual(p.trajectoryAudit.reasons, [])
+    const y = evaluate({ recallPct: 70, ...up })
+    assert.equal(y.action, 'YIELD')
+    assert.equal(y.reason, 'no_triggers_fired')
+    assert.equal(evaluate({ ...cliff, ...traj([snap('C1', 40)]) }).action, 'PROPOSE_NEXT_COUNCIL')
+  })
+
+  it('rising LOC with flat live recall or persistent zero non-AuthZ classes recommends the audit', () => {
+    const up = traj([snap('C1', 30), snap('C2', 40)])
+    const div = evaluate({ ...cliff, recallPct: 30, netLocDelta: 800, ...up })
+    assert.equal(div.action, 'RECOMMEND_TRAJECTORY_AUDIT')
+    assert.deepEqual(div.trajectoryAudit.reasons, ['complexity_divergence_flat_recall'])
+    assert.equal(
+      evaluate({ ...cliff, recallPct: 45, netLocDelta: 800, ...up }).action,
+      'PROPOSE_NEXT_COUNCIL',
+    )
+    assert.equal(
+      evaluate({ ...cliff, recallPct: 30, netLocDelta: -50, ...up }).action,
+      'PROPOSE_NEXT_COUNCIL',
+    )
+    const authzOnly = { authz: 4, ssrf: 0 }
+    const zero = traj([
+      snap('C1', 30, { confirmedByVulnClass: authzOnly }),
+      snap('C2', 40, { confirmedByVulnClass: authzOnly }),
+    ])
+    const z = evaluate({
+      recallPct: 45,
+      netLocDelta: 200,
+      confirmedByVulnClass: authzOnly,
+      ...zero,
+    })
+    assert.equal(z.action, 'RECOMMEND_TRAJECTORY_AUDIT')
+    assert.deepEqual(z.trajectoryAudit.reasons, ['complexity_divergence_zero_non_authz'])
+    const lifted = evaluate({
+      recallPct: 45,
+      netLocDelta: 200,
+      confirmedByVulnClass: { authz: 4, ssrf: 1 },
+      ...zero,
+    })
+    assert.notEqual(lifted.action, 'RECOMMEND_TRAJECTORY_AUDIT')
+  })
+
+  it('a trajectory-audit snooze (or an open audit) suppresses it until expiry', () => {
+    const until = new Date(Date.parse(NOW) + 3_600_000).toISOString()
+    const s = evaluate({
+      ...cliff,
+      recallPct: 38,
+      ...flat,
+      snoozedTopics: { 'trajectory-audit': until },
+    })
+    assert.equal(s.action, 'PROPOSE_NEXT_COUNCIL')
+    assert.equal(s.trajectoryAudit.suppressedBy, 'snoozed')
+    assert.ok(s.snoozedTopics.includes('trajectory-audit'))
+    const quiet = evaluate({ recallPct: 70, ...flat, snoozedTopics: { 'trajectory-audit': until } })
+    assert.equal(quiet.reason, 'no_triggers_fired')
+    const expired = new Date(Date.parse(NOW) - 1).toISOString()
+    const back = evaluate({ ...flat, snoozedTopics: { 'trajectory-audit': expired } })
+    assert.equal(back.action, 'RECOMMEND_TRAJECTORY_AUDIT')
+    const open = evaluate({ ...cliff, ...traj(flat.councilTrajectory.series, { auditOpen: true }) })
+    assert.equal(open.action, 'PROPOSE_NEXT_COUNCIL')
+    assert.equal(open.trajectoryAudit.suppressedBy, 'audit_in_progress')
+  })
+
+  it('main_red_lock and other YIELD guards still win silently', () => {
+    const red = evaluate({ ...flat, redLock: { present: true, reason: 'gate red' } })
+    assert.equal(red.action, 'YIELD')
+    assert.equal(red.reason, 'main_red_lock')
+    assert.equal(red.trajectoryAudit, undefined)
+    assert.equal(evaluate({ ...flat, codingCouncils: 3 }).reason, 'council_pipeline_full')
+    assert.equal(evaluate({ ...flat, sweepAgeHours: 48 }).action, 'REFRESH_DATA_FIRST')
+  })
+
+  it('CLI: ledger snapshots drive the audit, --snooze silences it, a completed audit resets the window', () => {
+    const sb = sandbox()
+    const rec = (p: Record<string, unknown>, now: string) => {
+      const r = spawnSync(
+        process.execPath,
+        [SCRIPT, '--ledger', sb.ledger, '--now', now, '--record-proposal', JSON.stringify(p)],
+        { encoding: 'utf8' },
+      )
+      assert.equal(r.status, 0, r.stderr)
+    }
+    rec(
+      { id: 'C1', topic: 'reject:a', status: 'completed', recallPct: 40 },
+      '2026-12-01T00:00:00.000Z',
+    )
+    rec(
+      { id: 'C2', topic: 'reject:b', status: 'completed', recallPct: 40 },
+      '2026-12-03T00:00:00.000Z',
+    )
+    const sweep = { appsCovered: ALL_APPS, recallPct: 70, cleanTwinFp: 0, lastSweepAt: NOW }
+    assert.equal(cli(sb, ['--mark-sweep', JSON.stringify(sweep)]).code, 0)
+    const args = ['--json', '--skip-telemetry-probe', '--non-test-commits-since-sweep', '0']
+    const r = cli(sb, args)
+    assert.equal(r.code, 0, r.stderr)
+    assert.equal(r.json.action, 'RECOMMEND_TRAJECTORY_AUDIT')
+    assert.match(
+      cli(sb, ['--skip-telemetry-probe']).stdout,
+      /RECOMMEND_TRAJECTORY_AUDIT[\s\S]*trajectory-audit:/,
+    )
+    assert.equal(cli(sb, [...args, '--plateau-councils', '1']).code, 1)
+    assert.equal(cli(sb, [...args, '--plateau-councils', '3']).json.action, 'YIELD')
+    assert.equal(cli(sb, ['--snooze', 'trajectory-audit', '--hours', '24']).code, 0)
+    assert.equal(cli(sb, args).json.action, 'YIELD')
+    const later = ['--json', '--skip-telemetry-probe', '--non-test-commits-since-sweep', '0']
+    const afterSnooze = spawnSync(
+      process.execPath,
+      [
+        SCRIPT,
+        '--ledger',
+        sb.ledger,
+        '--red-lock',
+        sb.redLock,
+        '--priorities',
+        sb.priorities,
+        '--now',
+        '2026-12-08T13:00:00.000Z',
+        '--max-sweep-age-hours',
+        '48',
+        ...later,
+      ],
+      { encoding: 'utf8' },
+    )
+    assert.equal(JSON.parse(afterSnooze.stdout).action, 'RECOMMEND_TRAJECTORY_AUDIT')
+    rec({ id: 'TA1', topic: 'trajectory-audit', status: 'completed' }, '2026-12-05T00:00:00.000Z')
+    const r2 = cli(sb, args)
+    assert.equal(r2.json.action, 'YIELD')
+    assert.equal(r2.json.trajectoryAudit.evidence.lastAuditAt, '2026-12-05T00:00:00.000Z')
+  })
+})

@@ -11,9 +11,13 @@
  * `pool-scheduler.mjs status --json` (headless headroom, weekly Claude quota), and
  * `parallel-pulse.sh --json` (`repeatPatchEscalations`). Pipeline full = `codingCouncils >= 3 ||
  * deliberatingCouncils >= 2` (`--max-coding-councils` / `--max-deliberating-councils`).
+ * Diminishing returns (`RECOMMEND_TRAJECTORY_AUDIT`): completed-council recall snapshots plateau
+ * (`--plateau-councils`, default 2) or complexity rises while recall stays flat -> the coordinator
+ * runs `.agents/skills/trajectory-audit/SKILL.md` instead of another incremental seam council.
  * State: atomic JSON ledger `${KOVO_STATE_DIR:-~/.config/kovo}/next-council-ledger.json` (`--ledger`).
  * Usage: [--json] [--ledger p] [--red-lock p] [--priorities p] [--death-map-json p | --runs-dir d]
- *   [--pool-json p] [--pulse-json p] [--now iso] [--skip-telemetry-probe] [signal overrides...]
+ *   [--pool-json p] [--pulse-json p] [--now iso] [--skip-telemetry-probe] [--plateau-councils n]
+ *   [signal overrides...]
  *   | --record-proposal <json> | --snooze <topic> [--hours 24] | --mark-sweep <json>
  * Exit: 0 ok (any action) | 1 bad input | 2 corrupt ledger / unreadable signal file.
  */
@@ -27,7 +31,9 @@ import { computeDelta } from './bug-hunt-gate.mjs'
 import { fail, isObj } from './lib/fingerprint-ledger.mjs'
 import {
   cmpStr,
+  councilTrajectory,
   countCouncils,
+  evaluateTrajectoryAudit,
   finiteOrNull,
   HOUR_MS,
   isoMs,
@@ -39,6 +45,7 @@ import {
   round1,
   markSweep,
   snoozeTopic,
+  TRAJECTORY_AUDIT_TOPIC,
 } from './lib/next-council-ledger.mjs'
 import { baseApp, homeNodeFor, loadWarmFarmTopology } from './lib/warm-farm-topology.mjs'
 
@@ -52,6 +59,7 @@ export {
   PROPOSAL_STATUSES,
   recordProposal,
   snoozeTopic,
+  TRAJECTORY_AUDIT_TOPIC,
 } from './lib/next-council-ledger.mjs'
 
 export const SCHEMA = 'kovo.next-council-gate/v1'
@@ -84,7 +92,10 @@ export const DEFAULT_THRESHOLDS = Object.freeze({
   lowConversionPct: 25,
   zeroClassMin: 2,
   maxNetLocDelta: 3000,
+  /** Consecutive completed councils with non-increasing recallPct that recommend a trajectory audit. */
+  plateauCouncils: 2,
 })
+export const TRAJECTORY_AUDIT_SKILL = '.agents/skills/trajectory-audit/SKILL.md'
 const TOP_N = 3
 const LOC_WINDOW_COUNCILS = 3
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url))
@@ -319,7 +330,8 @@ export function rankCouncilCandidates(
 
 /**
  * Pure gate. `signals` is the normalized projection of every input (see `collectSignals`); the action
- * branches strictly in the order YIELD -> REFRESH_DATA_FIRST -> PROPOSE_NEXT_COUNCIL -> YIELD.
+ * branches strictly in the order YIELD -> REFRESH_DATA_FIRST -> RECOMMEND_TRAJECTORY_AUDIT ->
+ * PROPOSE_NEXT_COUNCIL -> YIELD.
  */
 export function evaluateNextCouncilGate(signals, thresholds = {}) {
   const t = { ...DEFAULT_THRESHOLDS, ...thresholds }
@@ -412,6 +424,17 @@ export function evaluateNextCouncilGate(signals, thresholds = {}) {
   if (s.zeroClasses.length < t.zeroClassMin) s.zeroClasses = []
   const all = candidatePool(s, t, fired)
   const snoozedTopics = s.snoozedTopics ?? {}
+  const trajectoryAudit = evaluateTrajectoryAudit({
+    trajectory: s.councilTrajectory,
+    plateauCouncils: t.plateauCouncils,
+    recallPct: s.recallPct ?? null,
+    netLocDelta: s.netLocDelta ?? null,
+    archDebt: fired.ARCH_DEBT_TRIPWIRE,
+    confirmedByVulnClass: classes,
+    nonAuthzClasses: CORE_VULN_CLASSES.filter(c => c !== 'authz'),
+    snoozeUntil: snoozedTopics[TRAJECTORY_AUDIT_TOPIC] ?? null,
+    nowMs,
+  })
   const candidates = rankCouncilCandidates(all, { snoozedTopics, nowMs, signals: s })
   const live = rankCouncilCandidates(all, { snoozedTopics, nowMs, signals: s, limit: Infinity })
   // A trigger fires only while it still has a non-snoozed candidate; runway pipelines any live topic.
@@ -419,10 +442,24 @@ export function evaluateNextCouncilGate(signals, thresholds = {}) {
     k =>
       fired[k] && (k === 'RUNWAY_PIPELINING' ? live.length > 0 : live.some(c => c.trigger === k)),
   )
-  const snoozed = [...new Set(all.map(c => c.topic))]
+  const snoozed = [...new Set([...all.map(c => c.topic), TRAJECTORY_AUDIT_TOPIC])]
     .filter(tp => (isoMs(snoozedTopics[tp]) ?? 0) > nowMs)
     .sort()
-  if (!triggers.length) return { ...yieldOn('no_triggers_fired'), snoozedTopics: snoozed }
+  if (trajectoryAudit.recommended)
+    return {
+      ...base,
+      action: 'RECOMMEND_TRAJECTORY_AUDIT',
+      reason: trajectoryAudit.reasons[0],
+      skill: TRAJECTORY_AUDIT_SKILL,
+      instruction: `Run ${TRAJECTORY_AUDIT_SKILL}; hold incremental seam councils (candidates are context only).`,
+      trajectoryAudit,
+      triggers,
+      candidates,
+      snoozedTopics: snoozed,
+      signals: summary,
+    }
+  if (!triggers.length)
+    return { ...yieldOn('no_triggers_fired'), snoozedTopics: snoozed, trajectoryAudit }
   return {
     ...base,
     action: 'PROPOSE_NEXT_COUNCIL',
@@ -431,6 +468,7 @@ export function evaluateNextCouncilGate(signals, thresholds = {}) {
     candidates,
     snoozedTopics: snoozed,
     signals: summary,
+    trajectoryAudit,
   }
 }
 
@@ -582,6 +620,7 @@ export async function collectSignals(o) {
       ? pulse.repeatPatchEscalations
       : [],
     netLocDelta: ov.netLocDelta ?? netLocAcrossCouncils(ledger),
+    councilTrajectory: councilTrajectory(ledger),
     snoozedTopics: pruneSnoozes(ledger.snoozedTopics, nowMs),
     homeNodes: Object.fromEntries(CANONICAL_APPS.map(a => [a, homeNodeFor(topology, a)])),
     sources,
@@ -599,6 +638,8 @@ export function renderSummary(r) {
     lines.push(`  stale: ${r.staleReasons.join(', ')}`)
     lines.push(`  refresh: ${r.refreshPlan.map(p => `${p.app}@${p.node ?? '?'}`).join(' ')}`)
   }
+  if (r.action === 'RECOMMEND_TRAJECTORY_AUDIT')
+    lines.push(`  trajectory-audit: ${r.trajectoryAudit.reasons.join(', ')} -> ${r.instruction}`)
   for (const c of r.candidates ?? []) {
     lines.push(
       `  #${c.rank} [${c.impactScore}] ${c.topic} — ${c.title} (${c.trigger}, ${c.leaseStatus})`,
@@ -651,6 +692,7 @@ const OPTIONS = {
   'max-sweep-age-hours': { type: 'string' },
   'max-commits-since-sweep': { type: 'string' },
   'min-apps': { type: 'string' },
+  'plateau-councils': { type: 'string' },
   'record-proposal': { type: 'string' },
   snooze: { type: 'string' },
   hours: { type: 'string', default: '24' },
@@ -694,6 +736,7 @@ export async function main(argv = process.argv.slice(2), out = s => process.stdo
           maxSweepAgeHours: num('max-sweep-age-hours', { int: false }),
           maxCommitsSinceSweep: num('max-commits-since-sweep'),
           minApps: num('min-apps'),
+          plateauCouncils: num('plateau-councils', { min: 2 }),
           maxCodingCouncils: num('max-coding-councils', { min: 1 }),
           maxDeliberatingCouncils: num('max-deliberating-councils', { min: 1 }),
         }).filter(([, n]) => n !== undefined),

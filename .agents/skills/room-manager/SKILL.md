@@ -718,6 +718,9 @@ Operator-approved defaults; trigger automatically without pausing for permission
    - **Wave-0 hook:** when you tick an active council to `>= 70%` of its Wave 0 in `priorities.md`.
    - **Exit-Gate hook:** when any `Exit Gate` or 8-app warm-farm certification finishes.
    `YIELD` → zero user output; `REFRESH_DATA_FIRST` → quiet re-sweep on idle headless nodes; `PROPOSE_NEXT_COUNCIL` → one `NEXT-COUNCIL-<N>` card. A `0 */4 * * *` daemon cron is the safety net.
+9. **Trajectory Audit (break local optima):** When `next-council-gate.mjs` returns `RECOMMEND_TRAJECTORY_AUDIT` (completed councils plateau on `recallPct`, or LOC rises while recall stays flat / non-AuthZ classes stay at `0`), or the operator says `"run trajectory-audit"`, load [`trajectory-audit/SKILL.md`](../trajectory-audit/SKILL.md) instead of queueing another incremental seam council.
+   It runs a `$0` outside-view snapshot, a 3-family clean-slate consult (Opus + Carbon + Neon, read-only), and ends in ONE human-gated `TRAJECTORY-AUDIT-<N>` card.
+   Snooze with `--snooze trajectory-audit --hours 24`; `YIELD` guards (`main_red_lock`, full pipeline, quota) always win.
 
 ### Quiet wakeups & change-only updates
 
@@ -799,7 +802,7 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
    `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
    hourly, saturate the pool with every disjoint approved stream ([§6](#6-orchestration-cadence-consult-parallelize-pulse), pace rule 1);
-   auto-trigger the 7 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
+   auto-trigger the 9 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
    (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation, every audit ends in dispatched fixes or a card with a first-principles structural option, every `FOLLOW_THROUGH_DUE` plan in `priorities.md` advances to its next unblocked wave until its exit gate is `[x]`).
 6b. Multi-stream architectural wave? → it integrates on `agents/c<N>-cutover`,
    lands ON with its legacy dual paths deleted in the same merge, and its

@@ -264,3 +264,107 @@ export function countCouncils(prioritiesState, ledger, nowMs = Date.now()) {
   const codingCouncils = prioritiesState.activePlanIds.length + launched.length
   return { codingCouncils, deliberatingCouncils: deliberating.length }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Trajectory audit (diminishing returns across completed councils)
+// ---------------------------------------------------------------------------------------------
+
+export const TRAJECTORY_AUDIT_TOPIC = 'trajectory-audit'
+const OPEN_STATUSES = new Set(['proposed', 'deliberating', 'launched'])
+const stampOf = p => String(p.updatedAt ?? p.createdAt ?? '')
+
+/**
+ * Chronological recall snapshots (`recallPct`, `netLocDelta`, `confirmedByVulnClass` recorded on
+ * `completed` council entries) since the last completed trajectory audit, so each audit resets the
+ * plateau window; `auditOpen` marks an audit still being deliberated.
+ */
+export function councilTrajectory(ledger) {
+  const done = ledger.proposals
+    .filter(p => p.status === 'completed')
+    .sort((a, b) => cmpStr(stampOf(a), stampOf(b)))
+  const audits = done.filter(p => p.topic === TRAJECTORY_AUDIT_TOPIC)
+  const lastAuditAt = audits.length ? stampOf(audits[audits.length - 1]) : ''
+  const series = done
+    .filter(p => p.topic !== TRAJECTORY_AUDIT_TOPIC && stampOf(p) > lastAuditAt)
+    .filter(p => finiteOrNull(p.recallPct) !== null)
+    .map(p => ({
+      id: String(p.id),
+      completedAt: stampOf(p) || null,
+      recallPct: p.recallPct,
+      netLocDelta: finiteOrNull(p.netLocDelta),
+      confirmedByVulnClass: isObj(p.confirmedByVulnClass) ? p.confirmedByVulnClass : null,
+    }))
+  const auditOpen = ledger.proposals.some(
+    p => p.topic === TRAJECTORY_AUDIT_TOPIC && OPEN_STATUSES.has(p.status),
+  )
+  return { series, auditOpen, lastAuditAt: lastAuditAt || null }
+}
+
+const nonAuthzConfirmed = (byClass, classes) =>
+  classes.reduce((a, c) => a + Math.max(0, finiteOrNull(byClass[c]) ?? 0), 0)
+
+/**
+ * Pure diminishing-returns signal. Fires on (a) the last `plateauCouncils` completed councils
+ * shipping with pairwise non-increasing `recallPct`, or (b) rising complexity (`netLocDelta > 0`
+ * or `ARCH_DEBT_TRIPWIRE`) while live recall sits `<=` the window's baseline snapshot, or core
+ * non-AuthZ classes stay at `0` confirmations in every windowed snapshot and the live sweep.
+ */
+export function evaluateTrajectoryAudit({
+  trajectory,
+  plateauCouncils,
+  recallPct = null,
+  netLocDelta = null,
+  archDebt = false,
+  confirmedByVulnClass = null,
+  nonAuthzClasses = [],
+  snoozeUntil = null,
+  nowMs,
+}) {
+  const series = trajectory?.series ?? []
+  const window = series.slice(-plateauCouncils)
+  const enough = window.length >= plateauCouncils
+  const reasons = []
+  const plateau =
+    enough && window.every((w, i) => i === 0 || w.recallPct <= window[i - 1].recallPct)
+  if (plateau) reasons.push('recall_plateau_across_councils')
+  const complexityRising = (finiteOrNull(netLocDelta) ?? 0) > 0 || archDebt === true
+  const baseline = enough ? window[0].recallPct : null
+  const live = finiteOrNull(recallPct)
+  if (enough && complexityRising && live !== null && live <= baseline)
+    reasons.push('complexity_divergence_flat_recall')
+  const classed = window.filter(w => w.confirmedByVulnClass)
+  const liveZero = !isObj(confirmedByVulnClass)
+    ? true
+    : nonAuthzConfirmed(confirmedByVulnClass, nonAuthzClasses) === 0
+  if (
+    enough &&
+    complexityRising &&
+    nonAuthzClasses.length > 0 &&
+    classed.length === window.length &&
+    classed.every(w => nonAuthzConfirmed(w.confirmedByVulnClass, nonAuthzClasses) === 0) &&
+    liveZero
+  )
+    reasons.push('complexity_divergence_zero_non_authz')
+  const snoozed = (isoMs(snoozeUntil) ?? 0) > nowMs
+  const suppressedBy = !reasons.length
+    ? null
+    : snoozed
+      ? 'snoozed'
+      : trajectory?.auditOpen
+        ? 'audit_in_progress'
+        : null
+  return {
+    recommended: reasons.length > 0 && suppressedBy === null,
+    reasons,
+    suppressedBy,
+    evidence: {
+      plateauCouncils,
+      window: window.map(w => ({ id: w.id, completedAt: w.completedAt, recallPct: w.recallPct })),
+      baselineRecallPct: baseline,
+      liveRecallPct: live,
+      netLocDelta: finiteOrNull(netLocDelta),
+      archDebt: archDebt === true,
+      lastAuditAt: trajectory?.lastAuditAt ?? null,
+    },
+  }
+}
