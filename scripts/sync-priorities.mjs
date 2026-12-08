@@ -5,9 +5,10 @@
  * Renders live status from ground truth (git `main` + recent merges + merge-gate note, active
  * `agents/*` worktrees, the `worker-registry.json` written by `scripts/dispatch-worker.mjs`,
  * `tests/QUARANTINE.json`, and `main-red.lock`). Dead `+0 | clean` merged branches are omitted
- * (one summary line). Curated strategy + `## Plan ...` checklists live in `priorities.md`, which
- * this sync never touches; completed plans go to `priorities-archive.md` via
- * `--archive-completed`. Back-compat: an explicit `--out` file that already carries
+ * (one summary line). `## Plan ...` checklists live in `priorities.md`: when `plans.json` exists,
+ * every sync re-renders it from that file via `scripts/plans.mjs` (fresh `main` SHA + timestamp);
+ * otherwise (legacy hand-curated mode) this sync never touches it. Completed / closed-`Status:`
+ * plans go to `priorities-archive.md` via `--archive-completed`. Back-compat: an explicit `--out` file that already carries
  * `<!-- AUTO:LIVE-START --> ... <!-- AUTO:LIVE-END -->` markers has only that block spliced.
  * Writes are atomic (`<file>.tmp.<pid>` + chmod 0600 + rename). $0 LLM, zero deps.
  * Triggered by `merge-stream.sh` (after a PASS fast-forward) and `dispatch-worker.mjs`
@@ -35,6 +36,8 @@ export const RECENT_MERGES = 8
 /** `handoff` / `failed` workers stay visible in the streams table for this long after finishing. */
 export const ACTIVE_FINISHED_MS = 24 * 60 * 60 * 1000
 export const LIVE_STATUS_TITLE = '# Kovo Live Status'
+/** A `Status: <closed>` line closes a plan section (same grammar as parallel-pulse + next-council-ledger). */
+export const CLOSED_STATUS_RE = /^\s*status\s*:\s*\**\s*(done|closed|complete|completed|superseded|abandoned|cancell?ed)\b/i
 const DEFAULT_REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 export function kovoStateDir(env = process.env) {
@@ -331,7 +334,8 @@ export function stripLiveBlock(text) {
 /**
  * Split curated markdown into `## ...` (level <= 2) sections, ignoring headings inside code
  * fences. Plan sections are complete when an `Exit Gate` checklist item is `[x]` and no
- * `- [ ]` item remains. Same heading/checkbox grammar as the parallel-pulse follow-through.
+ * `- [ ]` item remains, or when they carry a closed `Status:` line (superseded / completed / ...).
+ * Same heading/checkbox/status grammar as the parallel-pulse follow-through.
  */
 export function splitPlanSections(text) {
   const lines = String(text ?? '').split('\n')
@@ -346,7 +350,8 @@ export function splitPlanSections(text) {
   for (const sec of sections) {
     const items = sec.lines.map((l) => /^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(l)).filter(Boolean)
     const exitDone = items.some((m) => m[1] !== ' ' && /^exit\s+gate\b/i.test(m[2].replace(/[`*_]/g, '')))
-    sec.complete = sec.plan && exitDone && items.every((m) => m[1] !== ' ')
+    const closed = sec.lines.some((l) => CLOSED_STATUS_RE.test(l))
+    sec.complete = sec.plan && (closed || (exitDone && items.every((m) => m[1] !== ' ')))
   }
   return sections
 }
@@ -379,6 +384,21 @@ export function archiveCompletedPlans(prioritiesPath, archivePath = join(dirname
   const wrote = next !== original
   if (wrote) writeFileAtomic(prioritiesPath, next)
   return { priorities: prioritiesPath, archive: archivePath, archived: done.map((sec) => sec.title), strippedLive, wrote }
+}
+
+/**
+ * When `<stateDir>/plans.json` exists, re-render `priorities.md` (fresh `main` SHA + timestamp) via
+ * `scripts/plans.mjs`. Best-effort: failures are reported on stderr and never fail the sync.
+ */
+export async function renderPlansIfPresent({ stateDir = kovoStateDir(), repoDir = DEFAULT_REPO, stderr = process.stderr } = {}) {
+  if (!existsSync(join(stateDir, 'plans.json'))) return null
+  try {
+    const { renderPriorities } = await import('./plans.mjs')
+    return renderPriorities({ stateDir, repoDir })
+  } catch (err) {
+    stderr.write(`[sync-priorities] plans.json render skipped: ${err?.message ?? err}\n`)
+    return null
+  }
 }
 
 export function parseCliArgs(argv) {
@@ -414,9 +434,13 @@ async function main() {
     if (!opts.out && !process.env.KOVO_STATE_DIR && process.env.NODE_TEST_CONTEXT) return
     const { out, wrote } = await syncPriorities(opts)
     if (!opts.quiet) process.stdout.write(`[sync-priorities] ${wrote ? 'updated' : 'unchanged'} ${out} in ${Date.now() - started}ms\n`)
+    const plans = await renderPlansIfPresent({ stateDir: kovoStateDir(), repoDir: opts.repo ?? DEFAULT_REPO })
+    if (plans?.wrote && !opts.quiet) process.stdout.write(`[sync-priorities] re-rendered ${plans.path} from plans.json\n`)
   } catch (err) {
     process.stderr.write(`[sync-priorities] skipped: ${err?.message ?? err}\n`)
   }
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) await main()
+// No top-level await: main() lazily imports plans.mjs, which statically imports this module, so
+// evaluation must finish first. main() never rejects (all errors go to stderr).
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) void main()
