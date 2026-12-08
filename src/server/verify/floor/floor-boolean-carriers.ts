@@ -170,12 +170,11 @@ export function readFloorBooleanCarrier(
 
 /** Write a minted value into the same override carrier; other carriers are returned unchanged. */
 export function writeFloorBooleanCarrier<R extends FloorBooleanCarrierRequest>(
-  req: R | undefined,
+  req: R,
   param: string,
   carrier: FloorBooleanCarrier,
   value: string,
-): R | undefined {
-  if (!req) return req
+): R {
   const wanted = leafName(param)
   if (carrier === 'xml' && req.textBody) {
     const range = findXmlElement(req.textBody, wanted)

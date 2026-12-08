@@ -66,7 +66,7 @@ export async function runCacheDifferentialRecipeWith(
           method: spec.method,
           pathAndQuery,
           followRedirects: false,
-          runId: ctx.runId,
+          ...(ctx.runId !== undefined ? { runId: ctx.runId } : {}),
           assignmentId: ctx.assignmentId,
           ...extra,
         },
@@ -80,8 +80,8 @@ export async function runCacheDifferentialRecipeWith(
     })
     const controlId = recordExchange(controlEx)
     const probeEx = await executeCacheReq(probePath, {
-      headers: spec.poisonHeaders,
-      persona: spec.poisonPersona,
+      ...(spec.poisonHeaders !== undefined ? { headers: spec.poisonHeaders } : {}),
+      ...(spec.poisonPersona !== undefined ? { persona: spec.poisonPersona } : {}),
       probeClass: 'cache_poison_deception',
     })
     const probeId = recordExchange(probeEx)

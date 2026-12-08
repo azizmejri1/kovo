@@ -95,7 +95,7 @@ export function runnerAlphaToken(len = 7): string {
   const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'
   const bytes = randomBytes(len)
   let out = ''
-  for (let i = 0; i < len; i += 1) out += alphabet[bytes[i] % alphabet.length]
+  for (const byte of bytes) out += alphabet[byte % alphabet.length]
   return out
 }
 
@@ -271,7 +271,7 @@ export async function runStaticAstProofRecipe(
       startLine: spec.startLine,
       endLine: spec.endLine,
       ruleOrPattern: spec.ruleOrPattern,
-      failureReason: astResult.reason,
+      ...(astResult.reason !== undefined ? { failureReason: astResult.reason } : {}),
     })
     return { ...decision, exchangeIds: [], exchanges: [], evidencePayload, evidenceSha256 }
   } catch (err) {

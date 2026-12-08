@@ -35,6 +35,19 @@ import {
 
 type Active = ExecActiveJob
 
+/** Carry the prior finding's immutable identity onto `updated`; a field absent on the prior stays absent. */
+function withPriorIdentity(updated: Finding, prior: Finding): Finding {
+  const { cwe: _cwe, category: _category, fingerprintHash: _fingerprint, ...rest } = updated
+  return {
+    ...rest,
+    ...(prior.cwe !== undefined ? { cwe: prior.cwe } : {}),
+    origin: prior.origin,
+    title: prior.title,
+    ...(prior.category !== undefined ? { category: prior.category } : {}),
+    ...(prior.fingerprintHash !== undefined ? { fingerprintHash: prior.fingerprintHash } : {}),
+  }
+}
+
 export abstract class ExecVerifierReplay extends ExecServiceModule<ExecVerifyHost> {
   protected persistReplayConfirmation(
     run: Run,
@@ -53,14 +66,7 @@ export abstract class ExecVerifierReplay extends ExecServiceModule<ExecVerifyHos
     // confirming spec & receipt before persisting.
     const alreadyRuntimeConfirmed = findingRow.finding.status === 'confirmed'
     const boundFinding = alreadyRuntimeConfirmed
-      ? {
-          ...updatedFinding,
-          cwe: findingRow.finding.cwe,
-          origin: findingRow.finding.origin,
-          title: findingRow.finding.title,
-          category: findingRow.finding.category,
-          fingerprintHash: findingRow.finding.fingerprintHash,
-        }
+      ? withPriorIdentity(updatedFinding, findingRow.finding)
       : bindConfirmedFindingIdentity(updatedFinding, spec, result)
     this.storage.upsertChainFinding(run, findingRow.assetId, boundFinding, specRowId, origins)
     recordReportedFindingCoverage(
@@ -105,7 +111,7 @@ export abstract class ExecVerifierReplay extends ExecServiceModule<ExecVerifyHos
       browser: this.browser,
       canaryBroker: this.canaryBroker,
       backend: this.backend,
-      reposDir,
+      ...(reposDir !== undefined ? { reposDir } : {}),
       grant,
       signal,
       storage: this.storage,

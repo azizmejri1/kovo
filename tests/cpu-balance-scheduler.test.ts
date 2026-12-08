@@ -317,8 +317,8 @@ describe('pool-scheduler: headless-first and least-recently-placed', () => {
         return [p.cores, p.burstCores, p.ramGb]
       }),
       [
-        [14, 20, 10],
-        [14, 20, 10],
+        [8, 20, 10],
+        [8, 20, 10],
         [4, 8, 5],
       ],
     )

@@ -42,6 +42,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { timeoutKillGraceMs } from './lib/kovo-dispatch-timeout-rescue.mjs'
 import {
+  CAPACITY_WAIT_REASONS,
   DEFAULT_JOB_KIND,
   DEFAULT_REMOTE_REPO_DIR,
   JOB_PROFILES,
@@ -617,7 +618,7 @@ export function runBatch(opts, deps = {}) {
         // One pool-leases transaction: select (all processes' leases folded in) + record this job's lease.
         const { decision, activeLeases } = ledger.place(job, { nodes: view })
         const node = decision.action === 'place' ? decision.node : undefined
-        if (!node && live.length === 0 && decision.reason !== 'pool_saturated') {
+        if (!node && live.length === 0 && !CAPACITY_WAIT_REASONS.includes(decision.reason)) {
           failUnplaceable(job, decision)
           continue
         }

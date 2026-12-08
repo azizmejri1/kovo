@@ -230,24 +230,18 @@ async function sendFloorBoolTriple(
         : { ...(b as Record<string, unknown>), [param]: vals[idx] }
       : b
   // Form / XML / header carriers live in the per-arm overrides; write the minted value there.
-  const subArgs = (idx: 0 | 1 | 2): BooleanOrTimingArgs =>
-    vals && param && mintSpec && ['form', 'xml', 'header'].includes(mintSpec.carrier)
-      ? {
-          ...args,
-          controlRequest: writeFloorBooleanCarrier(
-            args.controlRequest,
-            param,
-            mintSpec.carrier,
-            vals[idx],
-          ),
-          probeRequest: writeFloorBooleanCarrier(
-            args.probeRequest,
-            param,
-            mintSpec.carrier,
-            vals[idx],
-          ),
-        }
-      : args
+  const subArgs = (idx: 0 | 1 | 2): BooleanOrTimingArgs => {
+    if (!(vals && param && mintSpec && ['form', 'xml', 'header'].includes(mintSpec.carrier)))
+      return args
+    const { controlRequest, probeRequest, ...rest } = args
+    const write = <R extends NonNullable<BooleanOrTimingArgs['controlRequest']>>(req: R): R =>
+      writeFloorBooleanCarrier(req, param, mintSpec.carrier, vals[idx])
+    return {
+      ...rest,
+      ...(controlRequest ? { controlRequest: write(controlRequest) } : {}),
+      ...(probeRequest ? { probeRequest: write(probeRequest) } : {}),
+    }
+  }
   const rp = [subPath(paths[0], 0), subPath(paths[1], 1), subPath(paths[2], 2)] as const
   const steps: FloorRecipeStep[] = []
   for (const i of [0, 1, 2] as const) {

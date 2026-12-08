@@ -368,6 +368,7 @@ function judgeLiveRound(
       ? bindRouterSiblingPremise(input.routerSiblingGuard, replay, round)
       : null
   const premises = [...(input.hostRolePremises ?? []), ...(routerPremise ? [routerPremise] : [])]
+  const ownerExchangeId = ownerArmOf(replay, round)
   if (routerPremise && round.round === 0)
     input.emit?.({
       type: 'swarm.verify_finding.telemetry_counter',
@@ -390,7 +391,7 @@ function judgeLiveRound(
     ...(round.arms.attacker_probe ? { terminalExchangeId: round.arms.attacker_probe } : {}),
     ...(round.arms.anon_control ? { controlExchangeId: round.arms.anon_control } : {}),
     // Write/delete anchors on the victim read BEFORE the probe (same concrete target as the after-readback).
-    ...(ownerArmOf(replay, round) ? { ownerExchangeId: ownerArmOf(replay, round) } : {}),
+    ...(ownerExchangeId ? { ownerExchangeId } : {}),
     ...(premises.length > 0 ? { hostRolePremises: premises } : {}),
     onSecondaryFkScanTruncated: counter =>
       input.emit?.({ type: 'swarm.verify_finding.telemetry_counter', counter, oracleId: oracle }),
@@ -432,8 +433,8 @@ function persistConfirmed(
     receipt: confirmed.receiptRow,
     vulnClass: outcome.vulnClass,
     tenants: {
-      victimTenant: tenantOf(replay.victimPersona),
-      attackerTenant: tenantOf(replay.attackerPersona),
+      victimTenant: tenantOf(replay.victimPersona) ?? null,
+      attackerTenant: tenantOf(replay.attackerPersona) ?? null,
     },
     rolePremises: input.hostRolePremises ?? [],
     operationKey: confirmed.operationKey,

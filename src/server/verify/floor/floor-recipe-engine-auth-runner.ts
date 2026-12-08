@@ -163,18 +163,20 @@ export async function runAuthProtocolProofRecipeWith(
     const primaryProbe = probeStepExchanges[probeStepExchanges.length - 1]
     const primitive = authProtocolTier1Decision({
       origin: spec.origin,
-      control: firstControlExchange,
-      probe: primaryProbe
+      ...(firstControlExchange ? { control: firstControlExchange } : {}),
+      ...(primaryProbe
         ? {
-            exchange: primaryProbe.exchange,
-            exchangeId: primaryProbe.exchangeId,
-            authMutation: primaryProbe.authMutation,
-            requestText: `${primaryProbe.request.pathAndQuery}\n${primaryProbe.request.body ?? ''}`,
-            ...(primaryProbe.request.body !== undefined
-              ? { requestBody: primaryProbe.request.body }
-              : {}),
+            probe: {
+              exchange: primaryProbe.exchange,
+              exchangeId: primaryProbe.exchangeId,
+              ...(primaryProbe.authMutation ? { authMutation: primaryProbe.authMutation } : {}),
+              requestText: `${primaryProbe.request.pathAndQuery}\n${primaryProbe.request.body ?? ''}`,
+              ...(primaryProbe.request.body !== undefined
+                ? { requestBody: primaryProbe.request.body }
+                : {}),
+            },
           }
-        : undefined,
+        : {}),
       hasTokenMints: Boolean(spec.tokenMints?.length),
       ...(mintedTokens.length > 0
         ? {
@@ -419,7 +421,9 @@ function authProtocolBoundaryGate(
             impactClass: 'other',
             steps: authSteps,
             boundaryClass: authBoundaryClass,
-            expectControlDenied: spec.expectControlDenied,
+            ...(spec.expectControlDenied !== undefined
+              ? { expectControlDenied: spec.expectControlDenied }
+              : {}),
             targetOrigin: spec.origin,
           })
         : null
@@ -503,7 +507,7 @@ async function runAuthProtocolSteps(input: {
         exchange: ex,
         exchangeId: exId,
         request: brokerReq,
-        authMutation: step.request.authMutation,
+        ...(step.request.authMutation ? { authMutation: step.request.authMutation } : {}),
       })
     }
   }

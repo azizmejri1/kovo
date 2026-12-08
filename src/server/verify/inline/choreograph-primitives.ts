@@ -100,8 +100,8 @@ export function tenantOf(p: ResolvedPersona | undefined): string {
     classifyPersonaMetadata({
       handle: p.handle,
       roleLabel: p.roleLabel,
-      privilege: p.privilege,
-      tenantRef: p.tenantRef,
+      privilege: p.privilege ?? null,
+      tenantRef: p.tenantRef ?? null,
     }).tenants[0],
   )
   return isNamedTenant(first) ? first : ''
@@ -113,8 +113,8 @@ export function roleInfoOf(p: ResolvedPersona | undefined): { role: string | nul
   const cls = classifyPersonaMetadata({
     handle: p.handle,
     roleLabel: p.roleLabel,
-    privilege: p.privilege,
-    tenantRef: p.tenantRef,
+    privilege: p.privilege ?? null,
+    tenantRef: p.tenantRef ?? null,
   })
   return { role: null, rank: cls.rank }
 }

@@ -95,18 +95,18 @@ export const formatTarget = (
       ? `{ path: ${pathExpr} }`
       : pathExpr
 export function formatHttpOpts(o: {
-  hopId?: string
+  hopId?: string | undefined
   method: string
-  persona?: string
-  headersExpr?: string
-  bodyExpr?: string
-  followRedirectsFalse?: boolean
-  capability?: PrimaryCapSpec
-  arm?: 'control'
-  role?: 'control' | 'setup' | 'probe'
-  session?: string
-  entityIdExpr?: string
-  claimedDelta?: string
+  persona?: string | undefined
+  headersExpr?: string | undefined
+  bodyExpr?: string | undefined
+  followRedirectsFalse?: boolean | undefined
+  capability?: PrimaryCapSpec | undefined
+  arm?: 'control' | undefined
+  role?: 'control' | 'setup' | 'probe' | undefined
+  session?: string | undefined
+  entityIdExpr?: string | undefined
+  claimedDelta?: string | undefined
 }): string {
   const f: string[] = []
   if (o.hopId) f.push(`hopId: ${JSON.stringify(o.hopId)}`)

@@ -704,6 +704,7 @@ export function buildReplayReceipt(input: {
   if (orderedIds.length === 0) return null
   const targetExchangeStep = steps.find(step => step.arm === 'probe') ?? steps[0]
   const targetEntry = entries.find(entry => entry.step === targetExchangeStep) ?? entries[0]
+  if (!targetEntry) return null
   // H-1: Only derive trustedOracleEvents from host-observed controls (csrfBind verified against
   // host cookie-authenticated probe headers), NEVER from raw model-authored spec.expectedImpactEvents.
   const csrfModelled = vulnClass === 'csrf' && 'steps' in input.spec && Array.isArray(input.spec.steps) &&
