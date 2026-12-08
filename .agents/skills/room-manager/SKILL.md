@@ -555,7 +555,37 @@ Operator-approved and permanent; they override any slower default above.
    not serial turn-by-turn `scripts/merge-stream.sh` runs. (Every branch still goes through the
    merged-tree gate and the kernel review lane inside the daemon.)
 6. **Aggressive All-At-Once Execution — Zero Conservative Phasing (Operator Directive).**
-   Never split an approved or proposed architecture into slow sequential "Phase 1 → wait → Phase 2 → wait → Phase 3" gates out of caution. Partition work strictly by **hard dependency DAG** (file-lease conflicts, module imports, or atomic zero-flag cutover), launch **ALL** disjoint streams across the entire plan simultaneously in one `--batch` (auto-merging safe additive streams, building new modules in parallel for atomic cutover), and **auto-chain** hard-dependent streams in the same background pipeline the instant their blocker lands. On every `<pino-action>` card for a council plan or multi-part proposal, **Option `a` (`recommended`) MUST ALWAYS be "Execute all of it aggressively right now (full parallel DAG + auto-chained cutover)"** — never propose "Phase 1 only" as the default when the cluster has headroom.
+   Never split an approved or proposed architecture into slow sequential "Phase 1 → wait → Phase 2 → wait → Phase 3"
+   gates out of caution. Partition work strictly by **hard dependency DAG** (file-lease conflicts, module imports, or
+   atomic zero-flag cutover), launch **ALL** disjoint streams across the entire plan simultaneously in one `--batch`
+   (building new modules in parallel for atomic cutover), and **auto-chain** hard-dependent streams in the same
+   background pipeline the instant their blocker lands. "All at once" governs **launch**, never **landing**: it obeys the
+   [Zero-Bounce rule](../council-plan/SKILL.md#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard) — only
+   self-contained wired vertical slices auto-merge to `main`; streams whose seam edges span streams all land on the one
+   `agents/c<N>-cutover` integration branch (`--target-branch agents/c<N>-cutover`) and reach `main` once, behind a
+   single merged-tree `worker-gate` + Opus pre-merge review. On every `<pino-action>` card for a council plan or
+   multi-part proposal, **Option `a` (`recommended`) MUST ALWAYS be "Execute all of it aggressively right now (full
+   parallel DAG + auto-chained cutover)"** — never propose "Phase 1 only" as the default when the cluster has headroom.
+
+7. **Zero-Bounce pre-handoff verification (no full-gate loops).** A worker proves its branch before
+   handoff with targeted `node --test <touched tests>` + `npx tsc --noEmit --incremental --tsBuildInfoFile
+   .kovo/tsc.tsbuildinfo` + `bash scripts/worker-gate.sh --preflight` + `bash scripts/sim-gate.sh`, and
+   NEVER loops the full `scripts/worker-gate.sh`: the single authoritative full gate runs once, on the
+   merged tree, inside `merge-stream.sh` / `merge-batch.mjs` (for a cutover wave: once, on
+   `agents/c<N>-cutover`). The same rule lives in `council-plan` §4.
+8. **`<= 15m` wave slices + split-on-timeout.** Size every dispatched job to finish in `<= 15` minutes
+   (one seam, `<= 2` files, one milestone) and declare its file lease in the `--dag` manifest
+   (`"lease": ["<glob>", …]`): `kovo-dispatch --dag` rejects two concurrent jobs whose lease globs can
+   overlap (serialize them with `dependsOn`) and fails a green job whose commits left its lease
+   (`DAG_LEASE_VIOLATION`). A job that hits `--timeout-sec` (exit `124`) or exits `42` without a new commit
+   is **split, never re-run whole with a longer timeout**: carve its remaining work into `<= 15m` slices
+   with disjoint leases (or a `dependsOn` chain when they share files) and re-dispatch them as one `--dag`.
+   A red merged-tree gate or Opus `BLOCKED_OPUS_REVIEW` greens the same way:
+   `node scripts/kovo-dispatch-greening.mjs --gate-log <gate.log> [--opus-json <p0.json>] --out <dag.json>
+   [--base-ref agents/c<N>-cutover]` clusters `FAILED_PHASES` + P0 findings into disjoint leased `<= 10m`
+   micro-repair jobs behind a pre-round `main-sync` check and ahead of one serialized `ratchet` node
+   (baseline / oxfmt / kernel-manifest refresh); run it with
+   `node scripts/kovo-dispatch.mjs --dag <dag.json> --auto-merge [--target-branch agents/c<N>-cutover]`.
 
 ### Anti-Debt Protocol execution
 
@@ -571,8 +601,10 @@ in [`max-throughput` §6](../max-throughput/SKILL.md#6-anti-debt-waves-at-full-s
    (`merge-stream.sh` / merge train). Never add a default-OFF pipeline flag
    "to be safe".
 2. **Multi-stream architectural replacement → short-lived integration branch.**
-   Cut `agents/<wave>-int` from `main` when the wave starts, and merge the
-   wave's streams into it (`merge-batch.mjs --base agents/<wave>-int`). Before
+   Cut the single integration branch `agents/c<N>-cutover` from `main` when the
+   wave starts (the same name `council-plan` §4 uses), and merge the wave's
+   streams into it (`kovo-dispatch.mjs --target-branch agents/c<N>-cutover` or
+   `merge-batch.mjs --base agents/c<N>-cutover`). Before
    it lands on `main`, the merged int tree must pass:
    - a real end-to-end loopback trace that asserts every Seam-Edge row's live
      counter is `> 0` from its real entrypoint (mocks don't count);
@@ -708,7 +740,7 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
    hourly, saturate the pool with every disjoint approved stream ([§6](#6-orchestration-cadence-consult-parallelize-pulse), pace rule 1);
    auto-trigger the 7 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
    (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation, every audit ends in dispatched fixes or a card with a first-principles structural option, every `FOLLOW_THROUGH_DUE` plan in `priorities.md` advances to its next unblocked wave until its exit gate is `[x]`).
-6b. Multi-stream architectural wave? → it integrates on `agents/<wave>-int`,
+6b. Multi-stream architectural wave? → it integrates on `agents/c<N>-cutover`,
    lands ON with its legacy dual paths deleted in the same merge, and its
    milestone closes only after the 4-lens seam audit is all-`live`
    ([*Anti-Debt Protocol execution*](#anti-debt-protocol-execution)).
