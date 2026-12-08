@@ -8,9 +8,14 @@
  * principals, tRPC envelope from the Plane-1 `CapturedWireVault`) -> the swarm tool executor -> `executeVerifyFinding`
  * -> the untouched confirmation kernel (`tenancy_canary`, 2x witness replay). The tool executor mirrors the
  * `option7-coordinator` relay (a verified summary carries `confirmedFinding`). Hunters are fake drivers whose turns
- * are counted: a `$0` settlement uses zero hunter turns.
+ * are counted per `bp/*` unit: a `$0` settlement uses zero hunter turns. Verify deps mirror `live-adapters`: the live
+ * entity factory, persona ledger and Plane-1 captured read templates (filled by real victim traffic).
+ * Shapes: REST / GraphQL / Server Action cross-tenant reads (setup-step refs), a tRPC SuperJSON query whose id slot binds
+ * from the victim's ledger slice (the factory re-seeds it per round), a REST multipart cross-tenant write (the witness
+ * synthesizes the after-read).
  *   - vulnerable twins: 5/5 confirm at `$0`; 0 `claims_missing`, 0 `host_claim_needs_exchange_trace`;
- *   - clean twins: 0/5 FP, every unit settles `refuted` with zero confirmed findings;
+ *   - clean twins: 0/5 FP, every unit settles `refuted` with zero confirmed findings (the `$0` `refuted_clean`
+ *     settlement is a `todo` until the Turn-0 lane forwards the denial status);
  *   - repair: a malformed (422) recipe wakes ONE Turn-1 hunter carrying the structured `Turn0RecipeDiagnostic` and the
  *     repaired `verify_finding` confirms (never a false refutation).
  */
@@ -22,7 +27,10 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
 import { createLiveEntityFactory } from '../src/server/engine/live-adapters.ts'
-import type { CamVerificationRecipeV1 } from '../src/server/engine/code-auditor-recipe.ts'
+import type {
+  CamRecipeStep,
+  CamVerificationRecipeV1,
+} from '../src/server/engine/code-auditor-recipe.ts'
 import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
 import {
@@ -218,8 +226,11 @@ function recipeOf(
   protocol: Protocol,
   o: { readonly mount?: string; readonly malformed?: boolean } = {},
 ): CamVerificationRecipeV1 {
-  const base = {
-    schema: 'kovo.cam.recipe/v1' as const,
+  const base: Pick<
+    CamVerificationRecipeV1,
+    'schema' | 'defect' | 'guardAnchor' | 'cleanTwinFalsifier'
+  > = {
+    schema: 'kovo.cam.recipe/v1',
     defect: DEFECT,
     guardAnchor: {
       sinkFile: `src/${protocol}/docs.ts`,
@@ -234,8 +245,8 @@ function recipeOf(
       expectedCleanBehavior: 'cross-tenant read is denied',
     },
   }
-  const restCreate = {
-    actor: 'victim' as const,
+  const restCreate: CamRecipeStep = {
+    actor: 'victim',
     method: 'POST',
     endpoint: '/api/docs',
     body: { title: 'quarterly plan' },
@@ -249,7 +260,7 @@ function recipeOf(
         prereqSteps: [restCreate],
       }
     case 'rest_multipart':
-      // Write IDOR: victim readbacks before + after the attacker's multipart rename of the victim's doc.
+      // Write IDOR: the attacker's multipart rename of the victim's doc.
       return {
         ...base,
         wireTarget: {
@@ -467,7 +478,7 @@ async function runSwarm(
     })
   let canarySeq = 0
   const live = createLiveEntityFactory({
-    runId: `c34-e2e-${(runSeq += 1)}`,
+    runId: `bp-recipe-twins-${(runSeq += 1)}`,
     personaLedger,
     wireCatalog: null,
     vault,
@@ -477,7 +488,7 @@ async function runSwarm(
   })
   const blackboard = new SwarmBlackboard()
   const coordinator = new SwarmCoordinator({
-    runId: `c34-e2e-${origin}`,
+    runId: `bp-recipe-twins-${origin}`,
     origins: [origin],
     routes: [],
     knowledge: buildAppKnowledgeIndex({ routes: [] }),
