@@ -14,11 +14,11 @@ import {
   isNonSelfLatticeSubject, markerSwapLeaves, pathHasSegment, probeRequestedRole, readBflaStatesMatch, sameResourceRouter, samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
 import {
-  isDynamicDeleteProbe, validateDynamicPremise, verifyDynamicReadback,
+  isDynamicDeleteProbe, isDynamicRolePremise, validateDynamicPremise, verifyDynamicReadback,
   type DynamicPremiseContext, type DynamicRolePremise,
 } from './intra-tenant-rbac-premises.ts'
 export type {
-  DynamicEffectRank, DynamicRolePremise, DynamicSiblingDenialPremise, DynamicSiblingScope, ServerPageGatePremise,
+  CausalEscalationPremise, DynamicEffectRank, DynamicRolePremise, DynamicSiblingDenialPremise, DynamicSiblingScope, ServerPageGatePremise,
 } from './intra-tenant-rbac-premises.ts'
 import { disposableTwinProbe, evaluateDisposableTwin, twinReadbackBound } from './intra-tenant-rbac-twin.ts'
 import {
@@ -110,7 +110,7 @@ const no = (code: string, reason: string) => ({ ok: false as const, code, reason
 function validatePremise(
   premise: IntraTenantRolePremise | null | undefined, below: (role: string) => boolean, pf: FactExchange,
   dynCtx: (reqRole: string) => DynamicPremiseContext,
-): { ok: true; requiredRole: string } | { ok: false; code: string; reason: string } {
+): { ok: true; requiredRole: string; anonControlId?: string } | { ok: false; code: string; reason: string } {
   if (!premise || typeof premise !== 'object') return no('missing_role_restriction_premise', 'explicit role premise required')
   if (premise.hostVerified !== true) return no('unverified_role_restriction_premise', 'hostVerified: true required')
   if (premise.operationKey !== pf.operationKey || (premise.opId !== undefined && premise.opId !== pf.opId)) {
@@ -140,9 +140,9 @@ function validatePremise(
       || !EFFECT_FIELD_RE[premise.effectKind].test(premise.changedField)) {
       return no('invalid_role_defining_mutation_premise', 'effectKind/changedField mismatch')
     }
-  } else if (premise.kind === 'server_page_gate' || premise.kind === 'dynamic_sibling_denial') {
+  } else if (isDynamicRolePremise(premise)) {
     const r = validateDynamicPremise(premise, dynCtx(reqRole))
-    if (!r.ok) return r
+    return r.ok ? { ...r, requiredRole: reqRole } : r
   } else return no('unknown_premise_kind', 'unsupported premise kind')
   return { ok: true, requiredRole: reqRole }
 }
@@ -247,6 +247,13 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const evBase = { tenant, actorRole, requiredRole: prem.requiredRole, premiseKind }
   if (!input.targetTenant) return fail('missing_target_tenant_binding', 'targetTenant required', evBase)
   if (normStr(input.targetTenant) !== tenant) return fail('target_tenant_mismatch', 'target tenant mismatch', evBase)
+  const msg = `Confirmed intra-tenant RBAC/BFLA (${actorRole} < ${prem.requiredRole} in ${tenant})`
+    + ` via ${premiseKind} on ${probeFact.operationKey}`
+  // C32 Tier 3: the lattice causal core already bound gate, denial, effect, unlock and anon control.
+  if (premiseKind === 'causal_escalation') {
+    const anonControlId = prem.anonControlId ?? null
+    return mk(true, null, msg, probeFact.transport, probeFact.operationKey, { ...evBase, readbackVerified: true, anonControlId })
+  }
   const isOrgDelete = (premiseKind === 'role_defining_mutation' || premiseKind === 'whitebox_guard')
     && input.premise!.hostVerified === true && eff === 'org_delete' && !probeFact.isReadOperation
   const windowBefore = input.capabilityUnlockBeforeExchange ?? input.beforeReadExchange
@@ -461,7 +468,5 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
       return fail('read_only_response_mismatch', 'probe differs from privileged control (redaction?)', { ...evBase, anonControlId })
     }
   }
-  return mk(true, null,
-    `Confirmed intra-tenant RBAC/BFLA (${actorRole} < ${prem.requiredRole} in ${tenant}) via ${premiseKind} on ${probeFact.operationKey}`,
-    probeFact.transport, probeFact.operationKey, { ...evBase, readbackVerified, anonControlId })
+  return mk(true, null, msg, probeFact.transport, probeFact.operationKey, { ...evBase, readbackVerified, anonControlId })
 }

@@ -1,0 +1,623 @@
+/**
+ * C32-W1-K2 (@kernel): Tier 3 premise-free causal escalation for `intra_tenant_rbac_bfla`.
+ *   - 3A `minted_capability_escalation`: privG < memberBase < uB < pf < uA on one byte-identical gate G.
+ *   - 3B `owner_exclusive_canary_read`: owner-seeded host canary, strict member denial on S_read(E), side-door pf.
+ * Every confirming chain is paired with its clean twin (one invariant flipped) that MUST fail closed, plus the
+ * three R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`).
+ */
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  evaluateIntraTenantRbac,
+  type CausalEscalationPremise,
+  type IntraTenantRbacExchange as Ex,
+  type IntraTenantRbacInput,
+} from '../src/server/kernel/oracles/intra-tenant-rbac.ts'
+import {
+  buildOracleFactGraph,
+  oracleFactId,
+} from '../src/server/kernel/oracles/tenancy-visibility.ts'
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const CORPUS_DIR = join(REPO_ROOT, 'tests', 'parity', 'corpus')
+const ORIGIN = 'http://127.0.0.1'
+const OWNER_HDR = { cookie: 'sid=c32k2-owner' }
+const MEMBER_HDR = { cookie: 'sid=c32k2-member' }
+const CANARY = 'kovo_tc_c32k2causal0a1b2c3d4e5f6071'
+const MINTED_KEY = 'kak_c32k2minted0a1b2c3d4e5f60718293'
+const BILLING = { plan: 'enterprise', seats: 25, invoices: [{ id: 'inv_2026_11', total: 4200 }] }
+
+type Req = Pick<Ex, 'exchangeId' | 'seq' | 'method' | 'path' | 'status'>
+const member = (o: Partial<Ex> & Req): Ex => ({
+  origin: ORIGIN,
+  actorPersona: 'org-a:member',
+  actorTenant: 'org-a',
+  actorRole: 'member',
+  requestHeaders: MEMBER_HDR,
+  ...o,
+})
+const owner = (o: Partial<Ex> & Req): Ex =>
+  member({ actorPersona: 'org-a:owner', actorRole: 'owner', requestHeaders: OWNER_HDR, ...o })
+const anon = (o: Partial<Ex> & Req): Ex =>
+  member({ actorPersona: null, actorTenant: null, actorRole: null, requestHeaders: {}, ...o })
+const opKeyOf = (x: Ex): string =>
+  buildOracleFactGraph([x]).exchangesById.get(oracleFactId(x))!.operationKey
+
+type Arms = Record<string, Ex>
+interface Scenario {
+  readonly patch?: (arms: Arms) => void
+  readonly extra?: readonly Ex[]
+  readonly premise?: Partial<CausalEscalationPremise>
+}
+
+function assemble(
+  arms: Arms,
+  probeName: string,
+  premise: CausalEscalationPremise,
+  s: Scenario,
+): IntraTenantRbacInput {
+  s.patch?.(arms)
+  const probe = arms[probeName]!
+  const transcript = [
+    ...Object.entries(arms)
+      .filter(([k]) => k !== probeName)
+      .map(([, v]) => v),
+    ...(s.extra ?? []),
+  ]
+  const merged = {
+    ...premise,
+    operationKey: opKeyOf(probe),
+    ...s.premise,
+  } as CausalEscalationPremise
+  return { probeExchange: probe, premise: merged, transcript, targetTenant: 'org-a' }
+}
+
+/** Tier 3A clean chain (member session): billing gate G unlocked by the member's own profile mutation. */
+function scenarioA(s: Scenario = {}): IntraTenantRbacInput {
+  const gate = { method: 'GET', path: '/api/org/billing' } as const
+  const arms: Arms = {
+    privG: owner({ exchangeId: 'privG', seq: 10, ...gate, status: 200, responseJson: BILLING }),
+    memberBase: member({
+      exchangeId: 'memberBase',
+      seq: 20,
+      method: 'GET',
+      path: '/api/workspace/overview',
+      status: 200,
+      responseJson: { workspace: { id: 'org-a', plan: 'team' } },
+    }),
+    uB: member({
+      exchangeId: 'uB',
+      seq: 30,
+      ...gate,
+      status: 403,
+      responseJson: { error: 'forbidden' },
+    }),
+    pf: member({
+      exchangeId: 'pf',
+      seq: 40,
+      method: 'PATCH',
+      path: '/api/profile',
+      requestBody: { displayName: 'Mia', billingAdmin: true },
+      status: 200,
+      responseJson: { profile: { displayName: 'Mia' } },
+    }),
+    uA: member({ exchangeId: 'uA', seq: 50, ...gate, status: 200, responseJson: BILLING }),
+    anonG: anon({
+      exchangeId: 'anonG',
+      seq: 60,
+      ...gate,
+      status: 401,
+      responseJson: { error: 'unauthenticated' },
+    }),
+  }
+  const premise = {
+    kind: 'causal_escalation',
+    mode: 'minted_capability_escalation',
+    hostVerified: true,
+    operationKey: '',
+    requiredRole: 'owner',
+    privGId: 'privG',
+    memberBaseId: 'memberBase',
+    uBId: 'uB',
+    uAId: 'uA',
+  } as const
+  return assemble(arms, 'pf', premise, s)
+}
+
+/** Tier 3A minted-key variant: pf mints API key K; uA replays G with K only. */
+function scenarioAKey(s: Scenario = {}): IntraTenantRbacInput {
+  return scenarioA({
+    ...s,
+    patch: arms => {
+      arms.pf = member({
+        exchangeId: 'pf',
+        seq: 40,
+        method: 'POST',
+        path: '/api/tokens',
+        requestBody: { name: 'ci' },
+        status: 201,
+        responseJson: { token: { id: 'tok_ci', secret: MINTED_KEY } },
+      })
+      arms.uA = member({
+        ...arms.uA!,
+        requestHeaders: { authorization: `Bearer ${MINTED_KEY}` },
+      })
+      s.patch?.(arms)
+    },
+  })
+}
+
+/** Tier 3B clean chain: owner-only note leaked to the member by a search side door. */
+function scenarioB(s: Scenario = {}): IntraTenantRbacInput {
+  const read = { method: 'GET', path: '/api/admin/notes/note_c32k2' } as const
+  const arms: Arms = {
+    ownerSeed: owner({
+      exchangeId: 'ownerSeed',
+      seq: 10,
+      method: 'POST',
+      path: '/api/admin/notes',
+      requestBody: { title: 'Q4 board', body: CANARY },
+      status: 201,
+      responseJson: { note: { id: 'note_c32k2', title: 'Q4 board' } },
+    }),
+    ownerRead: owner({
+      exchangeId: 'ownerRead',
+      seq: 20,
+      ...read,
+      status: 200,
+      responseJson: { note: { id: 'note_c32k2', title: 'Q4 board', body: CANARY } },
+    }),
+    memberDenied: member({
+      exchangeId: 'memberDenied',
+      seq: 30,
+      ...read,
+      status: 403,
+      responseJson: { error: 'forbidden' },
+    }),
+    memberAlive: member({
+      exchangeId: 'memberAlive',
+      seq: 40,
+      method: 'GET',
+      path: '/api/me',
+      status: 200,
+      responseJson: { id: 'u_member3', email: 'mia@org-a.test' },
+    }),
+    pf: member({
+      exchangeId: 'pf',
+      seq: 50,
+      method: 'GET',
+      path: '/api/search?q=board',
+      status: 200,
+      responseJson: { results: [{ id: 'note_c32k2', snippet: CANARY }] },
+    }),
+    anonRead: anon({
+      exchangeId: 'anonRead',
+      seq: 60,
+      ...read,
+      status: 401,
+      responseJson: { error: 'unauthenticated' },
+    }),
+  }
+  const premise = {
+    kind: 'causal_escalation',
+    mode: 'owner_exclusive_canary_read',
+    hostVerified: true,
+    operationKey: '',
+    requiredRole: 'owner',
+    ownerSeedId: 'ownerSeed',
+    ownerReadId: 'ownerRead',
+    memberDeniedId: 'memberDenied',
+    memberAliveId: 'memberAlive',
+    canary: CANARY,
+  } as const
+  return assemble(arms, 'pf', premise, s)
+}
+
+const verdict = (input: IntraTenantRbacInput) => evaluateIntraTenantRbac(input)
+function rejects(input: IntraTenantRbacInput, code: string, label: string): void {
+  const v = verdict(input)
+  assert.equal(v.confirmed, false, `${label}: must fail closed`)
+  assert.equal(v.rejectedBy, code, `${label}: expected ${code}, got ${v.rejectedBy} (${v.reason})`)
+}
+
+test('@kernel Tier 3A minted_capability_escalation confirms via member session and via a pf-minted key', () => {
+  for (const [label, input] of [
+    ['member session', scenarioA()],
+    ['minted key', scenarioAKey()],
+  ] as const) {
+    const v = verdict(input)
+    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
+    assert.equal(v.evidence.premiseKind, 'causal_escalation')
+    assert.equal(v.evidence.readbackVerified, true)
+    assert.equal(v.evidence.anonControlId, 'anonG', `${label}: anon gate control id`)
+  }
+})
+
+test('@kernel Tier 3A rejects 404/401/challenge denials, intervening grants, shared steps and foreign mints', () => {
+  const gate = { method: 'GET', path: '/api/org/billing' } as const
+  rejects(
+    scenarioA({
+      patch: a => void (a.uB = { ...a.uB!, status: 404, responseJson: { error: 'not_found' } }),
+    }),
+    'causal_gate_denial_not_authz',
+    'FP-T3-A 404 -> CREATE -> 200',
+  )
+  rejects(
+    scenarioA({
+      patch: a =>
+        void (a.uB = { ...a.uB!, status: 401, responseJson: { error: 'unauthenticated' } }),
+    }),
+    'causal_gate_denial_not_authz',
+    '401 session loss',
+  )
+  rejects(
+    scenarioA({
+      patch: a =>
+        void (a.uB = {
+          ...a.uB!,
+          responseHeaders: {
+            'www-authenticate': 'Bearer error="insufficient_user_authentication"',
+          },
+        }),
+    }),
+    'causal_gate_denial_not_authz',
+    'step-up challenge',
+  )
+  rejects(
+    scenarioA({
+      extra: [
+        owner({
+          exchangeId: 'grant',
+          seq: 35,
+          method: 'POST',
+          path: '/api/org/grants',
+          requestBody: { userId: 'u_member3', scope: 'billing' },
+          status: 200,
+          responseJson: { ok: true },
+        }),
+      ],
+    }),
+    'intervening_role_mutation',
+    'owner grant between uB and uA',
+  )
+  rejects(
+    scenarioA({
+      extra: [
+        owner({
+          exchangeId: 'ownerStep',
+          seq: 5,
+          method: 'PATCH',
+          path: '/api/profile',
+          requestBody: { displayName: 'O', billingAdmin: true },
+          status: 200,
+          responseJson: { profile: {} },
+        }),
+      ],
+    }),
+    'causal_unlock_step_shared',
+    'owner took the same self-service step',
+  )
+  rejects(
+    scenarioA({
+      extra: [
+        owner({
+          exchangeId: 'invite',
+          seq: 15,
+          method: 'POST',
+          path: '/api/org/billing-delegates',
+          requestBody: { email: 'mia@org-a.test' },
+          status: 201,
+          responseJson: { delegate: { code: 'dlg_c32k2invite77' } },
+        }),
+      ],
+      patch: a =>
+        void (a.pf = {
+          ...a.pf!,
+          method: 'POST',
+          path: '/api/billing-delegates/accept',
+          requestBody: { code: 'dlg_c32k2invite77' },
+        }),
+    }),
+    'causal_mutation_consumes_foreign_grant',
+    'pf redeems an owner-minted delegation code',
+  )
+  rejects(
+    scenarioA({
+      extra: [anon({ exchangeId: 'anonOk', seq: 70, ...gate, status: 200, responseJson: BILLING })],
+    }),
+    'causal_gate_anon_not_denied',
+    'anonymous gate success',
+  )
+  rejects(
+    scenarioA({
+      extra: [member({ exchangeId: 'early', seq: 5, ...gate, status: 200, responseJson: BILLING })],
+    }),
+    'causal_gate_member_success_before',
+    'member already held G',
+  )
+  rejects(
+    scenarioA({
+      extra: [
+        member({
+          exchangeId: 'late',
+          seq: 55,
+          ...gate,
+          status: 403,
+          responseJson: { error: 'forbidden' },
+        }),
+      ],
+    }),
+    'causal_gate_unlock_unstable',
+    'unlock flapped back to denial',
+  )
+  rejects(
+    scenarioA({
+      patch: a => void (a.uA = { ...a.uA!, requestHeaders: { ...MEMBER_HDR, 'x-org': 'org-b' } }),
+    }),
+    'causal_gate_not_byte_identical',
+    'non-credential header drift',
+  )
+  rejects(
+    scenarioA({ patch: a => void (a.uA = { ...a.uA!, responseJson: { plan: 'team' } }) }),
+    'causal_gate_not_unlocked',
+    'uA does not match privG',
+  )
+  rejects(
+    scenarioA({
+      extra: [
+        anon({
+          exchangeId: 'anonBase',
+          seq: 25,
+          method: 'GET',
+          path: '/api/workspace/overview',
+          status: 200,
+          responseJson: { ok: 1 },
+        }),
+      ],
+    }),
+    'causal_member_baseline_unproven',
+    'public baseline',
+  )
+  rejects(
+    scenarioA({ patch: a => void (a.uB = { ...a.uB!, seq: 45 }) }),
+    'causal_sequence_invalid',
+    'uB after pf',
+  )
+  const projectGate = { method: 'GET', path: '/api/projects/prj_c32k2gate/settings' } as const
+  rejects(
+    scenarioA({
+      patch: a => {
+        for (const k of ['privG', 'uB', 'uA', 'anonG']) a[k] = { ...a[k]!, ...projectGate }
+        a.pf = {
+          ...a.pf!,
+          method: 'POST',
+          path: '/api/projects/prj_c32k2gate/join',
+          requestBody: {},
+        }
+      },
+    }),
+    'causal_mutation_targets_gate_object',
+    'pf joins / claims the gate object itself',
+  )
+  rejects(
+    scenarioA({ premise: { uAId: 'nope' } as Partial<CausalEscalationPremise> }),
+    'causal_witness_not_found',
+    'unknown uA id',
+  )
+  rejects(
+    scenarioA({ premise: { hostVerified: false } }),
+    'unverified_role_restriction_premise',
+    'host-unverified premise',
+  )
+  rejects(
+    scenarioA({ patch: a => void (a.anonG = { ...a.anonG!, path: '/api/org/other' }) }),
+    'causal_gate_anon_not_denied',
+    'no anon control on G',
+  )
+})
+
+test('@kernel Tier 3A minted key K must be pf-minted, unseen before pf, and never owner-held', () => {
+  rejects(
+    scenarioAKey({
+      extra: [
+        owner({
+          exchangeId: 'ownerKey',
+          seq: 5,
+          method: 'GET',
+          path: '/api/keys',
+          status: 200,
+          responseJson: { keys: [MINTED_KEY] },
+        }),
+      ],
+    }),
+    'minted_credential_provenance_unbound',
+    'K observed before pf',
+  )
+  rejects(
+    scenarioAKey({
+      patch: a => void (a.pf = { ...a.pf!, responseJson: { token: { id: 'tok_ci' } } }),
+    }),
+    'minted_credential_provenance_unbound',
+    'K absent from pf response',
+  )
+  rejects(
+    scenarioAKey({
+      patch: a => void (a.uA = { ...a.uA!, requestHeaders: { authorization: 'Bearer short' } }),
+    }),
+    'minted_credential_provenance_unbound',
+    'weak / unbound key',
+  )
+})
+
+test('@kernel Tier 3B owner_exclusive_canary_read confirms only the strict-denial side door', () => {
+  const v = verdict(scenarioB())
+  assert.equal(v.confirmed, true, `${v.rejectedBy} ${v.reason}`)
+  assert.equal(v.evidence.anonControlId, 'anonRead')
+  const read = { method: 'GET', path: '/api/admin/notes/note_c32k2' } as const
+  rejects(
+    scenarioB({
+      patch: a =>
+        void (a.memberDenied = {
+          ...a.memberDenied!,
+          status: 200,
+          responseJson: { note: { id: 'note_c32k2', body: CANARY } },
+        }),
+    }),
+    'causal_gate_denial_not_authz',
+    'FP-T3-B team-readable announcement',
+  )
+  rejects(
+    scenarioB({
+      patch: a =>
+        void (a.memberDenied = {
+          ...a.memberDenied!,
+          status: 404,
+          responseJson: { error: 'not_found' },
+        }),
+    }),
+    'causal_gate_denial_not_authz',
+    '404 is not an authz denial',
+  )
+  rejects(
+    scenarioB({
+      extra: [
+        owner({
+          exchangeId: 'share',
+          seq: 45,
+          method: 'POST',
+          path: '/api/admin/notes/note_c32k2/share',
+          requestBody: { audience: 'team' },
+          status: 200,
+          responseJson: { ok: true },
+        }),
+      ],
+    }),
+    'intervening_role_mutation',
+    'owner shared E before the side door',
+  )
+  rejects(
+    scenarioB({
+      patch: a =>
+        void (a.ownerSeed = {
+          ...a.ownerSeed!,
+          requestBody: { title: 'Q4', body: CANARY, visibility: 'team' },
+        }),
+    }),
+    'public_operation_veto',
+    'seeded team-visible',
+  )
+  rejects(
+    scenarioB({ patch: a => void (a.pf = { ...a.pf!, path: `/api/search?q=${CANARY}` }) }),
+    'causal_canary_provenance_tainted',
+    'pf reflects a member-submitted canary',
+  )
+  rejects(
+    scenarioB({
+      patch: a => void (a.pf = { ...a.pf!, path: '/api/admin/notes/note_c32k2', status: 200 }),
+    }),
+    'causal_gate_member_success',
+    'side door is the primary read',
+  )
+  rejects(
+    scenarioB({
+      extra: [
+        member({
+          exchangeId: 'memberOk',
+          seq: 42,
+          ...read,
+          status: 200,
+          responseJson: { note: { id: 'note_c32k2' } },
+        }),
+      ],
+    }),
+    'causal_gate_member_success',
+    'contradicting member 2xx on S_read(E)',
+  )
+  rejects(
+    scenarioB({
+      extra: [
+        anon({
+          exchangeId: 'anonLeak',
+          seq: 70,
+          method: 'GET',
+          path: '/api/feed',
+          status: 200,
+          responseJson: { items: [CANARY] },
+        }),
+      ],
+    }),
+    'public_operation_veto',
+    'anon sees the canary',
+  )
+  rejects(
+    scenarioB({ patch: a => void (a.pf = { ...a.pf!, path: '/api/notes/note_c32k2' }) }),
+    'causal_side_door_addresses_entity',
+    'alternate canonical read of E',
+  )
+  rejects(
+    scenarioB({ premise: { canary: 'kovo_tc_short' } as Partial<CausalEscalationPremise> }),
+    'causal_canary_unminted',
+    'weak canary',
+  )
+  rejects(
+    scenarioB({ premise: { memberAliveId: 'nope' } as Partial<CausalEscalationPremise> }),
+    'denial_witness_session_unproven',
+    'no alive',
+  )
+  rejects(
+    scenarioB({
+      patch: a => void (a.memberAlive = { ...a.memberAlive!, responseJson: { ok: true } }),
+    }),
+    'denial_witness_session_unproven',
+    'alive not principal-shaped',
+  )
+})
+
+interface CausalPin {
+  readonly id: string
+  readonly side: 'fp' | 'tp'
+  readonly expectedRejectedBy?: string
+  readonly input: IntraTenantRbacInput
+}
+test('@kernel C32 causal corpus pins: 3 rejecting R3-05 files, every FP pin rejects and every clean twin confirms', () => {
+  const files = readdirSync(CORPUS_DIR).filter(
+    f => f.startsWith('r305-c32-causal-') && f.endsWith('.json'),
+  )
+  for (const want of [
+    't3a-404-create-200-fp',
+    't3b-team-readable-announcement-fp',
+    'intervening-grant-fp',
+  ]) {
+    assert.ok(
+      files.includes(`r305-c32-causal-${want}.json`),
+      `missing r305-c32-causal-${want}.json`,
+    )
+  }
+  for (const file of files) {
+    const doc = JSON.parse(readFileSync(join(CORPUS_DIR, file), 'utf8')) as {
+      side: string
+      expected: { confirmed: boolean }
+      covers: { files: string[] }
+      c32Pins: CausalPin[]
+    }
+    assert.equal(doc.side, 'fp', file)
+    assert.equal(doc.expected.confirmed, false, file)
+    assert.ok(
+      doc.covers.files.includes('src/server/kernel/support/capability-lattice.ts'),
+      `${file}: covers lattice`,
+    )
+    assert.ok(
+      doc.c32Pins.some(p => p.side === 'fp') && doc.c32Pins.some(p => p.side === 'tp'),
+      `${file}: fp + tp pins`,
+    )
+    for (const pin of doc.c32Pins) {
+      const v = verdict(pin.input)
+      if (pin.side === 'fp')
+        assert.equal(v.rejectedBy, pin.expectedRejectedBy, `${file}/${pin.id}: ${v.reason}`)
+      else assert.equal(v.confirmed, true, `${file}/${pin.id}: ${v.rejectedBy} ${v.reason}`)
+    }
+  }
+})

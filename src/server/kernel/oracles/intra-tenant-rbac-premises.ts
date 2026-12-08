@@ -3,9 +3,11 @@
  * zero-regex, zero-wordlist, fail-closed directly over the host EvidenceFactGraph.
  */
 import { classifyNextActionResponse, decodeNextFlightPayload } from '../../core/http/next-flight.ts'
-import { AUTH_HDR_KEYS } from '../fact-graph/builder.ts'
 import { hasPublicAccessVeto, isHttp2xx, isObjectIdKey, isSubstantiveSuccess } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
+import {
+  assessMintedCapabilityEscalation, assessOwnerExclusiveCanaryRead, isStrictAuthzDenial, nonCredHeadersMatch, type CausalArm,
+} from '../support/capability-lattice.ts'
 import { foldOutcome, foldStatus, outcomeIsAuthDenial, outcomeIsOk, outcomeIsRedirect } from '../support/typed-outcome.ts'
 import { collectSubjectIds, credKey, requestTokens, samePathAndQuery } from './intra-tenant-rbac-helpers.ts'
 import type { IntraTenantRbacExchange as Ex } from './intra-tenant-rbac.ts'
@@ -25,13 +27,22 @@ export type DynamicSiblingDenialPremise = DynamicBase & {
   readonly probeEffectRank: DynamicEffectRank; readonly entityId?: string; readonly actorSubject?: string
   readonly routeModuleId?: string; readonly sharedScopeIds?: readonly string[]
 }
-export type DynamicRolePremise = ServerPageGatePremise | DynamicSiblingDenialPremise
+/** C32 Tier 3: premise-free causal escalation; the host-attested causal chain itself is the role premise. */
+export type CausalEscalationPremise = DynamicBase & { readonly kind: 'causal_escalation' } & (
+  | { readonly mode: 'minted_capability_escalation'; readonly privGId: string; readonly memberBaseId: string
+      readonly uBId: string; readonly uAId: string }
+  | { readonly mode: 'owner_exclusive_canary_read'; readonly ownerSeedId: string; readonly ownerReadId: string
+      readonly memberDeniedId: string; readonly memberAliveId: string; readonly canary: string })
+export type DynamicRolePremise = ServerPageGatePremise | DynamicSiblingDenialPremise | CausalEscalationPremise
+export const isDynamicRolePremise = (p: { readonly kind: string }): p is DynamicRolePremise =>
+  p.kind === 'server_page_gate' || p.kind === 'dynamic_sibling_denial' || p.kind === 'causal_escalation'
 export interface DynamicPremiseContext {
   readonly graph: EvidenceFactGraph; readonly transcript: readonly Ex[]; readonly probe: Ex
   readonly pf: FactExchange; readonly tenant: string; readonly atLeast: (role: string | null) => boolean
   readonly privControlKey: string | null
 }
-export type DynamicCheckResult = { readonly ok: true } | { readonly ok: false; readonly code: string; readonly reason: string }
+export type DynamicCheckResult =
+  | { readonly ok: true; readonly anonControlId?: string } | { readonly ok: false; readonly code: string; readonly reason: string }
 interface TxEntry { readonly ex: Ex; readonly fact: FactExchange }
 
 const OK: DynamicCheckResult = Object.freeze({ ok: true })
@@ -44,10 +55,6 @@ const ALIVE_WRAP_KEYS: readonly string[] = Object.freeze(['user', 'data'])
 const isForeignIdKey = (k: string): boolean =>
   k !== 'id' && k !== '_id' && k !== 'uuid' && k !== 'userId' && k !== 'memberId'
   && ((k.length > 2 && k.endsWith('Id')) || (k.length > 3 && k.toLowerCase().endsWith('_id')))
-const VOLATILE_REQ_HDRS: ReadonlySet<string> = new Set([
-  'x-request-id', 'x-correlation-id', 'x-trace-id', 'x-kovo-trace-id', 'traceparent', 'tracestate',
-  'date', 'content-length', 'connection', 'accept-encoding', 'user-agent',
-])
 const isOk2xx = (f: FactExchange): boolean => isHttp2xx(f.status) && f.semanticOutcome === 'ok' && !f.hasTypedDenialError
 const readHdr = (f: FactExchange, name: string): string => (f.responseHeaders[name] ?? '').trim()
 const hasRedirHdr = (f: FactExchange): boolean => Boolean(readHdr(f, 'location') || readHdr(f, 'x-nextjs-redirect') || readHdr(f, 'x-action-redirect'))
@@ -57,21 +64,6 @@ function distinctPrincipal(a: TxEntry, bEx: Ex, bF: FactExchange): boolean {
   if (a.fact.canonicalActor === null || a.fact.canonicalActor === bF.canonicalActor) return false
   const ka = credId(a.ex, a.fact), kb = credId(bEx, bF), fa = normStr(a.ex.credentialFingerprint), fb = normStr(bEx.credentialFingerprint)
   return Boolean(ka && kb && ka !== kb && !(fa && fb && fa === fb))
-}
-function nonCredHeadersMatch(a: FactExchange, b: FactExchange): boolean {
-  const collect = (h: Readonly<Record<string, string>>): Map<string, string> => {
-    const out = new Map<string, string>()
-    for (const [k, v] of Object.entries(h)) {
-      const lk = k.trim().toLowerCase()
-      if (!lk || AUTH_HDR_KEYS.has(lk) || VOLATILE_REQ_HDRS.has(lk)) continue
-      out.set(lk, v.trim())
-    }
-    return out
-  }
-  const am = collect(a.requestHeaders), bm = collect(b.requestHeaders)
-  if (am.size !== bm.size) return false
-  for (const [k, v] of am) if (bm.get(k) !== v) return false
-  return true
 }
 function indexTx(graph: EvidenceFactGraph, transcript: readonly Ex[]): Map<string, TxEntry | null> {
   const out = new Map<string, TxEntry | null>()
@@ -128,10 +120,6 @@ function isPageGateDenied(f: FactExchange): boolean {
   if ((cls === 'rsc_auth_denial' || cls === 'auth_redirect')
     && decodeNextFlightPayload(f.responseBody ?? '', readHdr(f, 'content-type'), f.origin) === undefined) return true
   return !f.isSubstantive && f.hasTypedDenialError && f.semanticOutcome === 'denied'
-}
-function isStrictAuthzDenial(f: FactExchange): boolean {
-  const out = foldOutcome(f)
-  return out.kind === 'forbidden' && (out.source === 'wire' || (!f.isSubstantive && f.hasTypedDenialError))
 }
 function hasInterveningWindowMutation(ctx: DynamicPremiseContext, minSeq: number, excluded: ReadonlySet<string>): boolean {
   for (const mut of ctx.graph.interveningMutations) {
@@ -470,14 +458,51 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
 }
 export const isDynamicDeleteProbe = (p: { readonly kind: string; readonly probeEffectRank?: number }, pf: FactExchange): boolean =>
   p.kind === 'dynamic_sibling_denial' ? p.probeEffectRank === 2 : p.kind === 'server_page_gate' && (p.probeEffectRank === 2 || pf.method === 'DELETE')
+/** Tier 3 delegation: resolve host transcript ids to graph arms; the causal verdict lives in the capability lattice. */
+function validateCausalEscalation(p: CausalEscalationPremise, ctx: DynamicPremiseContext): DynamicCheckResult {
+  const byFact = new Map<string, Ex>()
+  for (const ex of ctx.transcript) byFact.set(oracleFactId(ex), ex)
+  const arm = (f: FactExchange): CausalArm => {
+    const ex = f === ctx.pf ? ctx.probe : byFact.get(f.exchangeId)
+    return ex ? { fact: f, cred: credId(ex, f), anon: isAnonExchange(ex), privileged: ctx.atLeast(ex.actorRole) }
+      : { fact: f, cred: credKey(f), anon: f.canonicalActor === null, privileged: false }
+  }
+  const tx = indexTx(ctx.graph, ctx.transcript), pick = (id: string): CausalArm | null => {
+    const e = getTx(tx, id, ctx.probe.exchangeId)
+    return e ? arm(e.fact) : null
+  }
+  const base = { graph: ctx.graph, tenant: ctx.tenant, pf: arm(ctx.pf), arm }
+  const anonOk = (factId?: string): DynamicCheckResult => {
+    const id = factId ? byFact.get(factId)?.exchangeId : undefined
+    return id ? { ok: true, anonControlId: id } : OK
+  }
+  if (p.mode === 'minted_capability_escalation') {
+    const [privG, memberBase, uB, uA] = [p.privGId, p.memberBaseId, p.uBId, p.uAId].map(pick)
+    if (!privG || !memberBase || !uB || !uA) return no('causal_witness_not_found', 'privG, memberBase, uB and uA required')
+    const r = assessMintedCapabilityEscalation({ ...base, privG, memberBase, uB, uA })
+    return r.ok ? anonOk(r.anonControlFactId) : no(r.rejectedBy, `minted_capability_escalation rejected at ${r.failedStage}`)
+  }
+  if (p.mode !== 'owner_exclusive_canary_read') return no('invalid_causal_escalation_mode', 'unsupported causal_escalation mode')
+  const [ownerSeed, ownerRead, memberDenied] = [p.ownerSeedId, p.ownerReadId, p.memberDeniedId].map(pick)
+  if (!ownerSeed || !ownerRead || !memberDenied) return no('causal_witness_not_found', 'ownerSeed, ownerRead and memberDenied required')
+  const canary = typeof p.canary === 'string' ? p.canary : ''
+  const r = assessOwnerExclusiveCanaryRead({ ...base, ownerSeed, ownerRead, memberDenied, canary })
+  if (!r.ok) return no(r.rejectedBy, `owner_exclusive_canary_read rejected at ${r.failedStage}`)
+  const alive = resolveAlive(tx, p.memberAliveId, memberDenied.fact, ctx)
+  return alive && extractPrincipalSelfIds(alive.fact.responseJson).size === 1
+    ? anonOk(r.anonControlFactId) : no('denial_witness_session_unproven', 'post-denial principal-shaped ID-free memberAlive 2xx required')
+}
 export const validateDynamicPremise = (p: DynamicRolePremise, ctx: DynamicPremiseContext): DynamicCheckResult =>
-  p.kind === 'server_page_gate' ? validateServerPageGate(p, ctx) : validateDynamicSiblingDenial(p, ctx)
+  p.kind === 'server_page_gate' ? validateServerPageGate(p, ctx)
+    : p.kind === 'dynamic_sibling_denial' ? validateDynamicSiblingDenial(p, ctx) : validateCausalEscalation(p, ctx)
 const bindsEntity = (f: FactExchange, eid: string): boolean =>
   requestTokens(f).has(eid) || f.objectIds.includes(eid) || collectSubjectIds(f.responseJson).has(eid)
 export function verifyDynamicReadback(
   p: DynamicRolePremise, ctx: DynamicPremiseContext, before: Ex, bF: FactExchange, after: Ex, aF: FactExchange, delEffect: boolean,
 ): DynamicCheckResult {
-  if (!bF.isReadOperation || !aF.isReadOperation) return no('readback_operation_mismatch', 'dynamic premise readback requires reads')
+  if (p.kind === 'causal_escalation' || !bF.isReadOperation || !aF.isReadOperation) {
+    return no('readback_operation_mismatch', 'dynamic premise readback requires reads')
+  }
   if (delEffect && (bF.canonicalActor === null || bF.canonicalActor !== aF.canonicalActor
     || !distinctPrincipal({ ex: before, fact: bF }, ctx.probe, ctx.pf) || !sameCred({ ex: before, fact: bF }, after, aF))) {
     return no('readback_persona_mismatch', 'delete custody requires one non-attacker readback session')

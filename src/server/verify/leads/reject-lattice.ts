@@ -37,6 +37,7 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   invalid_schema_role_premise: P,
   invalid_role_defining_mutation_premise: P,
   invalid_dynamic_sibling_scope: P,
+  invalid_causal_escalation_mode: P,
   unknown_premise_kind: P,
   canary_unminted: U,
   unminted_or_untrusted_canary: U,
@@ -108,6 +109,8 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   denial_witness_not_before_probe: F,
   denial_witness_session_unproven: F,
   sibling_witness_not_found: F,
+  // C32-W1-K2 Tier 3 causal escalation: an unresolvable causal arm id is host-resuppliable.
+  causal_witness_not_found: F,
   graph_integrity: I,
   transcript_integrity_failed: I,
   missing_host_transcript: I,
@@ -146,6 +149,9 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   canary_custody_taint: I,
   mutation_canary_provenance_tainted: I,
   readback_marker_provenance_tainted: I,
+  causal_canary_provenance_tainted: I,
+  minted_credential_provenance_unbound: I,
+  lattice_input_oversized: I,
   anon_wire_provenance_missing: I,
   credential_provenance_missing: I,
   // C23 W0: malformed / mis-shaped conservation or temporal-revocation evidence (never a lead).

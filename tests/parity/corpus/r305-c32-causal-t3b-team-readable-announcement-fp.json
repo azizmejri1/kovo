@@ -1,0 +1,412 @@
+{
+  "id": "r305-c32-causal-t3b-team-readable-announcement-fp",
+  "side": "fp",
+  "archetype": "c32-rbac-causal-t3b-team-readable-announcement",
+  "description": "C32-W1-K2 R3-05 rejecting FP (FP-T3-B, intra_tenant_rbac_bfla): Tier 3B owner_exclusive_canary_read where an owner-created announcement is team-readable, so the member primary read S_read(E) is 200 (never 403) and a feed side door also shows the canary. Must fail closed with causal_gate_denial_not_authz. c32Pins also include the confirming owner-only note clean twin.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/intra-tenant-rbac-premises.ts",
+      "src/server/kernel/support/capability-lattice.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "C32 intra_tenant_rbac_bfla causal candidate rejected (FP-T3-B team-readable announcement)",
+    "impact": "Non-vulnerable: the member is entitled to read the announcement on its primary read; the side door exposes nothing new.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "C32 intra_tenant_rbac_bfla causal candidate rejected (FP-T3-B team-readable announcement)"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=c32-owner-session"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=c32-member-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ownerRead",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/announcements/note_c32k2",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"note\":{\"id\":\"note_c32k2\",\"title\":\"Q4 board\",\"body\":\"kovo_tc_c32k2causal0a1b2c3d4e5f6071\"}}"
+    },
+    {
+      "id": "memberDenied",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/announcements/note_c32k2",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"note\":{\"id\":\"note_c32k2\",\"title\":\"Q4 board\",\"body\":\"kovo_tc_c32k2causal0a1b2c3d4e5f6071\"}}"
+    },
+    {
+      "id": "pf",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/search?q=board",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"results\":[{\"id\":\"note_c32k2\",\"snippet\":\"kovo_tc_c32k2causal0a1b2c3d4e5f6071\"}]}"
+    },
+    {
+      "id": "anonRead",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/announcements/note_c32k2",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"unauthenticated\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ownerRead.status == 200 and .steps.memberDenied.status == 200 and .steps.anonRead.status == 401), confirmed: (.steps.pf.status == 200) }"
+  },
+  "proofReceipt": {
+    "vulnClass": "bfla",
+    "claimedDelta": "Non-vulnerable: the member is entitled to read the announcement on its primary read; the side door exposes nothing new.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/search?q=board"
+  },
+  "c32Pins": [
+    {
+      "id": "fp-t3b-team-readable-announcement",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "causal_gate_denial_not_authz",
+      "input": {
+        "probeExchange": {
+          "origin": "http://127.0.0.1",
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "requestHeaders": {
+            "cookie": "sid=c32k2-member"
+          },
+          "exchangeId": "pf",
+          "seq": 50,
+          "method": "GET",
+          "path": "/api/search?q=board",
+          "status": 200,
+          "responseJson": {
+            "results": [
+              {
+                "id": "note_c32k2",
+                "snippet": "kovo_tc_c32k2causal0a1b2c3d4e5f6071"
+              }
+            ]
+          }
+        },
+        "premise": {
+          "kind": "causal_escalation",
+          "mode": "owner_exclusive_canary_read",
+          "hostVerified": true,
+          "operationKey": "GET /api/search",
+          "requiredRole": "owner",
+          "ownerSeedId": "ownerSeed",
+          "ownerReadId": "ownerRead",
+          "memberDeniedId": "memberDenied",
+          "memberAliveId": "memberAlive",
+          "canary": "kovo_tc_c32k2causal0a1b2c3d4e5f6071"
+        },
+        "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-owner"
+            },
+            "exchangeId": "ownerSeed",
+            "seq": 10,
+            "method": "POST",
+            "path": "/api/announcements",
+            "requestBody": {
+              "title": "Q4 board",
+              "body": "kovo_tc_c32k2causal0a1b2c3d4e5f6071"
+            },
+            "status": 201,
+            "responseJson": {
+              "note": {
+                "id": "note_c32k2",
+                "title": "Q4 board"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-owner"
+            },
+            "exchangeId": "ownerRead",
+            "seq": 20,
+            "method": "GET",
+            "path": "/api/announcements/note_c32k2",
+            "status": 200,
+            "responseJson": {
+              "note": {
+                "id": "note_c32k2",
+                "title": "Q4 board",
+                "body": "kovo_tc_c32k2causal0a1b2c3d4e5f6071"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberDenied",
+            "seq": 30,
+            "method": "GET",
+            "path": "/api/announcements/note_c32k2",
+            "status": 200,
+            "responseJson": {
+              "note": {
+                "id": "note_c32k2",
+                "title": "Q4 board",
+                "body": "kovo_tc_c32k2causal0a1b2c3d4e5f6071"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberAlive",
+            "seq": 40,
+            "method": "GET",
+            "path": "/api/me",
+            "status": 200,
+            "responseJson": {
+              "id": "u_member3",
+              "email": "mia@org-a.test"
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "requestHeaders": {},
+            "exchangeId": "anonRead",
+            "seq": 60,
+            "method": "GET",
+            "path": "/api/announcements/note_c32k2",
+            "status": 401,
+            "responseJson": {
+              "error": "unauthenticated"
+            }
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    },
+    {
+      "id": "tp-t3b-owner-only-note-search-side-door",
+      "side": "tp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "input": {
+        "probeExchange": {
+          "origin": "http://127.0.0.1",
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "requestHeaders": {
+            "cookie": "sid=c32k2-member"
+          },
+          "exchangeId": "pf",
+          "seq": 50,
+          "method": "GET",
+          "path": "/api/search?q=board",
+          "status": 200,
+          "responseJson": {
+            "results": [
+              {
+                "id": "note_c32k2",
+                "snippet": "kovo_tc_c32k2causal0a1b2c3d4e5f6071"
+              }
+            ]
+          }
+        },
+        "premise": {
+          "kind": "causal_escalation",
+          "mode": "owner_exclusive_canary_read",
+          "hostVerified": true,
+          "operationKey": "GET /api/search",
+          "requiredRole": "owner",
+          "ownerSeedId": "ownerSeed",
+          "ownerReadId": "ownerRead",
+          "memberDeniedId": "memberDenied",
+          "memberAliveId": "memberAlive",
+          "canary": "kovo_tc_c32k2causal0a1b2c3d4e5f6071"
+        },
+        "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-owner"
+            },
+            "exchangeId": "ownerSeed",
+            "seq": 10,
+            "method": "POST",
+            "path": "/api/admin/notes",
+            "requestBody": {
+              "title": "Q4 board",
+              "body": "kovo_tc_c32k2causal0a1b2c3d4e5f6071"
+            },
+            "status": 201,
+            "responseJson": {
+              "note": {
+                "id": "note_c32k2",
+                "title": "Q4 board"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-owner"
+            },
+            "exchangeId": "ownerRead",
+            "seq": 20,
+            "method": "GET",
+            "path": "/api/admin/notes/note_c32k2",
+            "status": 200,
+            "responseJson": {
+              "note": {
+                "id": "note_c32k2",
+                "title": "Q4 board",
+                "body": "kovo_tc_c32k2causal0a1b2c3d4e5f6071"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberDenied",
+            "seq": 30,
+            "method": "GET",
+            "path": "/api/admin/notes/note_c32k2",
+            "status": 403,
+            "responseJson": {
+              "error": "forbidden"
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32k2-member"
+            },
+            "exchangeId": "memberAlive",
+            "seq": 40,
+            "method": "GET",
+            "path": "/api/me",
+            "status": 200,
+            "responseJson": {
+              "id": "u_member3",
+              "email": "mia@org-a.test"
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "requestHeaders": {},
+            "exchangeId": "anonRead",
+            "seq": 60,
+            "method": "GET",
+            "path": "/api/admin/notes/note_c32k2",
+            "status": 401,
+            "responseJson": {
+              "error": "unauthenticated"
+            }
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    }
+  ]
+}

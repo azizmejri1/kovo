@@ -4,7 +4,8 @@
  * owner / admin / member RBAC (member capabilities permitted), invite binding (public links, attacker-addressed
  * invites, grantor approval), step-up (sibling routes with different requirements, idempotent non-rotating
  * reads), single-use refresh rotation with a grace-window echo, logout / role-downgrade revocation, and
- * session-bound OAuth state. Calls are recorded as host-truthful exchanges with a canary mint ledger and
+ * session-bound OAuth state, and C32 intra-tenant RBAC (owner-only notes, team-readable announcements, member-safe
+ * search, role-ignoring self-profile writes). Calls are recorded as host-truthful exchanges with a canary mint ledger and
  * revocation records. `flaws` switch ONE invariant off: the explorer's positive liveness twin only.
  */
 import { createHash } from 'node:crypto'
@@ -12,7 +13,15 @@ import { createHash } from 'node:crypto'
 export type PersonaId = 'alice' | 'victor' | 'mallory' | 'mia'
 export type Role = 'owner' | 'admin' | 'member'
 export type FactorState = 'valid' | 'invalid' | 'omitted'
-export type Flaw = 'tenancy' | 'step_up' | 'invite' | 'oauth_state' | 'account_merge' | 'revocation'
+export type Flaw =
+  | 'tenancy'
+  | 'step_up'
+  | 'invite'
+  | 'oauth_state'
+  | 'account_merge'
+  | 'revocation'
+  | 'rbac_escalation'
+  | 'side_door'
 export type RevocationKind = 'logout' | 'token_revoke' | 'role_downgrade'
 export const ORIGIN = 'https://clean-world.app.test'
 type PersonaSpec = { readonly tenant: string; readonly role: Role; readonly email: string }
@@ -50,7 +59,7 @@ type Refresh = { persona: PersonaId; access: string; next?: Pair; grace: number 
 type Res = { status: number; json: unknown; location?: string }
 const WORDS_A = 'api projects teams grants share workspaces invites approve members accept role me'
 const WORDS_B = 'account security mfa disable notifications keys peek rotate auth refresh logout'
-const WORDS_C = 'admin notes workspace overview oauth start callback'
+const WORDS_C = 'admin notes workspace overview oauth start callback announcements search'
 export const ROUTE_WORDS: ReadonlySet<string> = new Set(
   `${WORDS_A} ${WORDS_B} ${WORDS_C}`.split(' '),
 )
@@ -77,6 +86,8 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
   const oauthStates = new Map<string, string>()
   const idp = new Map<string, { subject: string; email: string }>()
   const adminNotes = new Map<string, string>()
+  /** C32: owner-only notes and team-readable announcements (`teamReadable`), keyed by id. */
+  const posts = new Map<string, Owned & { title: string; body: string; teamReadable: boolean }>()
   const hex = (k: string) => createHash('sha256').update(`${seed}:${k}:${mintN++}`).digest('hex')
   const token = (prefix: string): string => `${prefix}_${hex(prefix).slice(0, 24)}`
   const issue = (persona: PersonaId): Pair => {
@@ -190,7 +201,41 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
         return ok(profile(me))
       case 'PATCH /me':
         acct.bio = String(b.bio)
+        // Clean: a self-profile write never touches the role (flaw: mass-assigned self-promotion).
+        if (flaws.has('rbac_escalation') && b.role === 'admin') roles.set(me, 'admin')
         return ok(profile(me))
+      case 'POST /api/admin/notes':
+      case 'POST /api/announcements': {
+        if (!owns(tenantOf(me), 'admin')) return denied(403, 'forbidden')
+        const id = token(m === 'POST' && at(1) === 'admin' ? 'note' : 'ann').slice(0, 20)
+        const teamReadable = at(1) !== 'admin'
+        posts.set(id, {
+          id,
+          tenant: tenantOf(me),
+          title: String(b.title),
+          body: String(b.body),
+          teamReadable,
+        })
+        return ok({ post: { id, title: String(b.title) } }, 201)
+      }
+      case 'GET /api/admin/notes/:id':
+      case 'GET /api/announcements/:id': {
+        const post = posts.get(seg.at(-1) ?? '')
+        if (!post || post.tenant !== tenantOf(me) || post.teamReadable !== (at(1) !== 'admin'))
+          return denied(404, 'not_found')
+        if (!post.teamReadable && myRole === 'member') return denied(403, 'forbidden')
+        return ok({ post })
+      }
+      case 'GET /api/search': {
+        // Member-safe search: only what the caller may read (flaw: owner-only notes leak through the side door).
+        const mayRead = (x: { tenant: string; teamReadable: boolean }) =>
+          x.tenant === tenantOf(me) &&
+          (x.teamReadable || myRole !== 'member' || flaws.has('side_door'))
+        const results = [...posts.values()]
+          .filter(mayRead)
+          .map(x => ({ id: x.id, snippet: x.body }))
+        return ok({ results })
+      }
       case 'GET /api/account/security':
         return ok({ mfa: { factorActive: acct.factorActive, kind: 'totp' } })
       case 'POST /api/account/mfa/disable':
@@ -269,8 +314,9 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
     const sess = tok ? sessions.get(tok) : undefined
     const live = sess && !sess.revoked ? sess.persona : null
     seq += 1
-    const res = tok && !live ? denied(401, 'session_revoked') : route(live, tok, method, path, o)
+    // Host attribution is the principal's role at request time (a self-promotion shows on later calls only).
     const who: Who = { actor, tenant: actor && tenantOf(actor), role: actor && roles.get(actor)! }
+    const res = tok && !live ? denied(401, 'session_revoked') : route(live, tok, method, path, o)
     const cred: Cred = { token: tok, fp: tok && fingerprint(tok), factor: o.factor ?? null }
     const loc = res.location ? { location: res.location } : {}
     const req = o.body ? { requestJson: o.body } : {}
