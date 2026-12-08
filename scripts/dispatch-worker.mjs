@@ -1098,7 +1098,12 @@ export function formatDispatchSummary({
 function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput, signal, memCap }) {
   const base = buildOpencodeInvocation({ worktree, prompt, mode, baseEnv: env, opencodeBin })
   const { inv, scope } = memCap?.wrap(base, 'opencode') ?? { inv: base, scope: null }
-  writeLine(stderr, `[dispatch-worker] tertiary: ${base.command} run ${OPENCODE_FORMAT_ARGS.join(' ')} -m ${OPENCODE_MODEL} --auto --archived <prompt> (cwd ${worktree}${scope ? `, scope ${scope.unit}` : ''})`)
+  const formatArgs = OPENCODE_FORMAT_ARGS.join(' ')
+  const scopeNote = scope ? `, scope ${scope.unit}` : ''
+  writeLine(
+    stderr,
+    `[dispatch-worker] tertiary: ${base.command} run ${formatArgs} -m ${OPENCODE_MODEL} --auto --archived <prompt> (cwd ${worktree}${scopeNote})`,
+  )
   return new Promise((resolvePromise) => {
     let settled = false
     const done = (code, sig = null) => {
