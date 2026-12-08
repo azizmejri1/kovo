@@ -23,6 +23,7 @@ import type {
   RuntimeProveResult,
   RuntimeWireTemplate,
 } from '../core/ports/kovo-scan-runtime.ts'
+import { egressFetch } from '../boundary/egress/gateway.ts'
 import { CSRF_HEADER_NAMES, CapturedWireVault } from '../engine/captured-wire-vault.ts'
 import { LiveRoleDenialLedger } from '../engine/live-role-denial-ledger.ts'
 import { HostFactLog } from '../host-fact-log.ts'
@@ -108,7 +109,15 @@ export function createKovoScanRuntime(opts: KovoScanRuntimeOptions): HostedKovoS
   const targetUrl = new URL(opts.target)
   const origin = targetUrl.origin
   const runId = opts.runId ?? `rt-${randomUUID()}`
-  const fetchImpl = opts.fetchImpl ?? globalThis.fetch
+  // Default dialer is the canonical EgressGateway pinned to the in-scope origin (metadata blocked, no redirects).
+  const egressPolicy = {
+    allowedOrigins: [origin],
+    allowedPrivateHosts: [targetUrl.hostname],
+    followRedirects: false,
+  }
+  const fetchImpl: typeof fetch =
+    opts.fetchImpl ??
+    ((input, init) => egressFetch(input instanceof Request ? input.url : input, init, egressPolicy))
   const now = opts.nowMs ?? Date.now
   const startedMs = now()
   const personas = opts.personas ?? {}
@@ -228,7 +237,8 @@ export function createKovoScanRuntime(opts: KovoScanRuntimeOptions): HostedKovoS
         if (!res.confirmed) return reject(input.oracle, 'kernel_rejected')
         bump('kernel.confirmed')
         const receiptId = `${runId}:${refs.join('+')}`
-        return { confirmed: true, oracle: input.oracle, reasonCode: res.reason, receiptId }
+        // Relay the kernel's own verdict; the adapter never mints a constant confirmation.
+        return { confirmed: res.confirmed, oracle: input.oracle, reasonCode: res.reason, receiptId }
       },
     },
     vault: {
