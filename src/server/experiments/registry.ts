@@ -31,10 +31,14 @@ function assertSlug(slug: string): void {
 export function registerExperimentEngine(manifest: ExperimentManifest, engine: KovoEngine): void {
   assertSlug(manifest.id)
   if (engine.id !== manifest.id) {
-    throw new ExperimentRegistryError(`engine id '${engine.id}' does not match manifest id '${manifest.id}'`)
+    throw new ExperimentRegistryError(
+      `engine id '${engine.id}' does not match manifest id '${manifest.id}'`,
+    )
   }
   if (engine.experimental !== true) {
-    throw new ExperimentRegistryError(`experiment engine '${engine.id}' must set experimental: true`)
+    throw new ExperimentRegistryError(
+      `experiment engine '${engine.id}' must set experimental: true`,
+    )
   }
   const prev = entries.get(manifest.id)
   if (prev && prev.engine !== engine) {

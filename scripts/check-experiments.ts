@@ -54,9 +54,17 @@ export interface ValidateExperimentsOptions {
 
 const SOURCE_RE = /\.(?:ts|tsx|mts|cts|js|mjs)$/
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build'])
-const REQUIRED_FIELDS = ['id', 'owner', 'createdAt', 'hypothesis', 'winMetric', 'killCriterion'] as const
+const REQUIRED_FIELDS = [
+  'id',
+  'owner',
+  'createdAt',
+  'hypothesis',
+  'winMetric',
+  'killCriterion',
+] as const
 const STATUSES = new Set(['active', 'graduating', 'retiring'])
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/
+const ISO_DATE_RE =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/
 const PRIVATE_KERNEL_DIRS = ['oracles', 'support'] as const
 const DAY_MS = 86_400_000
 
@@ -75,7 +83,11 @@ function walkSources(dir: string, out: string[] = []): string[] {
 }
 
 /** Validate one `EXPERIMENT.json`; returns the parsed manifest or pushes `manifest` violations. */
-function readManifest(dir: string, id: string, errors: ExperimentViolation[]): Record<string, unknown> | null {
+function readManifest(
+  dir: string,
+  id: string,
+  errors: ExperimentViolation[],
+): Record<string, unknown> | null {
   const file = join(dir, 'EXPERIMENT.json')
   const fail = (detail: string): null => (errors.push({ kind: 'manifest', file, detail }), null)
   if (!existsSync(file)) return fail(`experiment '${id}' has no EXPERIMENT.json`)
@@ -85,11 +97,16 @@ function readManifest(dir: string, id: string, errors: ExperimentViolation[]): R
   } catch (err) {
     return fail(`EXPERIMENT.json is not valid JSON (${(err as Error).message})`)
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fail('EXPERIMENT.json must be a JSON object')
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    return fail('EXPERIMENT.json must be a JSON object')
   const m = raw as Record<string, unknown>
-  const missing = REQUIRED_FIELDS.filter(k => typeof m[k] !== 'string' || (m[k] as string).trim() === '')
-  if (missing.length > 0) return fail(`EXPERIMENT.json missing non-empty string field(s): ${missing.join(', ')}`)
-  if (m.id !== id) return fail(`EXPERIMENT.json id '${String(m.id)}' must match folder name '${id}'`)
+  const missing = REQUIRED_FIELDS.filter(
+    k => typeof m[k] !== 'string' || (m[k] as string).trim() === '',
+  )
+  if (missing.length > 0)
+    return fail(`EXPERIMENT.json missing non-empty string field(s): ${missing.join(', ')}`)
+  if (m.id !== id)
+    return fail(`EXPERIMENT.json id '${String(m.id)}' must match folder name '${id}'`)
   const created = m.createdAt as string
   if (!ISO_DATE_RE.test(created) || !Number.isFinite(Date.parse(created))) {
     return fail(`EXPERIMENT.json createdAt '${created}' is not an ISO-8601 date`)
@@ -100,7 +117,12 @@ function readManifest(dir: string, id: string, errors: ExperimentViolation[]): R
   return m
 }
 
-function checkImports(file: string, opts: ValidateExperimentsOptions, rel: (p: string) => string, errors: ExperimentViolation[]): void {
+function checkImports(
+  file: string,
+  opts: ValidateExperimentsOptions,
+  rel: (p: string) => string,
+  errors: ExperimentViolation[],
+): void {
   const { experimentsDir, srcDir } = opts
   const inExperiments = within(file, experimentsDir)
   const ownExperiment = inExperiments ? relative(experimentsDir, file).split(sep)[0]! : null
@@ -111,7 +133,11 @@ function checkImports(file: string, opts: ValidateExperimentsOptions, rel: (p: s
     const at = { file: rel(file), line: edge.line }
     if (!inExperiments) {
       if (within(target, experimentsDir)) {
-        errors.push({ kind: 'fence', ...at, detail: `main-path module imports quarantined '${rel(target)}'` })
+        errors.push({
+          kind: 'fence',
+          ...at,
+          detail: `main-path module imports quarantined '${rel(target)}'`,
+        })
       }
       continue
     }
@@ -119,12 +145,20 @@ function checkImports(file: string, opts: ValidateExperimentsOptions, rel: (p: s
       const other = relative(experimentsDir, target).split(sep)[0]!
       const otherIsDir = relative(experimentsDir, target).includes(sep)
       if (otherIsDir && other !== ownExperiment) {
-        errors.push({ kind: 'cross-experiment', ...at, detail: `experiment '${ownExperiment}' imports experiment '${other}'` })
+        errors.push({
+          kind: 'cross-experiment',
+          ...at,
+          detail: `experiment '${ownExperiment}' imports experiment '${other}'`,
+        })
       }
     }
     for (const d of PRIVATE_KERNEL_DIRS) {
       if (within(target, join(srcDir, 'kernel', d))) {
-        errors.push({ kind: 'kernel-private', ...at, detail: `experiment imports private kernel/${d}/ ('${rel(target)}')` })
+        errors.push({
+          kind: 'kernel-private',
+          ...at,
+          detail: `experiment imports private kernel/${d}/ ('${rel(target)}')`,
+        })
       }
     }
   }
@@ -141,11 +175,16 @@ export function validateExperimentsDir(opts: ValidateExperimentsOptions): Experi
       const dir = join(experimentsDir, name)
       if (!statSync(dir).isDirectory()) continue
       const m = readManifest(dir, name, errors)
-      const loc = walkSources(dir).reduce((n, f) => n + readFileSync(f, 'utf8').split('\n').length, 0)
+      const loc = walkSources(dir).reduce(
+        (n, f) => n + readFileSync(f, 'utf8').split('\n').length,
+        0,
+      )
       const createdMs = m ? Date.parse(m.createdAt as string) : NaN
       inventory.push({
         id: name,
-        ageDays: Number.isFinite(createdMs) ? Math.max(0, Math.floor((nowMs - createdMs) / DAY_MS)) : null,
+        ageDays: Number.isFinite(createdMs)
+          ? Math.max(0, Math.floor((nowMs - createdMs) / DAY_MS))
+          : null,
         loc,
         status: m ? ((m.status as string | undefined) ?? 'active') : 'invalid',
       })
@@ -160,17 +199,32 @@ export function formatExperimentsReport(r: ExperimentsReport): string {
   for (const row of r.inventory) {
     lines.push(`  ${row.id}  status=${row.status}  ageDays=${row.ageDays ?? 'n/a'}  loc=${row.loc}`)
   }
-  for (const e of r.errors) lines.push(`FAIL [${e.kind}] ${e.file}${e.line ? `:${e.line}` : ''}: ${e.detail}`)
-  lines.push(r.ok ? 'check-experiments: PASS' : `check-experiments: FAIL (${r.errors.length} structural violation(s))`)
+  for (const e of r.errors)
+    lines.push(`FAIL [${e.kind}] ${e.file}${e.line ? `:${e.line}` : ''}: ${e.detail}`)
+  lines.push(
+    r.ok
+      ? 'check-experiments: PASS'
+      : `check-experiments: FAIL (${r.errors.length} structural violation(s))`,
+  )
   return lines.join('\n')
 }
 
 export function main(argv: readonly string[] = process.argv.slice(2)): number {
   const rootIdx = argv.indexOf('--root')
-  const root = resolve(rootIdx >= 0 && argv[rootIdx + 1] ? argv[rootIdx + 1]! : join(fileURLToPath(import.meta.url), '../..'))
+  const root = resolve(
+    rootIdx >= 0 && argv[rootIdx + 1]
+      ? argv[rootIdx + 1]!
+      : join(fileURLToPath(import.meta.url), '../..'),
+  )
   const srcDir = join(root, 'src', 'server')
-  const report = validateExperimentsDir({ experimentsDir: join(srcDir, 'experiments'), srcDir, nowMs: Date.now() })
-  console.log(argv.includes('--json') ? JSON.stringify(report, null, 2) : formatExperimentsReport(report))
+  const report = validateExperimentsDir({
+    experimentsDir: join(srcDir, 'experiments'),
+    srcDir,
+    nowMs: Date.now(),
+  })
+  console.log(
+    argv.includes('--json') ? JSON.stringify(report, null, 2) : formatExperimentsReport(report),
+  )
   process.exitCode = report.ok ? 0 : 1
   return process.exitCode
 }

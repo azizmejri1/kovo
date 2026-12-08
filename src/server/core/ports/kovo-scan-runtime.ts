@@ -51,8 +51,13 @@ export interface KovoScanRuntime {
     listTemplates(limit?: number): readonly RuntimeWireTemplate[]
     roleDenialCount(): number
   }
-  readonly browser: { navigate(persona: string, url: string): Promise<{ status: number; title?: string }> }
-  readonly repo: { rootDir: string; readSlice(relPath: string, startLine: number, endLine: number): Promise<string> } | null
+  readonly browser: {
+    navigate(persona: string, url: string): Promise<{ status: number; title?: string }>
+  }
+  readonly repo: {
+    rootDir: string
+    readSlice(relPath: string, startLine: number, endLine: number): Promise<string>
+  } | null
   readonly telemetry: {
     recordCounter(name: string, delta?: number): void
     spendUsd(): number
