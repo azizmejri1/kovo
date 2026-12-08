@@ -74,6 +74,13 @@ import { REMOTE_DISK_PROBE_FIELDS, REMOTE_DISK_PROBE_SH, dockerAdmission, parseR
 import { probeLocalDiskAndContainers, readUsageQuota } from './lib/pool-disk-quota.mjs'
 import { gcPool } from './lib/docker-node-gc.mjs'
 import { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, countHeavyProcesses } from './lib/pool-heavy-procs.mjs'
+import {
+  REMOTE_CMD_PID_LINE,
+  REMOTE_SIGNAL_PID_WAIT_MS,
+  buildRemoteCmdSignalScript,
+  createRemoteRescue,
+  remoteJobExitCode,
+} from './lib/kovo-dispatch-timeout-rescue.mjs'
 export { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, classifyHeavyArgs, countHeavyProcesses } from './lib/pool-heavy-procs.mjs'
 export { DEFAULT_JOB_KIND, DEFAULT_LEASE_TTL_MS, DEFAULT_POOL, JOB_PROFILES, LEASE_TTL_MS, RESERVES, leaseTtlMs } from './lib/pool-profiles.mjs'
 
@@ -529,11 +536,12 @@ function execFilePromise(cmd, args, { cwd, env, timeoutMs } = {}) {
   })
 }
 
-function spawnStreamingPromise(cmd, args, { cwd, env, stdout, stderr, onStderrLine } = {}) {
+function spawnStreamingPromise(cmd, args, { cwd, env, stdout, stderr, onStderrLine, detached = false, onSpawn } = {}) {
   return new Promise((r) => {
     let child
     try {
-      child = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+      child = spawn(cmd, args, { cwd, env, detached, stdio: ['ignore', 'pipe', 'pipe'] })
+      onSpawn?.(child)
     } catch (err) {
       r({ code: null, error: err?.code ?? 'spawn_failed' })
       return
@@ -669,7 +677,7 @@ export function buildRemoteGateScript({
   return lines.join('\n')
 }
 
-/** Build the POSIX sh script that runs a job in an isolated remote worktree and bundles any new commits on exit 0. */
+/** POSIX sh script: run a job in an isolated remote worktree; bundle new commits whenever HEAD moved (any exit). */
 export function buildRemoteJobScript({
   remoteRepoDir = DEFAULT_REMOTE_REPO_DIR,
   remoteTmp,
@@ -745,16 +753,16 @@ export function buildRemoteJobScript({
     `  (cd "$WT" && exec bash -c ${shellQuote(cmd)}) &`,
     'fi',
     'CMD_PID=$!',
+    REMOTE_CMD_PID_LINE, // C29 S1: the local SIGTERM rescue signals this group, then pulls back a moved HEAD
     'wait "$CMD_PID"',
     'cmd_rc=$?',
     'CMD_PID=""',
     'set -e',
-    'if [ "$cmd_rc" -ne 0 ]; then exit "$cmd_rc"; fi',
     'OUT_SHA=""',
-    'HEAD_SHA=$(git -C "$WT" rev-parse HEAD)',
-    'if [ "$HEAD_SHA" != "$BASE_SHA" ]; then',
+    'HEAD_SHA=$(git -C "$WT" rev-parse HEAD 2>/dev/null || true)',
+    'if [ -n "$HEAD_SHA" ] && [ "$HEAD_SHA" != "$BASE_SHA" ]; then',
     '  OUT_SHA="$HEAD_SHA"',
-    'elif [ -n "$TARGET_BRANCH" ]; then',
+    'elif [ "$cmd_rc" -eq 0 ] && [ -n "$TARGET_BRANCH" ]; then',
     '  BR_SHA=$(git -C "$REMOTE_REPO" rev-parse --verify "refs/heads/${TARGET_BRANCH}^{commit}" 2>/dev/null || true)',
     '  if [ -n "$BR_SHA" ] && [ "$BR_SHA" != "$BASE_SHA" ]; then OUT_SHA="$BR_SHA"; fi',
     'fi',
@@ -769,6 +777,7 @@ export function buildRemoteJobScript({
     // Leading newline: a job whose last stderr write lacked a trailing \n must not glue the marker onto it.
     `  printf '\\n%s%s\\n' ${shellQuote(REMOTE_OUT_SHA_MARKER)} "$OUT_SHA" >&2`,
     'fi',
+    'exit "$cmd_rc"',
   )
   return lines.join('\n')
 }
@@ -1094,6 +1103,12 @@ export async function runRemoteJob({
   const localTmp = mkdtempSync(join(resolveKovoTmpDir(env), 'kovo-remote-job-'))
   let remoteTmpKept = false
   const connectSec = String(Math.max(1, Math.ceil(sshTimeoutMs / 1000)))
+  const signalArgs = (tmp) => ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, buildRemoteCmdSignalScript(tmp)]
+  const signalTimeoutMs = sshTimeoutMs + SSH_KILL_GRACE_MS + REMOTE_SIGNAL_PID_WAIT_MS
+  const signalRemote = (tmp) => execCmd(sshBin, signalArgs(tmp), { env, timeoutMs: signalTimeoutMs })
+  const say = (l) => stderr?.write?.(`${l}\n`)
+  const rescue = createRemoteRescue({ signalRemote, say, ...(deps.rescueGraceMs ? { graceMs: deps.rescueGraceMs } : {}) })
+  const unlisten = rescue.listen(deps.signalTarget)
   try {
     const shipped = await prepareAndShipBundle({
       host,
@@ -1138,6 +1153,7 @@ export async function runRemoteJob({
       poolEnv,
     })
     let outSha = null
+    if (rescue.signal) return { ok: false, exitCode: remoteJobExitCode(0, rescue.signal), host, baseSha, reason: 'job_failed' }
     const runRes = await streamCmd(
       sshBin,
       ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', ...SSH_KEEPALIVE_OPTS, '--', host, jobScript],
@@ -1145,6 +1161,9 @@ export async function runRemoteJob({
         env,
         stdout,
         stderr,
+        // Own process group under a signal target: a run-batch group SIGTERM reaches only us, never the stream.
+        detached: Boolean(deps.signalTarget),
+        onSpawn: (child) => rescue.attach(child, preflight.remoteTmp),
         onStderrLine: (line) => {
           if (line.startsWith(REMOTE_OUT_SHA_MARKER)) {
             const cand = line.slice(REMOTE_OUT_SHA_MARKER.length).trim()
@@ -1154,34 +1173,15 @@ export async function runRemoteJob({
           return false
         },
       },
-    )
-    if (runRes.code !== 0) {
-      const exitCode = !runRes.code || runRes.code === REMOTE_UNREACHABLE_EXIT_CODE ? 1 : runRes.code
-      return {
-        ok: false,
-        exitCode,
-        host,
-        baseSha,
-        remoteRepoDir: targetRepoDir,
-        fallbackLocal: false,
-        reason: 'job_failed',
-        bundleMode: shipped.bundleMode,
-        error: runRes.error,
-      }
-    }
-
-    if (!outSha) {
-      return {
-        ok: true,
-        exitCode: 0,
-        host,
-        baseSha,
-        remoteRepoDir: targetRepoDir,
-        fallbackLocal: false,
-        reason: 'pass',
-        bundleMode: shipped.bundleMode,
-      }
-    }
+    ).finally(() => rescue.settle())
+    const base = { host, baseSha, remoteRepoDir: targetRepoDir, fallbackLocal: false, bundleMode: shipped.bundleMode }
+    // C29 S1: a failed / timed-out run whose HEAD moved is still pulled back (never lose completed commits).
+    const failed = runRes.code !== 0 || rescue.signal
+    const fail = failed
+      ? { ok: false, exitCode: remoteJobExitCode(runRes.code, rescue.signal, REMOTE_UNREACHABLE_EXIT_CODE), reason: 'job_failed' }
+      : null
+    if (!outSha) return fail ? { ...base, ...fail, error: runRes.error ?? rescue.signal }
+      : { ...base, ok: true, exitCode: 0, reason: 'pass' }
 
     remoteTmpKept = true
     const outBundle = join(localTmp, 'out.bundle')
@@ -1192,16 +1192,7 @@ export async function runRemoteJob({
     )
     if (pullScp.code !== 0) {
       stderr?.write?.(`[pool-scheduler] failed to scp output bundle from ${host}: ${pullScp.stderr || pullScp.error}\n`)
-      return {
-        ok: false,
-        exitCode: 1,
-        host,
-        baseSha,
-        remoteRepoDir: targetRepoDir,
-        fallbackLocal: false,
-        reason: 'pull_bundle_failed',
-        error: pullScp.stderr || pullScp.error,
-      }
+      return { ...base, ok: false, exitCode: 1, reason: 'pull_bundle_failed', error: pullScp.stderr || pullScp.error }
     }
     const fetchRes = await execCmd(
       'git',
@@ -1210,31 +1201,13 @@ export async function runRemoteJob({
     )
     if (fetchRes.code !== 0) {
       stderr?.write?.(`[pool-scheduler] failed to import remote branch ${destBranch} from bundle: ${fetchRes.stderr || fetchRes.error}\n`)
-      return {
-        ok: false,
-        exitCode: 1,
-        host,
-        baseSha,
-        remoteRepoDir: targetRepoDir,
-        fallbackLocal: false,
-        reason: 'pull_bundle_failed',
-        error: fetchRes.stderr || fetchRes.error,
-      }
+      return { ...base, ok: false, exitCode: 1, reason: 'pull_bundle_failed', error: fetchRes.stderr || fetchRes.error }
     }
-    stderr?.write?.(`[pool-scheduler] REMOTE_PULL host=${host} branch=${destBranch} sha=${outSha.slice(0, 8)}\n`)
-    return {
-      ok: true,
-      exitCode: 0,
-      host,
-      baseSha,
-      resultSha: outSha,
-      resultBranch: destBranch,
-      remoteRepoDir: targetRepoDir,
-      fallbackLocal: false,
-      reason: 'pass',
-      bundleMode: shipped.bundleMode,
-    }
+    const rescued = fail ? ` rescued_exit=${fail.exitCode}` : ''
+    stderr?.write?.(`[pool-scheduler] REMOTE_PULL host=${host} branch=${destBranch} sha=${outSha.slice(0, 8)}${rescued}\n`)
+    return { ok: true, exitCode: 0, ...base, resultSha: outSha, resultBranch: destBranch, reason: 'pass', ...fail }
   } finally {
+    unlisten()
     if (remoteTmpKept) {
       await execCmd(
         sshBin,
@@ -1481,6 +1454,7 @@ async function main() {
       sshTimeoutMs: opts.sshTimeoutMs,
       stdout: opts.json ? process.stderr : process.stdout,
       stderr: process.stderr,
+      deps: { signalTarget: process }, // SIGTERM -> remote rescue grace + pull-back (C29 S1)
     })
     if (opts.json) process.stdout.write(`${JSON.stringify(res)}\n`)
     process.exitCode = res.exitCode

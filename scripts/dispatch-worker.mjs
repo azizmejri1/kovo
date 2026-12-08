@@ -49,8 +49,8 @@
  *  - Quiet output (token budget): the raw worker stream (claude `stream-json`, opencode stdout,
  *    child stderr) goes to a log file OUTSIDE the repo (`$KOVO_DISPATCH_LOG_DIR`, default
  *    `${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs/<branch>-<timestamp>-<pid>-<salt>.log`; `--log <path>`).
- *    stdout gets only a compact (<= ~25 line) summary whose first line is machine-readable
- *    (`[dispatch-worker] DONE status=... exit=... subagents=<n> ... log=...`). `--stream` restores full passthrough.
+ *    stdout gets `[dispatch-worker] PROGRESS` heartbeats, then a compact (<= ~25 line) summary whose first line is
+ *    machine-readable (`[dispatch-worker] DONE status=... exit=... log=...`). `--stream` restores full passthrough.
  *    The live watchdog inspects frames independently of where they are echoed.
  *
  *  - Memory caps (scripts/lib/worker-memcap.mjs): every worker child (claude + the opencode fallback)
@@ -83,6 +83,12 @@ import { kovoStateDir, readJson, reconcileRegistry, writeFileAtomic } from './sy
 import { buildScopeArgs, createMemCap, DEFAULT_WORKER_MEM_MAX, memCapToken, MEM_TIERS, OOM_EXIT_CODE, parseMemSize, resolveMemCapConfig, WORKERS_SLICE } from './lib/worker-memcap.mjs'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { createSubagentInvocationCounter, SUBAGENT_PARALLELISM_LINES } from './lib/dispatch-subagent-velocity.mjs'
+import {
+  HANDOFF_POSTCOMMIT_STATUS,
+  postCommitStop,
+  startProgressHeartbeat,
+  worktreeProgressFacts,
+} from './lib/kovo-dispatch-timeout-rescue.mjs'
 
 import {
   classifyDispatchOutcome, exitCodeForOutcome, handoffOutcomeFields, isTransientViolation, makeViolation, violationSignal,
@@ -192,7 +198,7 @@ Options:
   --stream, --verbose                  Pass the raw claude stream-json / opencode output through to
                                        stdout/stderr (pre-quiet behavior). Default: quiet — raw stream
                                        goes to the log; stdout gets a <= ${SUMMARY_MAX_LINES}-line summary whose first line is
-                                       [dispatch-worker] DONE status=<clean|handoff|opencode|oom|error> exit=<n> ...
+                                       [dispatch-worker] DONE status=<clean|handoff[-postcommit]|opencode|oom|error> ...
                                        mem_peak=<bytes|-> mem_cap=<size|off> log=<path>
   --mem-max <size>                     Per-worker memory cap (systemd MemoryMax, e.g. 12G, 4096M; swap off).
                                        Default \$KOVO_WORKER_MEM_MAX, else 18G on hosts with >= 64 GiB RAM
@@ -1043,8 +1049,9 @@ export function summaryStatus(res) {
   if (res.oom) return 'oom'
   if (res.action === 'claude' && res.exitCode === 0) return 'clean'
   if (res.action === 'auto-fallback' && res.exitCode === 0) return CLEAN_FALLBACK_STATUS
-  if (res.action === 'handoff') return 'handoff'
-  if (res.action === 'handoff+opencode') return res.exitCode === HANDOFF_EXIT_CODE ? 'handoff' : 'opencode'
+  const handoff = res.postCommit ? HANDOFF_POSTCOMMIT_STATUS : 'handoff' // exit-42 stop after a commit on a clean tree
+  if (res.action === 'handoff') return handoff
+  if (res.action === 'handoff+opencode') return res.exitCode === HANDOFF_EXIT_CODE ? handoff : 'opencode'
   return 'error'
 }
 
@@ -1363,6 +1370,8 @@ export async function runDispatch(options, deps = {}) {
 
   const startedAt = Date.now()
   const branch = gitOut(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  const startHead = gitOut(worktree, ['rev-parse', 'HEAD']) // post-commit stop tag + PROGRESS commit counts
+  const progress = () => worktreeProgressFacts({ worktree, startHead, gitOut, dirtyLines: gitDirtyLines })
   const memCap = createMemCap({
     config: memConfig,
     env,
@@ -1411,6 +1420,7 @@ export async function runDispatch(options, deps = {}) {
     promptFile: opts.promptFile,
   }
   let memPeak = null
+  let postCommit = null
   const oomResult = (mem) => {
     writeLine(stderr, `[dispatch-worker] oom: scope ${mem.unit} hit MemoryMax=${memCap.config.memMax} (${mem.evidence}, peak ${mem.memPeak ?? '?'}B); worktree preserved, no handoff`)
     const exitCode = exitCodeForOutcome(classifyDispatchOutcome({ oom: true }))
@@ -1445,8 +1455,10 @@ export async function runDispatch(options, deps = {}) {
     return { exitCode: 0, action: 'auto-fallback', reason: record.reason, handoffPath, memPeak, autoFallback }
   }
 
-  const escalate = async (record, outcome) => {
+  const escalate = async (rawRecord, outcome) => {
     const stopClass = outcome.stopClass
+    postCommit = opts.mode === 'implement' ? postCommitStop({ startHead, facts: progress() }) : null
+    const record = postCommit ? { ...rawRecord, postCommit } : rawRecord
     const handoffPath = writeHandoff(worktree, record, resolveHandoffPath({ mode: opts.mode, worktree, env }))
     writeLine(stderr, `[dispatch-worker] handoff written: ${handoffPath} (reason: ${record.reason})`)
     if (stopClass && autoFallbackApplicability(opts).applies) return runAutoFallback(record, handoffPath, stopClass)
@@ -1528,11 +1540,15 @@ export async function runDispatch(options, deps = {}) {
   }
 
   let res
+  const beat = { write: (l) => stdout.write(l), probe: progress, startedAt, intervalMs: deps.progressIntervalMs }
+  const heartbeat = startProgressHeartbeat(beat)
   try {
     res = await lifecycle()
   } finally {
+    heartbeat.stop()
     log?.close()
   }
+  if (postCommit && res.exitCode === HANDOFF_EXIT_CODE) res = { ...res, postCommit }
   const ranOpencode = res.action === 'handoff+opencode' || Boolean(res.autoFallback && res.autoFallback.outcome !== 'unavailable')
   const resultText = res.action === 'handoff+opencode' ? opencodeTail.trim() : (ranOpencode && opencodeTail.trim()) || claudeState?.resultText
   const models = claudeState?.detectedModels ?? (res.action === 'handoff+opencode' ? [OPENCODE_MODEL] : [])

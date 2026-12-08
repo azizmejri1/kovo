@@ -38,6 +38,7 @@ import { closeSync, mkdirSync, openSync, readFileSync, readSync, statSync } from
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { timeoutKillGraceMs } from './lib/kovo-dispatch-timeout-rescue.mjs'
 import {
   DEFAULT_JOB_KIND,
   DEFAULT_REMOTE_REPO_DIR,
@@ -104,7 +105,7 @@ Options:
                          change the batch exit code. The batch waits <= ${HOOK_DRAIN_MS / 1000}s for hooks at the end.
                          Jobs killed by --fail-fast or a signal get no hook (they appear in the table).
   --job-timeout-sec <n>  Kill a job still running after n seconds (process group SIGTERM, then SIGKILL
-                         after ${KILL_GRACE_MS / 1000}s); it exits ${TIMEOUT_EXIT_CODE} (a failure). Default: no timeout.
+                         after ${KILL_GRACE_MS / 1000}s+, longer to rescue/checkpoint workers); exits ${TIMEOUT_EXIT_CODE}. Default: none.
   --log-dir <dir>        Per-job log dir (default: $KOVO_DISPATCH_LOG_DIR or
                          \${KOVO_STATE_DIR:-~/.config/kovo}/worker-logs).
   -h, --help             Show this help.
@@ -772,10 +773,10 @@ export function runBatch(opts, deps = {}) {
         job.timeoutTimer = setTimeout(() => {
           if (job.state !== 'running' || finished) return
           job.timedOut = true
-          killGroup(job, 'SIGTERM')
+          killGroup(job, 'SIGTERM') // remote-exec rescues + pulls back a moved HEAD; local workers checkpoint
           job.killTimer = setTimeout(() => {
             if (job.state === 'running') killGroup(job, 'SIGKILL')
-          }, killGraceMs)
+          }, timeoutKillGraceMs(job, killGraceMs))
           job.killTimer.unref?.()
         }, opts.jobTimeoutSec * 1000)
         job.timeoutTimer.unref?.()
