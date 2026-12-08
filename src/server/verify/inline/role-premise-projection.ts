@@ -4,6 +4,7 @@
  * and the structural premise coverage index (`role-premise-coverage.ts`) both read it, so `op_guarded` can never claim a
  * premise the kernel cannot bind (a restricted-but-unbindable operation is `op_guarded_unbindable` there).
  */
+import { resolve as resolvePath } from 'node:path'
 import type { IntraTenantRolePremise, RoleDefiningEffectKind } from '../../kernel/index.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import { mintOperationKey, splitOperationSuffix } from '../../protocol/operation-key.ts'
@@ -267,16 +268,20 @@ export type LiveActionRebinder = (pairing: LiveServerActionPairing) => number
 /** Live run sessions' rebinders per repo root (registered on session attach, removed on its release). */
 const liveActionRebinders = new Map<string, Set<LiveActionRebinder>>()
 
+/** The ONE rebinder registry key: an absolute, trimmed repo root (`' /repo/ '` and `/repo` share one slot). */
+const liveActionRepoKey = (repoRoot: string): string => resolvePath(repoRoot.trim())
+
 /** Register a session's rebinder for `repoRoot`; the returned unregister is idempotent (called by the session's release). */
 export function registerLiveActionRebinder(
   repoRoot: string,
   rebind: LiveActionRebinder,
 ): () => void {
-  const set = liveActionRebinders.get(repoRoot) ?? new Set<LiveActionRebinder>()
-  liveActionRebinders.set(repoRoot, set.add(rebind))
+  const key = liveActionRepoKey(repoRoot)
+  const set = liveActionRebinders.get(key) ?? new Set<LiveActionRebinder>()
+  liveActionRebinders.set(key, set.add(rebind))
   return () => {
-    const cur = liveActionRebinders.get(repoRoot)
-    if (cur?.delete(rebind) && cur.size === 0) liveActionRebinders.delete(repoRoot)
+    const cur = liveActionRebinders.get(key)
+    if (cur?.delete(rebind) && cur.size === 0) liveActionRebinders.delete(key)
   }
 }
 
@@ -291,7 +296,7 @@ export function rebindLiveServerAction(
   pairing: LiveServerActionPairing,
 ): number {
   let rebound = 0
-  for (const rebind of repoRoot ? (liveActionRebinders.get(repoRoot) ?? []) : [])
-    rebound += rebind(pairing)
+  const key = repoRoot?.trim() ? liveActionRepoKey(repoRoot) : null
+  for (const rebind of key ? (liveActionRebinders.get(key) ?? []) : []) rebound += rebind(pairing)
   return rebound
 }

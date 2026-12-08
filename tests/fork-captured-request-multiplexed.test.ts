@@ -5,18 +5,11 @@
  * addition (parent-qualified) with a bare-typo fail-closed guard, SuperJSON `meta.values` sync (type-preserving
  * restore + `unset` pruning), batched tRPC `?input=` rebinds, GraphQL `variables.input`, Next.js Server Action Flight
  * positional tuples, form / multipart bodies, `swapEntityId`, fail-closed credential / CSRF / hop-by-hop header
- * stripping, the REPL `ctx.fork` alias, and the structured fork live-trace counters. Pure, in-process, no network.
+ * stripping, and the REPL `ctx.fork` alias. Pure, in-process, no network.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { CapturedWireFrame } from '../src/server/core/ports/run-graph.ts'
-import { rebindFrameEntityId } from '../src/server/engine/autorize-confirm-helpers.ts'
 import { buildReplScript } from '../src/server/engine/sandbox-repl.ts'
-import {
-  FORK_AUTORIZE_ENTITY_REBOUND,
-  FORK_CAPTURED_FRAME_RESOLVED,
-  forkTelemetryCounters,
-} from '../src/server/protocol/fork-captured-request.ts'
 import {
   buildCapturedReplay,
   type ExploreCapturedFrame,
@@ -305,45 +298,5 @@ test('REPL ctx.fork aliases the capture fork RPC and buildCapturedReplay forks p
   assert.throws(
     () => buildCapturedReplay(frame, { swapEntityId: { from: '999', to: '1' } }, ctx),
     /no matching entity id/,
-  )
-})
-
-test('fork live-trace counters: every fork resolves a frame; Autorize rebinds count separately', () => {
-  const before = forkTelemetryCounters()
-  forkCapturedFrame({ method: 'GET', pathAndQuery: '/a', headers: {} }, {})
-  const frame = {
-    captureId: 'cap-2',
-    persona: 'attacker',
-    origin: 'http://app.test',
-    method: 'GET',
-    pathAndQuery: '/docs/42',
-    pathTemplate: '/docs/:id',
-    pathTruncated: false,
-    requestHeaders: {},
-    csrfHeaderName: null,
-    rawRequestBody: null,
-    requestBodyTruncated: false,
-    status: 200,
-    responseHeaders: {},
-    responseMediaType: 'application/json',
-    rawResponseBody: null,
-    responseBodyTruncated: false,
-    hostExchangeId: null,
-    transport: 'rest',
-    operationKey: 'GET /docs/:id',
-    isMutation: false,
-    entityIds: ['42'],
-    capturedAtMs: 0,
-  } as CapturedWireFrame
-  assert.deepEqual(rebindFrameEntityId(frame, {}, '43'), { pathAndQuery: '/docs/43' })
-  assert.equal(rebindFrameEntityId({ ...frame, entityIds: ['nope'] }, {}, '43'), undefined)
-  const after = forkTelemetryCounters()
-  assert.equal(
-    (after[FORK_CAPTURED_FRAME_RESOLVED] ?? 0) - (before[FORK_CAPTURED_FRAME_RESOLVED] ?? 0),
-    3,
-  )
-  assert.equal(
-    (after[FORK_AUTORIZE_ENTITY_REBOUND] ?? 0) - (before[FORK_AUTORIZE_ENTITY_REBOUND] ?? 0),
-    1,
   )
 })

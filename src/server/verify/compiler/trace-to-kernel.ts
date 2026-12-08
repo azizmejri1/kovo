@@ -111,6 +111,9 @@ export interface VerifyTelemetryCounterEvent {
   readonly oracleId: string
 }
 export type SettleKernelEvent = KernelEvaluationsEvent | VerifyTelemetryCounterEvent
+/** C32-E6: dynamic RBAC premise tier counter (`server_page_gate` / `dynamic_sibling_denial`), shared by both verify seams. */
+export const dynamicPremiseTierCounter = (kind: string): string =>
+  `verify.role_restriction_premise_tier.${kind}`
 
 /** Host-attested router-directory admin sibling guard (AST `attestSiblingRolePremise`, `whitebox_guard` kind). */
 export interface RouterSiblingGuard {
@@ -369,12 +372,9 @@ function judgeLiveRound(
       : null
   const premises = [...(input.hostRolePremises ?? []), ...(routerPremise ? [routerPremise] : [])]
   const ownerExchangeId = ownerArmOf(replay, round)
-  if (routerPremise && round.round === 0)
-    input.emit?.({
-      type: 'swarm.verify_finding.telemetry_counter',
-      counter: 'verify.rbac_premise.router_sibling_bound',
-      oracleId: oracle,
-    })
+  const tel = (counter: string): void =>
+    input.emit?.({ type: 'swarm.verify_finding.telemetry_counter', counter, oracleId: oracle })
+  if (routerPremise && round.round === 0) tel('verify.rbac_premise.router_sibling_bound')
   return evaluateLiveTenancyOrRbac({
     oracle,
     mode: secondaryFk ? 'secondary_fk_write' : replay.mode,
@@ -393,10 +393,13 @@ function judgeLiveRound(
     // Write/delete anchors on the victim read BEFORE the probe (same concrete target as the after-readback).
     ...(ownerExchangeId ? { ownerExchangeId } : {}),
     ...(premises.length > 0 ? { hostRolePremises: premises } : {}),
-    onSecondaryFkScanTruncated: counter =>
-      input.emit?.({ type: 'swarm.verify_finding.telemetry_counter', counter, oracleId: oracle }),
-    onRscFlightTruncated: counter =>
-      input.emit?.({ type: 'swarm.verify_finding.telemetry_counter', counter, oracleId: oracle }),
+    onSecondaryFkScanTruncated: tel,
+    onRscFlightTruncated: tel,
+    // C32-E6 mode parity with Plane-1: every dynamic premise kernel evaluation reports its counter + premise tier.
+    onDynamicPremiseEvaluated: (counter, d) => {
+      tel(counter)
+      tel(dynamicPremiseTierCounter(d.kind))
+    },
   })
 }
 

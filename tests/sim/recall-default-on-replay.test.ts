@@ -18,18 +18,21 @@ import {
   type InvestigatorAction,
   type Option7TurnRequest,
 } from '../../src/server/engine/option7-coordinator.ts'
+import type { ResolvedPersona } from '../../src/server/boundary/custody/vault.ts'
 import type { MissingRoleGuardLead } from '../../src/server/discovery/audit/policy-model-extractor.ts'
-import { confirmAutorizeAnomalies } from '../../src/server/engine/autorize-confirm.ts'
 import {
   executeAutorizeReplay,
   type AutorizeReplayTransport,
 } from '../../src/server/engine/autorize-replay.ts'
 import { CapturedWireVault } from '../../src/server/engine/captured-wire-vault.ts'
-import { getRunCanaryRegistry } from '../../src/server/engine/entity-factory.ts'
 import { PersonaObjectLedger } from '../../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../../src/server/engine/proxy-grid.ts'
 import type { IntraTenantRolePremise } from '../../src/server/kernel/index.ts'
 import { buildV9LiveRepoBashSeam } from '../../src/server/engine/repo-bash.ts'
+import {
+  Plane1ExchangeCapture,
+  verifyPlane1Anomalies,
+} from '../../src/server/orchestration/run-session-plane1-verify.ts'
 import {
   applyEnv,
   DEFAULT_ON_RECALL_PROFILE,
@@ -197,7 +200,7 @@ test('C17 default-ON engine flow: pre-swarm $0 matrix sweep handoff + SwarmCoord
         },
       },
     ]
-    // The shared Plane-1 pre-swarm stage (`RunSession`) runs Autorize replay + confirm before the swarm launches.
+    // The shared Plane-1 pre-swarm stage (`RunSession`) runs Autorize replay + `verifyPlane1Anomalies` before the swarm launches.
     const vault = new CapturedWireVault()
     const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
     const azTransport: AutorizeReplayTransport = async req => {
@@ -253,41 +256,53 @@ test('C17 default-ON engine flow: pre-swarm $0 matrix sweep handoff + SwarmCoord
         routeTemplate: '/membership',
       },
     ]
-    const entityFactory = getRunCanaryRegistry('run_sim_c17_default_on_engine').createFactory({
-      ledger,
-      allowedOrigins: [ORIGIN],
-      transport: async req => {
-        const res = await transport({ ...req, principalId: req.principalId })
-        return {
-          status: res.status,
-          exchangeId: res.exchangeId,
-          ...(res.headers ? { headers: res.headers } : {}),
-          ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}),
-        }
-      },
-    })
+    const capture = new Plane1ExchangeCapture()
+    const capTransport = capture.wrap(azTransport)
     const replay = await executeAutorizeReplay({
       vault,
       personaLedger: ledger,
       principals: PRINCIPALS,
       personas: new Map(),
       allowedOrigins: [ORIGIN],
-      transport: azTransport,
+      transport: capTransport,
     })
-    const confirm = await confirmAutorizeAnomalies({
+    const plane1Personas = new Map<string, ResolvedPersona>(
+      PRINCIPALS.filter(p => p.id !== 'anon').map(p => [
+        p.id,
+        {
+          id: p.id,
+          handle: p.id,
+          roleLabel: `${p.id} (${p.tenantId} ${p.role})`,
+          tenantRef: p.tenantId,
+          privilege: p.role,
+          originAllowlist: [ORIGIN],
+        } as unknown as ResolvedPersona,
+      ]),
+    )
+    const confirm = await verifyPlane1Anomalies({
       anomalies: replay.anomalies,
-      vault,
-      principals: PRINCIPALS,
-      transport: azTransport,
-      entityFactory,
+      capture,
+      transport: capTransport,
+      personas: plane1Personas,
       hostRolePremises,
-      canaryRunId: 'run_sim_c17_default_on_engine',
-      onConfirmed: outcome => {
-        const findingId = `mxs_persisted_${matrixConfirmed.length + 1}`
+      signal: new AbortController().signal,
+      shouldStop: () => null,
+      // Test persistence sink: attribute the receipt to the kernel-bound operation (`METHOD /path`).
+      persist: async (out, _steps, vulnClass) => {
+        const [method = '', path = ''] = (out.operationKey ?? '').split(' ')
+        return {
+          findingId: `mxs_persisted_${matrixConfirmed.length + 1}`,
+          origin: ORIGIN,
+          method,
+          path,
+          vulnClass,
+        }
+      },
+      onConfirmed: (outcome, findingId) => {
         matrixConfirmed.push(`${findingId}:${outcome.method} ${outcome.path}`)
-        return { findingId, created: true }
       },
     })
+    capture.dispose()
     const reqsByBranch = new Map<string, Option7TurnRequest[]>()
     const verifyOuts: Array<Record<string, unknown>> = []
     const result = await runOption7V9Engine({

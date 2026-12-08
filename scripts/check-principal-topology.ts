@@ -30,12 +30,10 @@ export const TOPOLOGY_MODULE = 'src/server/engine/principal-topology.ts'
 export const GUARDED_FILES: readonly string[] = Object.freeze([
   TOPOLOGY_MODULE,
   'src/server/engine/autorize-replay.ts',
-  'src/server/engine/autorize-confirm.ts',
 ])
 /** Files that must consume the graph (R5) and the call names that count as wiring. */
 const WIRING_REQUIRED: Readonly<Record<string, readonly string[]>> = Object.freeze({
   'src/server/engine/autorize-replay.ts': ['resolveMatrixSweepActors', 'buildPrincipalTopologyGraph', 'buildMatrixSweepTopology'],
-  'src/server/engine/autorize-confirm.ts': ['resolveMatrixSweepActors', 'buildMatrixSweepTopology', 'buildPrincipalTopologyGraph'],
 })
 const FIXTURE_ALLOWANCE = 'SYNTHETIC_FALLBACK_PERSONAS'
 const TENANT_LABEL_RE = /^(?:org|organization|tenant|team|workspace|company|account)[-_ ]?(?:[a-z]|\d{1,2})$/i

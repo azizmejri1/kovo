@@ -49,6 +49,7 @@ import {
   type V9LiveMetrics,
   type V9TerminationReason,
 } from './live-bootstrap.ts'
+import type { LiveRoleDenialLedger } from './live-role-denial-ledger.ts'
 import { assertV9BrokerAdmissible } from './live-seam-helpers.ts'
 import { harvestSeedRedirectIds } from './matrix-sweep-protocol-slots.ts'
 import {
@@ -113,6 +114,8 @@ export interface V9EgressCtx {
   readonly hostMintLedger?: HostCanaryMintRecord[]
   readonly credentialProvenance?: CredentialProvenanceStore | null
   readonly nonProbeArms?: Map<string, NonProbeArm>
+  /** Same-tenant live role-denial evidence store: fed every exchange (anonymous ones never pair). */
+  readonly liveRoleDenialLedger?: LiveRoleDenialLedger
 }
 
 const MUTATION_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -450,6 +453,19 @@ function recordV9Exchange(
     durationMs: res.durationMs,
     startedAt: clock.startedAt,
     endedAt: clock.endedAt,
+  })
+  e.liveRoleDenialLedger?.recordExchange({
+    exchangeId: saved.id,
+    origin: res.origin,
+    method: res.method,
+    pathAndQuery: sent.pathAndQuery,
+    status: res.status,
+    credKey: actorPersona,
+    tenant: pRec?.tenantRef ?? null,
+    requestHeaders: sent.headers ?? {},
+    requestBody: req.body ?? null,
+    responseHeaders: traceHeaders,
+    responseBody: traceBody,
   })
   if (res.status >= 200 && res.status < 400) {
     const ownerPersona = res.personaHandle ?? req.principalId ?? 'anon',

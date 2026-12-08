@@ -38,8 +38,15 @@ import {
   sameConcretePathAndQuery, TENANCY_MUT_CANARY_RE as TENANCY_CANARY_RE, walkJsonBfs, type BaselineOwnScopeOf,
 } from './live-tenancy-baseline-helpers.ts'
 import { hasSecondaryFkWriteSignal, resolveSecondaryFkWritePlan } from './live-tenancy-secondary-fk-plan.ts'
+import {
+  DYNAMIC_PREMISE_EVALUATED_COUNTER, mergeDynamicWitnessExchanges, personaCredentialFingerprint,
+  resolveLiveDynamicRolePremise, type DynamicPremiseEvalHook, type LiveDynamicDenialWitness,
+} from './live-dynamic-role-premises.ts'
 
-export { buildMinimalTenancyReplaySpec, registerBaselineIdsFromExchange, type HostCanaryMintRecord, type IntraTenantRolePremise }
+export {
+  buildMinimalTenancyReplaySpec, DYNAMIC_PREMISE_EVALUATED_COUNTER, registerBaselineIdsFromExchange,
+  type DynamicPremiseEvalHook, type HostCanaryMintRecord, type IntraTenantRolePremise, type LiveDynamicDenialWitness,
+}
 export { buildHostRolePremisesFromPolicy, DEFAULT_EFFECT_FIELD, type PolicyRolePremiseInput } from './role-premise-projection.ts'
 export type LiveTenancyOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'; export type LiveTenancyVerifyMode = TenancyCanaryMode
 export interface VerifyChainOracleHints {
@@ -64,6 +71,9 @@ export interface LiveTenancyVerifierInput {
   readonly scopedMintLedger?: readonly HostCanaryMintRecord[]
   /** Optional host-verified intra-tenant role premises (never from LLM args); `attestedPremiseOnly` disables role-defining inference. */
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly attestedPremiseOnly?: boolean
+  /** Plain-data same-tenant denial witnesses (`LiveRoleDenialLedger`) for Tier-1/Tier-2 dynamic RBAC premises. */
+  readonly liveDenialWitnesses?: readonly LiveDynamicDenialWitness[]
+  readonly onDynamicPremiseEvaluated?: DynamicPremiseEvalHook
   readonly onRbacKernel?: (i: IntraTenantRbacInput, v: IntraTenantRbacVerdict) => void // diagnostic KIS tap; never alters a verdict
   readonly onTenancyCanaryEvaluated?: (i: TenancyCanaryInput, v: TenancyCanaryVerdict) => void // KIS tap: confirmed AND rejected
   /** R3 sink: a secondary-FK body / readback walk hit `SECONDARY_FK_SCAN_BUDGETS` (structured counter, never silent). */
@@ -80,6 +90,7 @@ export interface LiveTenancyVerificationOutcome {
 interface HostPersonaIdentity {
   readonly handle: string; readonly tenant: string | null; readonly role: string | null
   readonly roleRank: number; readonly canaryMarkers: readonly string[]; readonly email: string
+  readonly credentialFingerprint: string
 }
 const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({
   guest: 0, readonly: 0, viewer: 0, member: 1, user: 1, editor: 2, manager: 2, billing: 2, admin: 3, owner: 4, superadmin: 5,
@@ -128,7 +139,10 @@ function buildPersonaDirectory(personas: ReadonlyMap<string, ResolvedPersona>): 
     const tenant = isNamedTenant(rawTenant) ? rawTenant : null
     const { role, roleRank } = inferHostRole(p)
     const canaryMarkers = (p.canaryMarkers ?? []).map(c => c.trim()).filter(c => c.length > 0)
-    const entry: HostPersonaIdentity = { handle: p.handle, tenant, role, roleRank, canaryMarkers, email: norm(p.loginConfig?.email) }
+    const entry: HostPersonaIdentity = {
+      handle: p.handle, tenant, role, roleRank, canaryMarkers, email: norm(p.loginConfig?.email),
+      credentialFingerprint: personaCredentialFingerprint(p),
+    }
     map.set(norm(key), entry).set(norm(p.handle), entry)
   }
   return map
@@ -190,6 +204,7 @@ function toKernelExchange(
     ...(typeof ex.responseBody === 'string' ? { responseBody: ex.responseBody } : {}),
     ...structuredResponseField(ex, onRsc),
     actorPersona: ident ? ident.handle : null, actorTenant: ident ? ident.tenant : null, actorRole: ident ? ident.role : null,
+    ...(ident ? { credentialFingerprint: ident.credentialFingerprint } : {}),
   }
 }
 
@@ -573,8 +588,10 @@ function inferHostRoleDefiningPremise(params: {
 }
 
 function evaluateLiveIntraTenantRbac(
-  input: LiveTenancyVerifierInput, allExchanges: readonly IntraTenantRbacExchange[], dir: ReadonlyMap<string, HostPersonaIdentity>, probe: IntraTenantRbacExchange,
+  input: LiveTenancyVerifierInput, initialExchanges: readonly IntraTenantRbacExchange[],
+  dir: ReadonlyMap<string, HostPersonaIdentity>, initialProbe: IntraTenantRbacExchange,
 ): LiveTenancyVerificationOutcome {
+  let allExchanges = initialExchanges, probe = initialProbe
   const probeDec = decodeEx(probe), tenant = norm(probe.actorTenant), probeRank = ROLE_RANK[norm(probe.actorRole)] ?? -1
   // Collect host-minted markers (never LLM-invented strings) for mutating readback attribution.
   const hostMarkers = new Set([...(input.hostMintLedger ?? []).map(m => m.canary), ...[...dir.values()].flatMap(i => i.canaryMarkers)]
@@ -583,7 +600,19 @@ function evaluateLiveIntraTenantRbac(
   // Resolve premise / requiredRole BEFORE selecting privilegedControl so rank + multiplexed body equality match the kernel.
   const actorEmail = dir.get(norm(probe.actorPersona))?.email ?? ''
   const bindSubjects = (p: IntraTenantRolePremise) => bindSiblingSubjects(p, probe, probeDec.req, allExchanges, actorEmail)
-  const rawExplicitPremise = matchHostRolePremise(input.hostRolePremises, probeDec.req, probeRank, bindSubjects)
+  let rawExplicitPremise = matchHostRolePremise(input.hostRolePremises, probeDec.req, probeRank, bindSubjects)
+  if (!rawExplicitPremise && input.liveDenialWitnesses?.length) {
+    const dyn = resolveLiveDynamicRolePremise({
+      probe, probeReq: probeDec.req, allExchanges, witnesses: input.liveDenialWitnesses,
+      roleOf: p => dir.get(norm(p)), probeRank, tenant,
+    })
+    if (dyn) {
+      const merged = mergeDynamicWitnessExchanges(input.recordedExchanges, dyn.injectedExchanges)
+      allExchanges = merged.map((ex, idx) => toKernelExchange(ex, idx + 1, dir, input.onRscFlightTruncated))
+      probe = allExchanges.find(ex => ex.exchangeId === initialProbe.exchangeId) ?? probe
+      rawExplicitPremise = dyn.premise
+    }
+  }
   const requiredRoleNorm = norm(rawExplicitPremise?.requiredRole)
   const requiredRoleRank = requiredRoleNorm && Object.hasOwn(ROLE_RANK, requiredRoleNorm) ? ROLE_RANK[requiredRoleNorm]! : -1
   // Kernel parity (`rbac-priv-control-parity.ts`): same concrete target by the kernel's own identity, byte-identical non-REST body.
@@ -603,11 +632,16 @@ function evaluateLiveIntraTenantRbac(
     if (probeDec.req.isReadOperation) return { beforeRead: undefined, afterRead: undefined, unlock: null }
     const isReadOk = (ex: IntraTenantRbacExchange) => norm(ex.actorTenant) === tenant && (ex.seq ?? 0) > minSeq && (ex.seq ?? 0) < (probe.seq ?? 0) && decodeEx(ex).req.isReadOperation && decodeEx(ex).outcome === 'ok'
     const readsBefore = allExchanges.filter(isReadOk)
+    const ownerSibCol = rawExplicitPremise?.kind === 'dynamic_sibling_denial'
+      && rawExplicitPremise.scope === 'collection_read_gate' && rawExplicitPremise.probeEffectRank !== 2
+      ? allExchanges.find(ex => ex.exchangeId === rawExplicitPremise.ownerSibId) : undefined
+    const sameCol = (x: IntraTenantRbacExchange) => Number(ownerSibCol ? sameConcretePathAndQuery(x, ownerSibCol) : false)
+    const orderedReadsBefore = ownerSibCol ? [...readsBefore].reverse().sort((a, b) => sameCol(b) - sameCol(a)) : [...readsBefore].reverse()
     const readsAfter = allExchanges.filter(ex => norm(ex.actorTenant) === tenant && (ex.seq ?? 0) > (probe.seq ?? 0) && decodeEx(ex).req.isReadOperation)
     const patchBefore = allExchanges.filter(ex => norm(ex.actorTenant) === tenant && ex.actorPersona !== null && (ex.seq ?? 0) > minSeq && (ex.seq ?? 0) < (probe.seq ?? 0) && isBenignFieldOnlyPatchExchange(ex) && decodeEx(ex).outcome === 'ok')
     const patchAfter = allExchanges.filter(ex => norm(ex.actorTenant) === tenant && ex.actorPersona !== null && (ex.seq ?? 0) > (probe.seq ?? 0) && isBenignFieldOnlyPatchExchange(ex) && decodeEx(ex).outcome === 'ok')
     let beforeRead: IntraTenantRbacExchange | undefined, afterRead: IntraTenantRbacExchange | undefined
-    for (const b of [...readsBefore].reverse()) {
+    for (const b of orderedReadsBefore) {
       const sameActor = (a: IntraTenantRbacExchange) => norm(a.actorPersona) === norm(b.actorPersona)
       const matchingAfter = (readbackMarker ? readsAfter.find(a => sameConcretePathAndQuery(b, a) && exchangeTextHas(a, readbackMarker, 'res')) : undefined)
         ?? readsAfter.find(a => sameConcretePathAndQuery(b, a) && sameActor(a))
@@ -651,7 +685,10 @@ function evaluateLiveIntraTenantRbac(
     ?? (inferredRequiredRole && !input.attestedPremiseOnly
       ? inferHostRoleDefiningPremise({ probe, probeReq: probeDec.req, requiredRole: inferredRequiredRole, readbackField: rawMarkerField })
       : null)
-  const isDeleteEffect = premise?.kind === 'role_defining_mutation' && (premise.effectKind === 'org_delete' || premise.effectKind === 'owner_invite_or_remove')
+  const isDeleteEffect =
+    (premise?.kind === 'role_defining_mutation' && (premise.effectKind === 'org_delete' || premise.effectKind === 'owner_invite_or_remove'))
+    || (premise?.kind === 'dynamic_sibling_denial' && premise.probeEffectRank === 2)
+    || (premise?.kind === 'server_page_gate' && (premise.probeEffectRank === 2 || probe.method === 'DELETE'))
   // A joined `members[].role` in the readback is the role field only when the probe mutates a role or the premise is
   // role-defining; otherwise (e.g. a `team.update` rename) the readback keeps the marker / default field.
   const probeMutatesRole = responseHasRoleField(probe.requestBody) || responseHasRoleField(probeDec.req.args)
@@ -673,10 +710,17 @@ function evaluateLiveIntraTenantRbac(
     ...(readbackMarker ? { readbackMarker } : {}), ...(readbackField ? { readbackField } : {}),
   }
   const verdict = createKernel().evaluateIntraTenantRbac(kernelInput); input.onRbacKernel?.(kernelInput, verdict)
-  // Host parity diagnosis: only marker-differing non-REST controls existed, so the kernel's missing control is that conflict.
+  const isDyn = premise?.kind === 'server_page_gate' || premise?.kind === 'dynamic_sibling_denial'
+  if (isDyn) {
+    input.onDynamicPremiseEvaluated?.(DYNAMIC_PREMISE_EVALUATED_COUNTER, {
+      kind: premise.kind, confirmed: verdict.confirmed, rejectedBy: verdict.rejectedBy,
+    })
+  }
   const markerConflict = parity.markerConflict && verdict.rejectedBy === 'missing_privileged_control'
+  const dynIds = premise?.kind === 'server_page_gate' ? [premise.ownerPageId, premise.memberDeniedPageId, premise.memberAliveId]
+    : premise?.kind === 'dynamic_sibling_denial' ? [premise.ownerSibId, premise.memberSibId, premise.memberAliveId] : []
   const citedIds = [
-    verdict.evidence.anonControlId ?? '', privilegedControl?.exchangeId ?? '',
+    ...dynIds, verdict.evidence.anonControlId ?? '', privilegedControl?.exchangeId ?? '',
     ...(useUnlock && unlock ? [unlock.before.exchangeId, probe.exchangeId, unlock.after.exchangeId] : [beforeRead?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? '']),
   ].filter(Boolean)
   const receiptRow = verdict.confirmed ? buildReceiptRow({
@@ -689,8 +733,13 @@ function evaluateLiveIntraTenantRbac(
     rejectedBy: markerConflict ? PRIV_CONTROL_MARKER_CONFLICT : verdict.rejectedBy,
     reason: markerConflict ? privControlMarkerConflictReason() : verdict.reason,
     operationKey: verdict.operationKey, exchangeIds: citedIds, ...(receiptRow ? { receiptRow } : {}),
-    evidence: { oracleId: 'intra_tenant_rbac_bfla', kernelConfirmed: verdict.confirmed, ...pickTruthy(verdict.evidence, {
-      tenant: 'tenant', actorRole: 'actorRole', requiredRole: 'requiredRole', premiseKind: 'premiseKind', controlExchangeId: 'anonControlId' }) },
+    evidence: {
+      oracleId: 'intra_tenant_rbac_bfla', kernelConfirmed: verdict.confirmed,
+      ...(isDyn ? { dynamicPremiseEvaluated: true } : {}),
+      ...pickTruthy(verdict.evidence, {
+        tenant: 'tenant', actorRole: 'actorRole', requiredRole: 'requiredRole', premiseKind: 'premiseKind', controlExchangeId: 'anonControlId',
+      }),
+    },
   }
 }
 /** Evaluate a live host-brokered exchange transcript against `evaluateTenancyCanary` or `evaluateIntraTenantRbac`. */

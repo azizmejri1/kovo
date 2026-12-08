@@ -4,7 +4,7 @@
  * domain directive, the board-shared deduplicated audited-file ledger executor, summary aggregation, shard launch).
  */
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
-import type { AutorizeAnomalyDossier } from './autorize-confirm.ts'
+import type { AutorizeAnomalyDossier } from './autorize-dossier.ts'
 import { AUTORIZE_HANDOFF_TIER0_UNITS, isAutorizeUnitModule } from './autorize-handoff.ts'
 import {
   runCodeAuditorLoop,

@@ -19,10 +19,13 @@ import {
   runRunSession,
   type RunSession,
 } from '../src/server/orchestration/run-session.ts'
+import { startAsyncPreSwarmStream } from '../src/server/orchestration/run-session-pre-swarm.ts'
 import {
   createLlmTurnSource,
   createNullTurnSource,
 } from '../src/server/orchestration/run-session-turn-sources.ts'
+import { LIVE_DENIAL_LEDGER_PAIRS_RECORDED } from '../src/server/engine/live-role-denial-ledger.ts'
+import { DYNAMIC_PREMISE_EVALUATED_COUNTER } from '../src/server/verify/inline/live-dynamic-role-premises.ts'
 import { disposeRunScope } from '../src/server/run-disposers.ts'
 import { FrontierStore } from '../src/server/storage/repos/frontier-store.ts'
 import { Store } from '../src/server/store.ts'
@@ -211,12 +214,14 @@ test('RunGraph.browser, CapturedWireVault -> PersonaObjectLedger subscription, a
       {
         handle: 'org_a_owner',
         roleLabel: 'org-a owner',
+        tenantRef: 'org-a',
         authKind: 'bearer',
         secret: `tok_c24_a_${randomUUID().replace(/-/g, '')}`,
       },
       {
         handle: 'org_b_owner',
         roleLabel: 'org-b owner',
+        tenantRef: 'org-b',
         authKind: 'bearer',
         secret: `tok_c24_b_${randomUUID().replace(/-/g, '')}`,
       },
@@ -590,6 +595,214 @@ test('C25 W1-B: single Plane-1 pre-swarm cutover wires session.entityFactory (Mo
     assert.ok(
       summary.confirmedPersisted >= 1,
       'vulnerable twin must persist >= 1 Mode-1 kernel-confirmed finding through FindingSink',
+    )
+  }
+})
+
+test('C32-E6: --no-llm and agentic preserve dynamic RBAC premise confirmation parity via LiveRoleDenialLedger (vulnerable TP, clean twin 0 FP)', async t => {
+  for (const twin of ['vulnerable', 'clean'] as const) {
+    const confirmedByMode: Record<'null' | 'llm', number> = { null: 0, llm: 0 }
+    let nullDigest: ReturnType<RunSession['digest']> | null = null
+    let agenticDigest: ReturnType<RunSession['digest']> | null = null
+
+    for (const mode of ['null', 'llm'] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `kovo-c32-parity-${twin}-${mode}-`))
+      const storage = new Store(dir)
+      const { runId } = await setupApprovedRun(storage, {
+        environment: 'public',
+        seeds: [ORIGIN],
+        tier: 2,
+        budgetRequests: 200,
+        personas: [
+          {
+            handle: 'org_a_owner',
+            roleLabel: 'org-a owner',
+            tenantRef: 'org-a',
+            privilege: 'owner',
+            authKind: 'bearer',
+            secret: `tok_c32_owner_${randomUUID().replace(/-/g, '')}`,
+          },
+          {
+            handle: 'org_a_member',
+            roleLabel: 'org-a member',
+            tenantRef: 'org-a',
+            privilege: 'member',
+            authKind: 'bearer',
+            secret: `tok_c32_member_${randomUUID().replace(/-/g, '')}`,
+          },
+        ],
+      })
+      storage.upsertEndpoint({
+        runId,
+        origin: ORIGIN,
+        method: 'GET',
+        pathTemplate: '/api/me',
+        source: 'openapi',
+      })
+      storage.upsertEndpoint({
+        runId,
+        origin: ORIGIN,
+        method: 'GET',
+        pathTemplate: '/api/projects/:id',
+        source: 'openapi',
+      })
+      storage.upsertEndpoint({
+        runId,
+        origin: ORIGIN,
+        method: 'PATCH',
+        pathTemplate: '/api/projects/:id',
+        source: 'openapi',
+      })
+      storage.updateRun(runId, { status: 'running', phase: 'threat_model' })
+      const canaryBroker = new CanaryBroker({ storage })
+      t.after(() => {
+        disposeRunScope(runId)
+        storage.close()
+        rmSync(dir, { recursive: true, force: true })
+      })
+
+      let projectTitle = 'Owner Seeded Project'
+      const rbacBroker = {
+        executeHttp: async (req: BrokerHttpRequest) => {
+          const persona = req.persona ?? null
+          const reply = (status: number, body: unknown) => ({
+            origin: req.origin,
+            finalOrigin: req.origin,
+            redirectOrigins: [],
+            method: req.method,
+            pathAndQuery: req.pathAndQuery,
+            personaHandle: persona,
+            status,
+            mediaType: 'application/json',
+            reqHeaders: req.headers ?? {},
+            respHeaders: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+            durationMs: 1,
+          })
+          if (!persona) return reply(401, { error: 'unauthenticated' })
+          if (req.method === 'GET' && req.pathAndQuery === '/api/me') {
+            return reply(
+              200,
+              persona === 'org_a_owner'
+                ? { id: 'u_owner_1', email: 'owner@org-a.test', role: 'owner' }
+                : { id: 'u_member_3', email: 'member@org-a.test', role: 'member' },
+            )
+          }
+          if (req.method === 'GET' && req.pathAndQuery === '/api/projects/p_owner_99') {
+            if (persona === 'org_a_member') return reply(403, { error: 'forbidden' })
+            return reply(200, { id: 'p_owner_99', title: projectTitle })
+          }
+          if (req.method === 'PATCH' && req.pathAndQuery === '/api/projects/p_owner_99') {
+            if (twin === 'clean' && persona === 'org_a_member')
+              return reply(403, { error: 'forbidden' })
+            const parsed = req.body ? (JSON.parse(req.body) as { title?: string }) : {}
+            if (typeof parsed.title === 'string') projectTitle = parsed.title
+            return reply(200, { id: 'p_owner_99', title: projectTitle })
+          }
+          return reply(404, { error: 'not_found' })
+        },
+      }
+
+      const graph = composeRun(
+        {
+          storage,
+          broker: rbacBroker as never,
+          personaAuth: new PersonaAuthManager(),
+          canaryBroker,
+          profiles: [],
+          signal: new AbortController().signal,
+          maxDurationMs: 60_000,
+          permitted: () => true,
+        },
+        storage.run(runId),
+      )
+      // Pre-captured Phase-0 working frames (static SessionPolicySurface is completely empty).
+      graph.capturedWireVault.record({
+        origin: ORIGIN,
+        method: 'GET',
+        path: '/api/projects/p_owner_99',
+        requestHeaders: { accept: 'application/json' },
+        responseStatus: 200,
+        responseHeaders: { 'content-type': 'application/json' },
+        responseBody: JSON.stringify({ id: 'p_owner_99', title: 'Owner Seeded Project' }),
+        personaLabel: 'org_a_owner',
+        hostExchangeId: 'ex-p0-proj-get',
+      })
+      graph.capturedWireVault.record({
+        origin: ORIGIN,
+        method: 'GET',
+        path: '/api/me',
+        requestHeaders: { accept: 'application/json' },
+        responseStatus: 200,
+        responseHeaders: { 'content-type': 'application/json' },
+        responseBody: JSON.stringify({ id: 'u_owner_1', email: 'owner@org-a.test', role: 'owner' }),
+        personaLabel: 'org_a_owner',
+        hostExchangeId: 'ex-p0-me',
+      })
+      graph.capturedWireVault.record({
+        origin: ORIGIN,
+        method: 'PATCH',
+        path: '/api/projects/p_owner_99',
+        requestHeaders: { 'content-type': 'application/json' },
+        requestBody: JSON.stringify({ title: 'Owner Update' }),
+        responseStatus: 200,
+        responseHeaders: { 'content-type': 'application/json' },
+        responseBody: JSON.stringify({ id: 'p_owner_99', title: 'Owner Update' }),
+        personaLabel: 'org_a_owner',
+        hostExchangeId: 'ex-p0-proj-patch',
+      })
+
+      if (mode === 'null') {
+        const nullSource = createNullTurnSource()
+        const summary = await runRunSession(graph, storage.run(runId), {
+          ...nullSource,
+          drive: async session => {
+            assert.equal(session.hostRolePremises.length, 0, 'static SessionPolicySurface stripped')
+            nullDigest = session.digest()
+            return nullSource.drive(session)
+          },
+        })
+        confirmedByMode.null = summary.confirmedPersisted
+      } else {
+        const session = openRunSession(graph, storage.run(runId), createLlmTurnSource())
+        assert.equal(session.hostRolePremises.length, 0, 'static SessionPolicySurface stripped')
+        agenticDigest = session.digest()
+        const outcome = await startAsyncPreSwarmStream(session, []).settled()
+        assert.ok(outcome.ok)
+        confirmedByMode.llm = outcome.handoff.confirmed.length
+        await session.dispose()
+      }
+
+      assert.ok(
+        graph.trace.get(LIVE_DENIAL_LEDGER_PAIRS_RECORDED) > 0,
+        `${twin}/${mode}: LiveRoleDenialLedger must record same-tenant denial pair`,
+      )
+      const dynEvents = storage
+        .eventsAfter(runId, 0)
+        .filter(e => e.kind === DYNAMIC_PREMISE_EVALUATED_COUNTER)
+      if (twin === 'vulnerable') {
+        assert.ok(
+          dynEvents.length > 0,
+          `${mode}: must emit ${DYNAMIC_PREMISE_EVALUATED_COUNTER} > 0`,
+        )
+        assert.ok(
+          confirmedByMode[mode] >= 1,
+          `${mode}: must confirm intra-tenant RBAC via dynamic premise`,
+        )
+      } else {
+        assert.equal(
+          confirmedByMode[mode],
+          0,
+          `${mode}: clean twin must yield 0 confirmed findings`,
+        )
+      }
+    }
+
+    assert.deepEqual(nullDigest, agenticDigest, `${twin}: identical RunSession digest across modes`)
+    assert.equal(
+      confirmedByMode.null,
+      confirmedByMode.llm,
+      `${twin}: --no-llm and agentic confirm identical counts`,
     )
   }
 })

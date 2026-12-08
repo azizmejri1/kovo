@@ -14,8 +14,6 @@ import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
-import { rebindFrameEntityId } from '../src/server/engine/autorize-confirm-helpers.ts'
-import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
 import {
   BidirectionalSlotCodec,
   decodeWireEnvelope,
@@ -548,93 +546,6 @@ test('7: fail-closed on unknown or immutable slots (file upload part, Flight $AC
     () => patchWireSlot(fTree, 'body.1_$ACTION_ID_abc', 'tampered'),
     /non-patchable|unknown/i,
   )
-})
-
-test('8: autorize-confirm-helpers integration — rebindFrameEntityId across all non-JSON wire formats', () => {
-  const vault = new CapturedWireVault()
-  const makeFrame = (
-    path: string,
-    headers: Record<string, string>,
-    body: string,
-    entityId: string,
-  ) => {
-    const f = vault.record({
-      origin: 'https://codec.test',
-      method: 'POST',
-      path,
-      requestHeaders: headers,
-      requestBody: body,
-      responseStatus: 200,
-      responseHeaders: { 'content-type': 'application/json' },
-      responseBody: JSON.stringify({ id: entityId }),
-      personaLabel: 'org_a_owner',
-    })
-    assert.ok(f)
-    return f
-  }
-
-  // 8a: application/x-www-form-urlencoded (non-secret fields preserved; secret keys like `csrf` are redacted by vault)
-  const formHeaders = { 'content-type': 'application/x-www-form-urlencoded' }
-  const formBody = 'tab=overview&projectId=proj_a_1001&title=Hello+World'
-  const formFrame = makeFrame('/api/projects', formHeaders, formBody, 'proj_a_1001')
-  const formSub = rebindFrameEntityId(formFrame, formHeaders, 'proj_b_9999')
-  assert.ok(formSub)
-  assert.equal(formSub.body, 'tab=overview&projectId=proj_b_9999&title=Hello+World')
-
-  // 8b: multipart/form-data (boundary & file part preserved)
-  const b = '----FormBound555'
-  const mpHeaders = { 'content-type': `multipart/form-data; boundary=${b}` }
-  const mpBody = `--${b}\r\nContent-Disposition: form-data; name="documentId"\r\n\r\ndoc_a_1001\r\n--${b}\r\nContent-Disposition: form-data; name="attachment"; filename="f.bin"\r\nContent-Type: application/octet-stream\r\n\r\nRAW_BIN\r\n--${b}--\r\n`
-  const mpFrame = makeFrame('/api/docs/attach', mpHeaders, mpBody, 'doc_a_1001')
-  const mpSub = rebindFrameEntityId(mpFrame, mpHeaders, 'doc_b_9999')
-  assert.ok(mpSub)
-  assert.ok(
-    mpSub.body!.includes(
-      `--${b}\r\nContent-Disposition: form-data; name="documentId"\r\n\r\ndoc_b_9999\r\n`,
-    ),
-  )
-  assert.ok(mpSub.body!.includes('RAW_BIN'))
-  assert.ok(mpSub.body!.endsWith(`--${b}--\r\n`))
-
-  // 8c: GraphQL Raw (`application/graphql`)
-  const gqlRawHeaders = { 'content-type': 'application/graphql' }
-  const gqlRawBody = 'query { document(id: "doc_a_1001") { id title } }'
-  const gqlFrame = makeFrame('/graphql', gqlRawHeaders, gqlRawBody, 'doc_a_1001')
-  const gqlRawSub = rebindFrameEntityId(gqlFrame, gqlRawHeaders, 'doc_b_9999')
-  assert.ok(gqlRawSub)
-  assert.equal(gqlRawSub.body, 'query { document(id: "doc_b_9999") { id title } }')
-
-  // 8d: Next.js Flight Multipart (patches `1_projectId` and never touches `$ACTION_ID` or `$K1`)
-  const nb = '----NextBound888'
-  const actionId = 'b'.repeat(40)
-  const naHeaders = {
-    'Next-Action': actionId,
-    Accept: 'text/x-component',
-    'Content-Type': `multipart/form-data; boundary=${nb}`,
-  }
-  const naBody = [
-    `--${nb}`,
-    `Content-Disposition: form-data; name="1_$ACTION_ID_${actionId}"`,
-    '',
-    '',
-    `--${nb}`,
-    'Content-Disposition: form-data; name="1_projectId"',
-    '',
-    'proj_a_1001',
-    `--${nb}`,
-    'Content-Disposition: form-data; name="0"',
-    '',
-    '["$K1"]',
-    `--${nb}--`,
-    '',
-  ].join('\r\n')
-  const naFrame = makeFrame('/projects', naHeaders, naBody, 'proj_a_1001')
-  const naSub = rebindFrameEntityId(naFrame, naHeaders, 'proj_b_9999')
-  assert.ok(naSub)
-  assert.ok(naSub.body!.includes('proj_b_9999'))
-  assert.ok(naSub.body!.includes(`name="1_$ACTION_ID_${actionId}"`))
-  assert.ok(naSub.body!.includes('["$K1"]'))
-  assert.ok(naSub.body!.endsWith(`--${nb}--\r\n`))
 })
 
 test('9: non-kernel isolation — slot-codec.ts is absent from kernel manifest and never imported by src/server/kernel/*', () => {

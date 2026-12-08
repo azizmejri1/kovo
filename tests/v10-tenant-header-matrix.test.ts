@@ -8,10 +8,10 @@
  *      with adjacent route hints and skip-dir enforcement.
  *   3. `planTenantHeaderSwapSlots` + `buildMatrixSweepPlan` wiring: skips equal values
  *      (`victimVal === attackerVal`), honors the scaled slot budget and remaining `maxSlots` bounds.
- *   4. Loopback E2E (`executeMatrixSweep` + untouched `confirmMatrixSweepAnomalies` -> `tenancy_canary`):
- *      - Vulnerable twin (trusts `x-team-id` without membership check) confirms `>= 1` finding.
- *      - Clean twin (`403` on mismatched `x-team-id`) produces `0` anomalies & `0` confirmed (`0` FP).
- *      - Header-ignoring clean twin (`200` returning caller's own team) produces `0` anomalies & `0` confirmed (`0` FP).
+ *   4. Loopback E2E (`executeAutorizeReplay` anomaly detection):
+ *      - Vulnerable twin (trusts `x-team-id` without membership check) yields cross-tenant header anomalies.
+ *      - Clean twin (`403` on mismatched `x-team-id`) produces `0` anomalies.
+ *      - Header-ignoring clean twin (`200` returning caller's own team) produces `0` anomalies.
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -21,13 +21,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import { confirmAutorizeAnomalies } from '../src/server/engine/autorize-confirm.ts'
 import {
   executeAutorizeReplay,
   type AutorizeReplayTransport,
 } from '../src/server/engine/autorize-replay.ts'
 import { CapturedWireVault } from '../src/server/engine/captured-wire-vault.ts'
-import { getRunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
 import { extractStaticTenantHeaders } from '../src/server/engine/matrix-sweep-tenant-headers.ts'
 import {
   MAX_TENANT_HEADERS_PER_PERSONA,
@@ -455,7 +453,7 @@ async function seedTwinTraffic(
   return { vault, ledger }
 }
 
-test('4: Loopback E2E — vulnerable x-team-id twin confirms >= 1 via tenancy_canary; clean twins (403 & header-ignoring 200) produce 0 FP', async t => {
+test('4: Loopback E2E — vulnerable x-team-id twin yields cross-tenant header anomalies; clean twins (403 & header-ignoring 200) produce 0 anomalies', async t => {
   const runTwin = async (mode: 'vulnerable' | 'clean_403' | 'clean_ignore') => {
     const twin = await startTenantHeaderTwin(t, mode)
     const transport = makeLoopbackTransport()
@@ -468,21 +466,7 @@ test('4: Loopback E2E — vulnerable x-team-id twin confirms >= 1 via tenancy_ca
       allowedOrigins: [twin.origin],
       transport,
     })
-    const canaryRunId = `run-thdr-${mode}`
-    const entityFactory = getRunCanaryRegistry(canaryRunId).createFactory({
-      ledger,
-      allowedOrigins: [twin.origin],
-      transport: async () => ({ status: 0, exchangeId: '', headers: {}, bodyText: '' }),
-    })
-    const conf = await confirmAutorizeAnomalies({
-      anomalies: replay.anomalies,
-      vault,
-      principals: PRINCIPALS,
-      transport,
-      entityFactory,
-      canaryRunId,
-    })
-    return { twin, replay, conf }
+    return { twin, replay }
   }
 
   // --- Vulnerable twin ---
@@ -511,16 +495,10 @@ test('4: Loopback E2E — vulnerable x-team-id twin confirms >= 1 via tenancy_ca
     vuln.twin.observedTeamHeaders.some(h => h.startsWith('org_a_owner:team_org_a_01:')),
     'victim baseline must send victim team header',
   )
-  assert.ok(
-    vuln.conf.confirmed.length >= 1,
-    `expected >= 1 kernel-confirmed finding on vulnerable twin, got ${vuln.conf.confirmed.length} (rejected: ${vuln.conf.rejectedReasons.join(', ')})`,
-  )
-  assert.equal(vuln.conf.confirmed[0]!.oracleId, 'tenancy_canary')
 
   // --- Clean twin (403 Forbidden on cross-team x-team-id) ---
   const clean403 = await runTwin('clean_403')
   assert.equal(clean403.replay.anomalies.length, 0, 'clean 403 twin must produce 0 anomalies')
-  assert.equal(clean403.conf.confirmed.length, 0, 'clean 403 twin must have 0 confirmed (0 FP)')
 
   // --- Clean twin (ignores x-team-id, returns 200 with caller's own team data) ---
   const cleanIgnore = await runTwin('clean_ignore')
@@ -528,10 +506,5 @@ test('4: Loopback E2E — vulnerable x-team-id twin confirms >= 1 via tenancy_ca
     cleanIgnore.replay.anomalies.length,
     0,
     'header-ignoring clean twin must produce 0 anomalies',
-  )
-  assert.equal(
-    cleanIgnore.conf.confirmed.length,
-    0,
-    'header-ignoring clean twin must have 0 confirmed (0 FP)',
   )
 })

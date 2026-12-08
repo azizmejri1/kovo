@@ -30,7 +30,7 @@ import {
   isAutorizeUnitModule,
   planAutorizeWorkUnits,
 } from '../src/server/engine/autorize-handoff.ts'
-import type { AutorizeAnomalyDossier } from '../src/server/engine/autorize-confirm.ts'
+import type { AutorizeAnomalyDossier } from '../src/server/engine/autorize-dossier.ts'
 import { resolveBurnRatePoolWidth } from '../src/server/engine/swarm-lane-scheduler.ts'
 import {
   advanceTurnLease,
