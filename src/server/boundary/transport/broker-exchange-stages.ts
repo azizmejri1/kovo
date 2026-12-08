@@ -23,7 +23,7 @@ import type { ExchangeCtx } from './spi.ts'
 import { bodyPreviewLimit } from './wire-helpers.ts'
 import { computeCredentialFingerprint } from './origin-budget-breaker.ts'
 import { resolveGrantMaxRps } from './broker-admission-helpers.ts'
-import { observed, parseSetCookies } from './broker-helpers.ts'
+import { observed, parseSetCookies, preferredPinnedAddress } from './broker-helpers.ts'
 import {
   cookieDomainMatches,
   cookiePathMatches,
@@ -464,11 +464,11 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
     },
   ): Promise<PublicAddress> {
     s.hopRouteTemplate = routeScopeForHop(lease.method, s.url.pathname, s.outboundHeaders)
-    const chosenAddress = s.addresses.find(a => a.family === 4) ?? s.addresses[0]
+    const chosenAddress = preferredPinnedAddress(s.addresses)
     const targetClassOverride = this.resolveTargetClassOverride(grant)
     s.hopTargetClass = classifyTargetClass(s.url.origin, {
       allowLocalLab: s.localLab,
-      targetClassOverride,
+      ...(targetClassOverride !== undefined ? { targetClassOverride } : {}),
     })
     const scopeRunKey = this.resolveScopeRunKey(req, grant)
     s.telemetryRunId = scopeRunKey === 'default' ? null : scopeRunKey
@@ -482,7 +482,7 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
         s.localLab,
         scopeRunKey,
         {
-          resolvedIp: chosenAddress?.address,
+          resolvedIp: chosenAddress.address,
           targetClassOverride,
           storage: grant.storage,
           admissionBudgetMs: s.timeoutMs,
@@ -690,7 +690,7 @@ export abstract class BrokerExchangeStagesBase extends BrokerWsBase {
     hops: {
       redirectOrigins: string[]
       redirectPaths: readonly string[]
-      injectedCsrfHeaderName?: string
+      injectedCsrfHeaderName?: string | undefined
     },
   ): BrokerExchangeResult {
     const { response, rawBody, url, personaHandle, outboundHeaders, obs } = s

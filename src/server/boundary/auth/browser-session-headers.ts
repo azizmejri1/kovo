@@ -59,8 +59,8 @@ export function buildObservedHeaderMaps(
  */
 export function mergeRefreshObservedHeaders(params: {
   targetOrigin: string
-  priorObservedHeaders?: HeaderMap
-  priorObservedHeadersByOrigin?: HeadersByOrigin
+  priorObservedHeaders?: HeaderMap | undefined
+  priorObservedHeadersByOrigin?: HeadersByOrigin | undefined
   freshObservedHeaders: HeaderMap
   freshObservedHeadersByOrigin: HeadersByOrigin
   storageJwt: () => string | null

@@ -24,17 +24,17 @@ export function decodeJwtPayload(
   jwt: string,
 ): { exp?: number; iat?: number; sub?: string; sid?: string } | null {
   try {
-    const parts = jwt.split('.')
-    if (parts.length < 2) return null
-    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const [, payloadSegment] = jwt.split('.')
+    if (payloadSegment === undefined) return null
+    const b64 = payloadSegment.replace(/-/g, '+').replace(/_/g, '/')
     const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4))
     const decoded = Buffer.from(b64 + pad, 'base64').toString('utf8')
     const parsed = JSON.parse(decoded) as Record<string, unknown>
     return {
-      exp: typeof parsed.exp === 'number' ? parsed.exp : undefined,
-      iat: typeof parsed.iat === 'number' ? parsed.iat : undefined,
-      sub: typeof parsed.sub === 'string' ? parsed.sub : undefined,
-      sid: typeof parsed.sid === 'string' ? parsed.sid : undefined,
+      ...(typeof parsed.exp === 'number' ? { exp: parsed.exp } : {}),
+      ...(typeof parsed.iat === 'number' ? { iat: parsed.iat } : {}),
+      ...(typeof parsed.sub === 'string' ? { sub: parsed.sub } : {}),
+      ...(typeof parsed.sid === 'string' ? { sid: parsed.sid } : {}),
     }
   } catch {
     return null
@@ -42,10 +42,10 @@ export function decodeJwtPayload(
 }
 
 export function decodeClerkPublishableKey(key: string): string | null {
-  const match = /^pk_(?:live|test)_([A-Za-z0-9+/=_-]+)$/.exec(key.trim())
-  if (!match) return null
+  const encoded = /^pk_(?:live|test)_([A-Za-z0-9+/=_-]+)$/.exec(key.trim())?.[1]
+  if (encoded === undefined) return null
   try {
-    const raw = match[1].replace(/-/g, '+').replace(/_/g, '/')
+    const raw = encoded.replace(/-/g, '+').replace(/_/g, '/')
     const pad = raw.length % 4 === 0 ? '' : '='.repeat(4 - (raw.length % 4))
     const host = Buffer.from(raw + pad, 'base64')
       .toString('utf8')
@@ -115,12 +115,9 @@ export function generateTotp(
   message.writeUInt32BE(Math.floor(counter / 2 ** 32), 0)
   message.writeUInt32BE(counter >>> 0, 4)
   const digest = createHmac('sha1', normalized).update(message).digest()
-  const offset = digest[digest.length - 1] & 0x0f
-  const binary =
-    ((digest[offset] & 0x7f) << 24) |
-    ((digest[offset + 1] & 0xff) << 16) |
-    ((digest[offset + 2] & 0xff) << 8) |
-    (digest[offset + 3] & 0xff)
+  // RFC 4226 dynamic truncation: 31-bit big-endian word at the low-nibble offset of the last byte.
+  const offset = digest.readUInt8(digest.length - 1) & 0x0f
+  const binary = digest.readUInt32BE(offset) & 0x7fffffff
   return String(binary % 10 ** digits).padStart(digits, '0')
 }
 
@@ -179,9 +176,9 @@ export function rejectUnexpectedRedirect(res: Response, label: string): void {
 
 export function decodeJwtPayloadObject(jwt: string): Record<string, unknown> | null {
   try {
-    const parts = jwt.split('.')
-    if (parts.length < 2) return null
-    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const [, payloadSegment] = jwt.split('.')
+    if (payloadSegment === undefined) return null
+    const b64 = payloadSegment.replace(/-/g, '+').replace(/_/g, '/')
     const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4))
     const parsed = JSON.parse(Buffer.from(b64 + pad, 'base64').toString('utf8')) as unknown
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -215,7 +212,7 @@ export function createClerkTokenMinter(
     authHeaderToken?: string
     email: string
     extraSecrets?: readonly string[]
-    tenantId?: string | null
+    tenantId?: string | null | undefined
     persist?: boolean
   },
 ): {

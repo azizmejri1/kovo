@@ -154,18 +154,18 @@ export async function inspectProviderTargetOrigin(
     // kovo-cap: physical:PROVIDER_DISCOVERY_HTML_OOM_GUARD — bytes of the target document scanned for provider config.
     const html = (await res.text()).slice(0, 250_000)
     let clerkFapiOrigin: string | null = null
-    const pkMatch = /\b(pk_(?:live|test)_[A-Za-z0-9+/=_-]{12,})\b/.exec(html)
-    if (pkMatch) {
-      const decoded = decodeClerkPublishableKey(pkMatch[1])
+    const publishableKey = /\b(pk_(?:live|test)_[A-Za-z0-9+/=_-]{12,})\b/.exec(html)?.[1]
+    if (publishableKey !== undefined) {
+      const decoded = decodeClerkPublishableKey(publishableKey)
       // A target document can contain an attacker-controlled publishable key; only a Clerk host
       // bound to an allowlisted host may become the credential destination. Registrable-domain
       // siblings are NOT sufficient on shared suffixes (github.io, vercel.app, ...).
       if (decoded && isClerkCredentialHost(decoded, allowlist)) clerkFapiOrigin = decoded
     }
     if (!clerkFapiOrigin) {
-      const fapiMatch = /https:\/\/(clerk\.[a-z0-9.-]+\.[a-z]{2,})/i.exec(html)
-      if (fapiMatch && isClerkCredentialHost(`https://${fapiMatch[1]}`, allowlist)) {
-        clerkFapiOrigin = `https://${fapiMatch[1].toLowerCase()}`
+      const fapiHost = /https:\/\/(clerk\.[a-z0-9.-]+\.[a-z]{2,})/i.exec(html)?.[1]
+      if (fapiHost !== undefined && isClerkCredentialHost(`https://${fapiHost}`, allowlist)) {
+        clerkFapiOrigin = `https://${fapiHost.toLowerCase()}`
       }
     }
     const hasClerkHeader = Boolean(

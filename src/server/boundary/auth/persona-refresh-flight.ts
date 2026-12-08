@@ -20,7 +20,7 @@ interface PersonaRefreshFlight {
 }
 
 interface PersonaRefreshState {
-  flight?: PersonaRefreshFlight
+  flight?: PersonaRefreshFlight | undefined
   refreshToken?: string
   runs: Set<string>
 }
@@ -64,7 +64,7 @@ export function personaRefreshFlightKey(adapter: string, persona: { id: string; 
 export function runPersonaRefreshFlight<T>(
   key: string,
   task: () => Promise<T>,
-  options: { persist?: boolean; runId?: string } = {},
+  options: { persist?: boolean; runId?: string | undefined } = {},
 ): Promise<T> {
   const persist = options.persist !== false
   const state = stateFor(key, options.runId)

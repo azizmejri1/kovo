@@ -154,17 +154,17 @@ export interface RefreshBrowserSessionOptions {
   /** Navigation timeout in ms (default 20_000). */
   timeoutMs?: number
   /** Previously observed auth headers from capture/prior refresh. */
-  priorObservedHeaders?: Record<string, string>
+  priorObservedHeaders?: Record<string, string> | undefined
   /** Previously observed per-origin auth headers (preserved across refreshes). */
-  priorObservedHeadersByOrigin?: Record<string, Record<string, string>>
+  priorObservedHeadersByOrigin?: Record<string, Record<string, string>> | undefined
   /** Optional path to persist updated BrowserStorageBundle back to disk (mode 0600). */
   persistBundlePath?: string
   /** Vault revocation-epoch check: a revoked persona is a `dead` liveness verdict, never `refreshed`. */
   isRevoked?: () => boolean
-  signal?: AbortSignal
+  signal?: AbortSignal | undefined
   /** Injectable browser launcher / DNS resolver for deterministic testing. */
   launchBrowser?: (opts: BrowserSessionChromiumLaunchOptions) => Promise<PlaywrightBrowserLike>
-  resolveHost?: (hostname: string) => Promise<string[]>
+  resolveHost?: ((hostname: string) => Promise<string[]>) | undefined
 }
 
 export interface RefreshedBrowserSession {

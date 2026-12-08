@@ -474,7 +474,7 @@ function sameNamedSecretList(a: readonly NamedSecret[], b: readonly NamedSecret[
 export class EgressSanitizer {
   private readonly getSecretsFn: () => readonly NamedSecret[]
   private readonly getVaultsFn: () => readonly DerivedCapabilityVault[]
-  private readonly providerKey?: string
+  private readonly providerKey: string | undefined
   private readonly minSecretLength: number
   private readonly minCapabilityLength: number
   private readonly maxSecrets: number

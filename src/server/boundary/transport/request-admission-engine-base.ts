@@ -313,7 +313,7 @@ export abstract class RequestAdmissionEngineBase {
         origin: normalizedOrigin,
         method: 'GET',
         pathAndQuery: effectiveCanonical,
-        redirectHop: options.redirectHop,
+        ...(options.redirectHop !== undefined ? { redirectHop: options.redirectHop } : {}),
         surface: 'broker',
       })
       if (!scopeDecision.allowed) {

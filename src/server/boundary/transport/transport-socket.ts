@@ -184,7 +184,11 @@ export async function socks5Tunnel(
   if (head[1] !== 0x00) throw new Error(`SOCKS5 proxy rejected CONNECT (reply ${head[1]})`)
   const boundAtyp = head[3]
   const boundLen =
-    boundAtyp === 0x01 ? 4 : boundAtyp === 0x04 ? 16 : (await reader.readExactly(1, signal))[0]
+    boundAtyp === 0x01
+      ? 4
+      : boundAtyp === 0x04
+        ? 16
+        : (await reader.readExactly(1, signal)).readUInt8(0)
   await reader.readExactly(boundLen + 2, signal)
   const buffered = reader.takeBuffered()
   if (buffered.length > 0) socket.unshift(buffered)

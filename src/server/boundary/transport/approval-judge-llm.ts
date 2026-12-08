@@ -39,7 +39,7 @@ export type SafetyJudgeResponse = z.infer<typeof safetyJudgeResponseSchema>
 function extractJsonObject(raw: string): unknown {
   const trimmed = raw.trim()
   const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed)
-  const candidate = fenced ? fenced[1].trim() : trimmed
+  const candidate = fenced?.[1]?.trim() ?? trimmed
   const start = candidate.indexOf('{')
   const end = candidate.lastIndexOf('}')
   if (start < 0 || end <= start) {
@@ -65,11 +65,11 @@ export function createSafetyJudgeLlmCall(
         tools: [],
       },
       {
-        runId: options.runId,
-        signal: options.signal,
-        secrets: options.secrets,
-        onUsage: options.onUsage,
-        onTelemetry: options.onTelemetry,
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.secrets !== undefined ? { secrets: options.secrets } : {}),
+        ...(options.onUsage !== undefined ? { onUsage: options.onUsage } : {}),
+        ...(options.onTelemetry !== undefined ? { onTelemetry: options.onTelemetry } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),
       },
     )

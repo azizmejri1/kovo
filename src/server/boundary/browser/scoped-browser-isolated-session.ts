@@ -75,9 +75,17 @@ interface SessionRunState {
   stepConsoleMessages: Array<{ type: 'error' | 'warning'; text: string }>
 }
 
+/** Bounds-checked step lookup: an out-of-range index is a host invariant violation, never a silent skip. */
+function stepAt(steps: readonly ValidatedSessionStep[], idx: number): ValidatedSessionStep {
+  const entry = steps[idx]
+  if (entry === undefined) throw new Error(`Browser session step index ${idx} is out of range.`)
+  return entry
+}
+
 function willResetAt(s: SessionRunState, idx: number): boolean {
   if (idx === 0) return true
-  const cur = s.validatedSteps[idx].step
+  const entry = stepAt(s.validatedSteps, idx)
+  const cur = entry.step
   if (cur.resetContext === true || cur.reusePage === false) return true
   if (
     (cur.role === 'control' && s.activeControlProbeRole === 'probe') ||
@@ -86,7 +94,7 @@ function willResetAt(s: SessionRunState, idx: number): boolean {
   )
     return true
   if ((cur.persona ?? undefined) !== s.lastPersona) return true
-  if (s.validatedSteps[idx].origin !== s.lastOrigin) return true
+  if (entry.origin !== s.lastOrigin) return true
   return false
 }
 
@@ -104,13 +112,12 @@ function stepWantsSinkHook(
 
 /** Look ahead across the contiguous group to check if any step needs the DOM sink hook init script. */
 function groupSinkHookPlan(validatedSteps: readonly ValidatedSessionStep[], i: number) {
-  const { step, origin: stepOrigin, actions } = validatedSteps[i]
+  const { step, origin: stepOrigin, actions } = stepAt(validatedSteps, i)
   let groupNeedsSinkHook = stepWantsSinkHook(step, actions)
   let groupCanaryToken: string | null = step.canaryToken ?? null
   let lookRole: 'control' | 'probe' | null =
     step.role === 'control' ? 'control' : step.role === 'probe' ? 'probe' : null
-  for (let j = i + 1; j < validatedSteps.length; j += 1) {
-    const nxt = validatedSteps[j]
+  for (const nxt of validatedSteps.slice(i + 1)) {
     if (nxt.step.resetContext === true || nxt.step.reusePage === false) break
     if (
       (nxt.step.role === 'control' && lookRole === 'probe') ||
@@ -136,7 +143,7 @@ async function openSessionContext(
   stepSecrets: NamedSecret[],
 ): Promise<void> {
   const { host, grant, tier, allowLocalLab, deadline } = s
-  const { step } = s.validatedSteps[i]
+  const { step } = stepAt(s.validatedSteps, i)
   if (!step.pathAndQuery) {
     throw new BrokerDenied(
       `Browser session step "${step.id}" requires pathAndQuery after context reset.`,
@@ -271,7 +278,7 @@ async function installLateSinkHook(
         if (d && d.set && d.configurable) {
           Object.defineProperty(proto, prop, {
             configurable: true,
-            enumerable: d.enumerable,
+            ...(d.enumerable !== undefined ? { enumerable: d.enumerable } : {}),
             get() {
               return d.get ? d.get.call(this) : ''
             },
@@ -294,7 +301,7 @@ async function installLateSinkHook(
 async function runSessionStep(s: SessionRunState, i: number): Promise<void> {
   const { host, grant, deadline } = s
   s.deadline.throwIfAborted()
-  const entry = s.validatedSteps[i]
+  const entry = stepAt(s.validatedSteps, i)
   const { step, origin: stepOrigin, actions, validatedFetch } = entry
   const stepStarted = Date.now()
   const stepSecrets: NamedSecret[] = [
@@ -439,6 +446,8 @@ export async function runIsolatedSession(
 
   // Pre-validate every step before launching Playwright
   const validatedSteps = validateSessionSteps(steps, grant, host.helpers.hasDestructiveInput)
+  const firstStep = validatedSteps[0]
+  if (firstStep === undefined) return []
 
   const sessionTimeoutMs = Math.max(10_000, Math.min(steps.length * maxBrowserTimeoutMs, 120_000))
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(sessionTimeoutMs)])
@@ -492,7 +501,7 @@ export async function runIsolatedSession(
     currentPathAndQuery: '/',
     lastNavStatus: null,
     // Mutable per-step collectors attached to the active context's route/page listeners
-    activeStep: validatedSteps[0],
+    activeStep: firstStep,
     stepExchanges: [],
     stepExchangeIds: [],
     stepXhrRequests: [],

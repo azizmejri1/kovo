@@ -94,10 +94,10 @@ export abstract class BrokerAdmissionBase extends BrokerCircuitBase {
       headers?: IncomingHttpHeaders
       configuredRps?: number
       /** Present on active probe traffic; error-inducing classes are excluded from breaker trips. */
-      probeClass?: string
+      probeClass?: string | undefined
       runId?: string | null
       targetClass?: TargetClass
-      storage?: SecondOrderStore
+      storage?: SecondOrderStore | undefined
     },
   ) {
     const state = this.health(origin, meta?.configuredRps ?? defaultMaxRpsPerOrigin)
@@ -110,7 +110,9 @@ export abstract class BrokerAdmissionBase extends BrokerCircuitBase {
     const targetClass =
       meta?.targetClass ??
       classifyTargetClass(origin, {
-        targetClassOverride: this.options.targetClassOverride,
+        ...(this.options.targetClassOverride !== undefined
+          ? { targetClassOverride: this.options.targetClassOverride }
+          : {}),
       })
     const statusClass = classifyTargetLoadStatus(status)
     state.errors5xx = state.errors5xx.filter(ts => now - ts < windowMs)
@@ -297,9 +299,9 @@ export abstract class BrokerAdmissionBase extends BrokerCircuitBase {
     decision: AdmissionDecision,
     req: {
       pathAndQuery: string
-      persona?: string
-      secrets?: readonly NamedSecret[]
-      runId?: string
+      persona?: string | undefined
+      secrets?: readonly NamedSecret[] | undefined
+      runId?: string | undefined
     },
     grant: Grant,
   ): Result<AllowedAdmissionDecision, BrokerRejection> {
@@ -350,9 +352,9 @@ export abstract class BrokerAdmissionBase extends BrokerCircuitBase {
     decision: AdmissionDecision,
     req: {
       pathAndQuery: string
-      persona?: string
-      secrets?: readonly NamedSecret[]
-      runId?: string
+      persona?: string | undefined
+      secrets?: readonly NamedSecret[] | undefined
+      runId?: string | undefined
     },
     grant: Grant,
   ): asserts decision is AllowedAdmissionDecision {
@@ -407,8 +409,8 @@ export abstract class BrokerAdmissionBase extends BrokerCircuitBase {
     auditContext?: {
       method?: string
       path?: string
-      persona?: string
-      secrets?: readonly NamedSecret[]
+      persona?: string | undefined
+      secrets?: readonly NamedSecret[] | undefined
     },
     allowLocalLabOverride?: boolean,
   ): Promise<PublicAddress[]> {

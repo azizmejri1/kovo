@@ -221,9 +221,9 @@ export interface BrowserSessionEgressPolicy {
 export function resolveBrowserSessionEgressPolicy(params: {
   targetUrl: URL
   allowLocalLab: boolean
-  allowedOrigins?: readonly string[]
-  idpOrigins?: readonly string[]
-  scopePolicy?: ScopePolicy
+  allowedOrigins?: readonly string[] | undefined
+  idpOrigins?: readonly string[] | undefined
+  scopePolicy?: ScopePolicy | undefined
 }): BrowserSessionEgressPolicy {
   const { targetUrl, allowLocalLab, allowedOrigins, idpOrigins, scopePolicy } = params
   const targetOrigin = normalizeScopeOrigin(targetUrl.origin)
@@ -375,12 +375,12 @@ export function evaluateBrowserSessionProxyOrigin(
 export async function createBrowserSessionProxy(params: {
   targetUrl: URL
   allowLocalLab: boolean
-  allowedOrigins?: readonly string[]
-  idpOrigins?: readonly string[]
-  scopePolicy?: ScopePolicy
+  allowedOrigins?: readonly string[] | undefined
+  idpOrigins?: readonly string[] | undefined
+  scopePolicy?: ScopePolicy | undefined
   egressPolicy?: BrowserSessionEgressPolicy
-  resolveHost?: (hostname: string) => Promise<string[]>
-  timeoutMs?: number
+  resolveHost?: ((hostname: string) => Promise<string[]>) | undefined
+  timeoutMs?: number | undefined
 }): Promise<EgressLoopbackProxy> {
   const { resolveHost, timeoutMs } = params
   const egressPolicy = params.egressPolicy ?? resolveBrowserSessionEgressPolicy(params)
@@ -402,7 +402,7 @@ export async function createBrowserSessionProxy(params: {
 
   return await egressBoundary.createLoopbackProxy({
     allowLocalLab,
-    allowHttp: allowLocalLab ? true : undefined,
+    ...(allowLocalLab ? { allowHttp: true } : {}),
     allowedOrigins: [...egressPolicy.allowedOrigins],
     allowConnectPort: (port, hostname) => {
       if (!Number.isInteger(port) || port < 1 || port > 65_535) return false
@@ -472,7 +472,7 @@ export function classifyInteractiveCapturedOrigins(
  * Unattended `refreshBrowserSession` NEVER calls this — it uses strict `evaluateBrowserSessionProxyOrigin`.
  */
 export function evaluateInteractiveCaptureOrigin(
-  policy: { allowLocalLab: boolean; scopePolicy?: ScopePolicy },
+  policy: { allowLocalLab: boolean; scopePolicy?: ScopePolicy | undefined },
   origin: string,
   method: string,
   url: URL,
@@ -513,14 +513,14 @@ export function evaluateInteractiveCaptureOrigin(
 
 async function createInteractiveCaptureProxy(params: {
   allowLocalLab: boolean
-  scopePolicy?: ScopePolicy
-  resolveHost?: (hostname: string) => Promise<string[]>
-  timeoutMs?: number
+  scopePolicy?: ScopePolicy | undefined
+  resolveHost?: ((hostname: string) => Promise<string[]>) | undefined
+  timeoutMs?: number | undefined
 }): Promise<EgressLoopbackProxy> {
   const { allowLocalLab, scopePolicy, resolveHost, timeoutMs } = params
   return await egressBoundary.createLoopbackProxy({
     allowLocalLab,
-    allowHttp: allowLocalLab ? true : undefined,
+    ...(allowLocalLab ? { allowHttp: true } : {}),
     allowConnectPort: (port, hostname) => {
       if (!Number.isInteger(port) || port < 1 || port > 65_535) return false
       try {
@@ -539,7 +539,7 @@ async function createInteractiveCaptureProxy(params: {
 
 async function installInteractiveCaptureContextGuards(
   context: PlaywrightContextLike,
-  policy: { allowLocalLab: boolean; scopePolicy?: ScopePolicy },
+  policy: { allowLocalLab: boolean; scopePolicy?: ScopePolicy | undefined },
 ): Promise<void> {
   await installBrowserContextEgressGuards(context, {
     blockedReason: 'Blocked by Kovo browser session policy.',

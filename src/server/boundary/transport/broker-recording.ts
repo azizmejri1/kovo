@@ -267,8 +267,8 @@ export abstract class BrokerRecordingBase {
     origin: string
     persona: string
     cookies: ReadonlyMap<string, string>
-    runId?: string
-    storage?: SecondOrderStore
+    runId?: string | undefined
+    storage?: SecondOrderStore | undefined
   }): boolean {
     const runKey = normalizeRunKey(input.runId)
     let ledger = this.personaSessionOwnersByRun.get(runKey)
@@ -297,7 +297,7 @@ export abstract class BrokerRecordingBase {
     observed: string
     source: string
     runId?: string
-    storage?: SecondOrderStore
+    storage?: SecondOrderStore | undefined
   }): void {
     const runKey = normalizeRunKey(input.runId)
     const key = `${input.origin}\0${input.expected}\0${input.observed}\0${input.source}`
@@ -542,7 +542,7 @@ export abstract class BrokerRecordingBase {
     label: string,
     value: string | undefined,
     opts: {
-      storage?: SecondOrderStore
+      storage?: SecondOrderStore | undefined
       wasMutating: boolean
       retiredSecrets: NamedSecret[]
       transientSecrets: NamedSecret[]
@@ -747,11 +747,15 @@ export abstract class BrokerRecordingBase {
       if (!cleaned) return undefined
       return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned
     }
+    const reason = scrub(meta.reason, 512)
+    const method = scrub(meta.method, 32)
+    const path = scrub(meta.path, 512)
+    const persona = scrub(meta.persona, 128)
     const cleanMeta: BrokerAuditMeta = {
-      ...(meta.reason ? { reason: scrub(meta.reason, 512) } : {}),
-      ...(meta.method ? { method: scrub(meta.method, 32) } : {}),
-      ...(meta.path ? { path: scrub(meta.path, 512) } : {}),
-      ...(meta.persona ? { persona: scrub(meta.persona, 128) } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(method !== undefined ? { method } : {}),
+      ...(path !== undefined ? { path } : {}),
+      ...(persona !== undefined ? { persona } : {}),
     }
     grant.audit('denied', origin, undefined, cleanMeta)
   }

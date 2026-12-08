@@ -194,10 +194,10 @@ function imdsReply(
 export abstract class CanaryBrokerListenerBase {
   protected abstract readonly now: () => number
   protected abstract readonly oobRelayInstance: CanaryRelay
-  protected server?: Server
-  protected httpsServer?: HttpsServer
-  protected dnsSocket?: DgramSocket
-  protected dnsTcpServer?: NetServer
+  protected server: Server | undefined
+  protected httpsServer: HttpsServer | undefined
+  protected dnsSocket: DgramSocket | undefined
+  protected dnsTcpServer: NetServer | undefined
   protected smtpStarted = false
   protected publicProfileActive = false
   protected boundHost: string | null = null
@@ -209,7 +209,7 @@ export abstract class CanaryBrokerListenerBase {
   protected localBaseUrl: string | null = null
   protected publicBaseUrl: string | null = null
   /** Separate internal metadata listener; while bound (or a public base exists) the external one 404s `/i/`. */
-  protected imdsServer?: Server
+  protected imdsServer: Server | undefined
   protected imdsBoundPort: number | null = null
   protected imdsLocalBaseUrl: string | null = null
   /** Operator-configured internal metadata base (`KOVO_OOB_IMDS_BASE_URL`); validated on every use. */

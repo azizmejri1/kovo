@@ -49,7 +49,8 @@ export interface DeriveMutatedCapabilityInput { slot: string; rawValue: string; 
 interface ReverseIndexEntry { matchType: 'capability' | 'principal'; principalId: string; capabilityHandle?: DerivedCapabilityHandle; indexedVariant: MatchedVariantKind }
 interface ResponseCandidate { slot: string; rawValue: string; kind: DerivedSecretKind; carrier: CapabilityCarrier; headerName?: string; cookieName?: string; minEntropyLen: number }
 interface CustodyInternals {
-  readonly runId: string; readonly safeRunId: string; readonly persistPath?: string; readonly now: () => number; readonly vault: DerivedCapabilityVault
+  readonly runId: string; readonly safeRunId: string; readonly persistPath?: string | undefined; readonly now: () => number
+  readonly vault: DerivedCapabilityVault
   readonly principals: Map<string, Principal>; readonly principalByHandle: Map<string, string>; readonly capabilities: Map<DerivedCapabilityHandle, CapabilityRecord>
   readonly rawSecretsByPrincipal: Map<string, Map<string, string>>; readonly scrubHistory: Map<string, NamedSecret>
   readonly valueIndex: Map<string, ReverseIndexEntry>; readonly knownRawValues: Map<string, ReverseIndexEntry>
@@ -95,7 +96,9 @@ function hasTokenEntropy(rawValue: string, minLen = 8, minBits = 1.8): boolean {
   return bits >= minBits
 }
 function resolvePrivilegeClass(handle: string, roleLabel: string, explicit?: PersonaPrivilege | null, tenantRef?: string | null): PersonaPrivilegeClassification {
-  const inferred = classifyPersonaPrivilege(handle, roleLabel, { privilege: explicit, tenantRef }), mapped = explicit ? EXPLICIT_PRIVILEGE_RANK[explicit] : undefined
+  const inferred = classifyPersonaPrivilege(handle, roleLabel, {
+    ...(explicit !== undefined ? { privilege: explicit } : {}), ...(tenantRef !== undefined ? { tenantRef } : {}),
+  }), mapped = explicit ? EXPLICIT_PRIVILEGE_RANK[explicit] : undefined
   if (!mapped) return inferred
   return { ...inferred, rank: mapped.rank, elevated: mapped.elevated, tier: inferred.revokedStale || inferred.multiTenant ? inferred.tier : mapped.tier }
 }
@@ -104,8 +107,15 @@ const clonePrincipal = (p: Principal): Principal => ({
   ...(p.sourceProvenance ? { sourceProvenance: { ...p.sourceProvenance } } : {}),
 })
 const cloneCapability = (c: CapabilityRecord): CapabilityRecord => ({ ...c, allowedOrigins: [...c.allowedOrigins], ...(c.sourceProvenance ? { sourceProvenance: { ...c.sourceProvenance } } : {}) })
-const provenanceFromPrincipal = (p: Principal | undefined, sourceExchangeId?: string): CapabilitySourceProvenance | undefined =>
-  !p && !sourceExchangeId ? undefined : { ...(sourceExchangeId ? { sourceExchangeId } : {}), sourcePersonaHandle: p?.handle ?? null, sourceActorRoleLabel: p?.roleLabel ?? null, sourceActorRole: p?.privilege ?? p?.privilegeClass.tier ?? null, sourceActorTenant: p?.tenantRef ?? null }
+function provenanceFromPrincipal(p: Principal, sourceExchangeId?: string): CapabilitySourceProvenance
+function provenanceFromPrincipal(p: Principal | undefined, sourceExchangeId?: string): CapabilitySourceProvenance | undefined
+function provenanceFromPrincipal(p: Principal | undefined, sourceExchangeId?: string): CapabilitySourceProvenance | undefined {
+  if (!p && !sourceExchangeId) return undefined
+  return {
+    ...(sourceExchangeId ? { sourceExchangeId } : {}), sourcePersonaHandle: p?.handle ?? null, sourceActorRoleLabel: p?.roleLabel ?? null,
+    sourceActorRole: p?.privilege ?? p?.privilegeClass.tier ?? null, sourceActorTenant: p?.tenantRef ?? null,
+  }
+}
 const buildCapabilityRecord = (
   runId: string, principalId: string, carrier: CapabilityCarrier, meta: DerivedCapabilityMeta,
   provenance?: CapabilitySourceProvenance, derivedFromHandle?: DerivedCapabilityHandle,
@@ -295,7 +305,11 @@ function collectRequestCandidateStrings(input: MatchRequestValuesInput): string[
 
 function upsertClonePrincipal(
   state: CustodyInternals, principalId: string, handle: string,
-  opts: { roleLabel?: string; tenantRef?: string | null; privilege?: PersonaPrivilege | null; authKind?: PersonaAuthKind; originAllowlist: readonly string[]; canaryMarkers?: readonly string[]; generation?: number; expiresAtMs?: number | null },
+  opts: {
+    roleLabel?: string | undefined; tenantRef?: string | null | undefined; privilege?: PersonaPrivilege | null | undefined
+    authKind?: PersonaAuthKind
+    originAllowlist: readonly string[]; canaryMarkers?: readonly string[]; generation?: number | undefined; expiresAtMs?: number | null
+  },
 ): Principal {
   const parentId = state.principalByHandle.get(handle)
   const parent = parentId ? state.principals.get(parentId) : undefined
@@ -442,12 +456,13 @@ export class PrincipalCustodyStore {
     const principalId = baseCap?.principalId ?? basePrincipal!.principalId
     const provenance = baseCap?.sourceProvenance ? { ...baseCap.sourceProvenance } : provenanceFromPrincipal(basePrincipal)
     const allowedOrigins = mutation.allowedOrigins ? [...mutation.allowedOrigins] : baseCap?.allowedOrigins.length ? [...baseCap.allowedOrigins] : basePrincipal?.originAllowlist.length ? [...basePrincipal.originAllowlist] : undefined
+    const defaultHeaderName = mutation.defaultHeaderName ?? baseCap?.defaultHeaderName
+    const defaultCookieName = mutation.defaultCookieName ?? baseCap?.defaultCookieName
     const meta = this.vault.seal({
       hopReceiptId: mutation.hopReceiptId, slot: mutation.slot, rawValue: mutation.rawValue,
       kind: mutation.kind ?? baseCap?.kind ?? (JWT_SHAPE_RE.test(mutation.rawValue.trim()) ? 'jwt' : 'generic_secret'),
       ...(baseCap ? { derivedFromCapabilityId: baseCap.handle } : {}),
-      ...(mutation.defaultHeaderName ?? baseCap?.defaultHeaderName ? { defaultHeaderName: mutation.defaultHeaderName ?? baseCap?.defaultHeaderName } : {}),
-      ...(mutation.defaultCookieName ?? baseCap?.defaultCookieName ? { defaultCookieName: mutation.defaultCookieName ?? baseCap?.defaultCookieName } : {}),
+      ...(defaultHeaderName ? { defaultHeaderName } : {}), ...(defaultCookieName ? { defaultCookieName } : {}),
       ...(allowedOrigins?.length ? { allowedOrigins } : {}), ...(provenance ? { sourceProvenance: provenance } : {}),
     })
     const record = buildCapabilityRecord(state.runId, principalId, mutation.carrier ?? 'derived', meta, provenance, baseCap?.handle)

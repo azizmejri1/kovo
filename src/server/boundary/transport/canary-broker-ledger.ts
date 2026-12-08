@@ -23,19 +23,19 @@ interface MintedMeta {
   runId: string
   label: string
   origin: string | null
-  storage?: CanaryStore | SecondOrderStore
+  storage?: CanaryStore | SecondOrderStore | undefined
   createdAt: number
 }
 
 interface MintedSecondOrderMeta {
-  id?: string
+  id?: string | undefined
   runId: string
   assignmentId: string
   injectedOrigin: string
   injectedEndpoint: string
   injectedParam: string
   injectedPersona: string | null
-  storage?: CanaryStore | SecondOrderStore
+  storage?: CanaryStore | SecondOrderStore | undefined
 }
 
 const maxHitsPerToken = 50
@@ -43,7 +43,7 @@ export const maxTrackedTokens = 5_000
 
 export abstract class CanaryBrokerLedgerBase extends CanaryBrokerListenerBase {
   protected readonly secret = randomBytes(32)
-  protected abstract readonly defaultStorage?: CanaryStore | SecondOrderStore
+  protected abstract readonly defaultStorage: CanaryStore | SecondOrderStore | undefined
   protected readonly minted = new Map<string, MintedMeta>()
   protected readonly mintedSecondOrder = new Map<string, MintedSecondOrderMeta>()
   protected readonly hitsByToken = new Map<string, CanaryHit[]>()

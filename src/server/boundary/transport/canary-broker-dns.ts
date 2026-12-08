@@ -45,7 +45,7 @@ export function parseDnsQuery(msg: Buffer): ParsedDnsQuestion | null {
   let safety = 0
   while (offset < msg.length && safety < 128) {
     safety += 1
-    const len = msg[offset]
+    const len = msg.readUInt8(offset)
     if (len === 0) {
       offset += 1
       break

@@ -120,20 +120,20 @@ function isGraphqlPathCandidate(pathAndQuery: string): boolean {
 export function classifyRequestMutationWith(
   host: RequestMutationHost,
   input: {
-    origin?: string
+    origin?: string | undefined
     method: string
     pathAndQuery: string
-    body?: string | null
-    headers?: Record<string, string>
-    multipartParts?: readonly MultipartBodyPart[]
-    confirmedGraphqlEndpoints?: readonly string[]
+    body?: string | null | undefined
+    headers?: Record<string, string> | undefined
+    multipartParts?: readonly MultipartBodyPart[] | undefined
+    confirmedGraphqlEndpoints?: readonly string[] | undefined
   },
 ): RequestMutationClassification {
   const method = (input.method || 'GET').toUpperCase()
   const override = detectMethodOverride({
     method,
-    pathAndQuery: input.pathAndQuery,
-    headers: input.headers,
+    ...(input.pathAndQuery !== undefined ? { pathAndQuery: input.pathAndQuery } : {}),
+    ...(input.headers !== undefined ? { headers: input.headers } : {}),
     body: input.body ?? null,
   })
   const effectiveMethod = override.effectiveMethod

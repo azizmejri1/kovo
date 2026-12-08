@@ -37,7 +37,7 @@ interface JarCookieEntry {
    */
   rotatedFromResponse: boolean
   /** Vault cookie value observed on the request that received this `Set-Cookie`, if any. */
-  vaultValueAtWrite?: string
+  vaultValueAtWrite?: string | undefined
   /** Number of Set-Cookie writes observed for this entry inside the current jar. */
   writeCount: number
 }
@@ -273,7 +273,7 @@ export function parseSetCookieHeaderEntries(
         secure,
         httpOnly,
         sameSite,
-        expiresAt,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
         setAt: now,
         rotatedFromResponse: true,
         writeCount: 0,
@@ -533,7 +533,7 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
     mapKey: string,
     token: Omit<StoredCsrfToken, 'updatedAt' | 'generation'>,
     bindOpts: {
-      storage?: SecondOrderStore
+      storage?: SecondOrderStore | undefined
       wasMutating: boolean
       retiredSecrets: NamedSecret[]
       transientSecrets: NamedSecret[]
@@ -650,7 +650,10 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
     origin?: string
     grant?: Pick<Grant, 'scopePolicy' | 'personas' | 'storage'>
   }): Promise<{ invalidatedJars: number; reminted: boolean }> {
-    const runKey = this.resolveScopeRunKey({ runId: input.runId }, input.grant as Grant | undefined)
+    const runKey = this.resolveScopeRunKey(
+      input.runId !== undefined ? { runId: input.runId } : {},
+      input.grant as Grant | undefined,
+    )
     let invalidatedJars = 0
     for (const [key, jar] of [...this.sessionJars.entries()]) {
       if (jar.runId !== runKey) continue

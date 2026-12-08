@@ -19,10 +19,19 @@ import {
 import {
   BrokerDenied,
   type BrokerMultipartPart,
+  type PublicAddress,
   type PublicObservation,
   type RawHttpResponse,
   type SetCookieSummary,
 } from './broker-types.ts'
+
+/** IPv4-preferred dial address for a DNS-pinned hop; an empty validated set fails closed rather than dialing nothing. */
+export function preferredPinnedAddress(addresses: readonly PublicAddress[]): PublicAddress {
+  const chosen = addresses.find(a => a.family === 4) ?? addresses[0]
+  if (chosen === undefined)
+    throw new BrokerDenied('The target hostname resolved to no validated public address.')
+  return chosen
+}
 
 const maxMultipartBytes = 256 * 1024
 const maxMultipartParts = 16
@@ -179,7 +188,7 @@ function frameProtection(headers: IncomingHttpHeaders): PublicObservation['frame
   const csp = header(headers, 'content-security-policy')
   const xfo = header(headers, 'x-frame-options')
   const frameAncestors = Boolean(csp && /(?:^|;)\s*frame-ancestors\s+[^;]+/i.test(csp))
-  const validXfo = Boolean(xfo && /^(?:deny|sameorigin)\s*$/i.test(xfo.split(',', 1)[0]))
+  const validXfo = Boolean(xfo && /^(?:deny|sameorigin)\s*$/i.test(xfo.split(',', 1)[0] ?? ''))
   if (frameAncestors && validXfo) return 'both'
   if (frameAncestors) return 'csp-frame-ancestors'
   if (validXfo) return 'x-frame-options'
@@ -253,12 +262,12 @@ export function observed(
   const transport = header(response.headers, 'strict-transport-security') ?? ''
   const ages = transport.split(';').filter(directive => /^\s*max-age\s*(?:=|$)/i.test(directive))
   const parsed =
-    ages.length === 1 ? ages[0].match(/^\s*max-age\s*=\s*(?:"(\d+)"|(\d+))\s*$/i) : null
+    ages.length === 1 ? (ages[0]?.match(/^\s*max-age\s*=\s*(?:"(\d+)"|(\d+))\s*$/i) ?? null) : null
   const maxAge = parsed ? Number(parsed[1] ?? parsed[2]) : NaN
   const rawType =
-    header(response.headers, 'content-type')?.split(';', 1)[0].trim().toLowerCase() ?? ''
+    header(response.headers, 'content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? ''
   const typeOptions = header(response.headers, 'x-content-type-options')
-  const nosniff = typeOptions?.split(',', 1)[0].trim().toLowerCase() === 'nosniff'
+  const nosniff = typeOptions?.split(',', 1)[0]?.trim().toLowerCase() === 'nosniff'
   const cors = corsPolicy(response.headers, requestOriginHeader)
   const cookies = sessionCookiePolicy(response.headers)
   return {

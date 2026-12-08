@@ -100,7 +100,7 @@ export async function hydrateContextSession(
           value: cookie.value,
           domain: cookie.domain,
           path: cookie.path,
-          secure: cookie.secure,
+          ...(cookie.secure !== undefined ? { secure: cookie.secure } : {}),
           httpOnly: cookie.httpOnly === true,
           ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
           ...(cookie.expires !== undefined ? { expires: cookie.expires } : {}),

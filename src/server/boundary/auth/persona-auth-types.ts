@@ -43,9 +43,10 @@ export interface AuthenticateResult {
   handle: string
   adapterUsed: Exclude<PersonaLoginAdapter, 'auto'> | 'oidc' | 'import' | 'browser_session'
   headerType: 'cookie' | 'bearer' | 'header'
-  expiresAt?: number
-  refreshIntervalSec?: number
-  refresh?: (signal?: AbortSignal) => Promise<void>
+  /** Adapters compute these conditionally; `undefined` means "not applicable" (no expiry / no refresh loop). */
+  expiresAt?: number | undefined
+  refreshIntervalSec?: number | undefined
+  refresh?: ((signal?: AbortSignal) => Promise<void>) | undefined
   /** Composite v6 session (cookies/headers/storage bundle) for per-worker clone seeding. */
   session?: MintedPersonaSession
 }
@@ -123,12 +124,12 @@ export interface PlaywrightFormBrowserLike {
 
 /** Chromium sandboxing defaults. `--no-sandbox` is an explicit, warned-about insecure opt-in. */
 export interface FormChromiumLaunchOptions {
-  insecureNoSandbox?: boolean
+  insecureNoSandbox?: boolean | undefined
   /**
    * hostname -> validated addresses, resolved once before launch. Chromium is pinned to the
    * first validated address with `--host-resolver-rules`; every other name is `~NOTFOUND`.
    */
-  pinnedHosts?: ReadonlyMap<string, readonly string[]>
+  pinnedHosts?: ReadonlyMap<string, readonly string[]> | undefined
 }
 
 export interface ValidatedCredentialTarget {
@@ -151,7 +152,7 @@ export interface PersonaSessionRefreshOptions {
   /** Bypass the post-success pacing window (used by scheduled periodic timers). */
   force?: boolean
   /** AbortSignal threaded into the upstream refresh closure. */
-  signal?: AbortSignal
+  signal?: AbortSignal | undefined
 }
 
 export interface PersonaSessionPoolOptions {
@@ -245,7 +246,7 @@ export interface EphemeralSessionBootstrapOptions {
 export interface RunRefresherControllerEntry {
   controller: AbortController
   releaseKillSwitch: () => void
-  releaseOuterSignal?: () => void
+  releaseOuterSignal?: (() => void) | undefined
   personas?: Map<string, IsolatedPersonaTarget>
 }
 

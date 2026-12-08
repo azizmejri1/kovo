@@ -124,7 +124,9 @@ function recordSecondOrderSurfaceFact(
 }
 
 export function normalizeSurfaceEndpoint(endpoint: string): string {
-  const pathOnly = endpoint.split('?')[0].split('#')[0].trim()
+  const [beforeQuery = ''] = endpoint.split('?')
+  const [beforeFragment = ''] = beforeQuery.split('#')
+  const pathOnly = beforeFragment.trim()
   if (!pathOnly) return '/'
   const withSlash = pathOnly.startsWith('/') ? pathOnly : `/${pathOnly}`
   const collapsed = withSlash.replace(/\/{2,}/g, '/')

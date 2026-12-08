@@ -247,14 +247,14 @@ export interface MintedSecondOrderCanary {
 
 export interface ScanSecondOrderInput {
   text: string
-  runId?: string
-  assignmentId?: string
+  runId?: string | undefined
+  assignmentId?: string | undefined
   origin: string
   endpoint: string
-  persona?: string | null
-  mediaType?: string | null
-  exchangeId?: string | null
-  storage?: SecondOrderStore
+  persona?: string | null | undefined
+  mediaType?: string | null | undefined
+  exchangeId?: string | null | undefined
+  storage?: SecondOrderStore | undefined
 }
 
 export interface SecondOrderSurface {
@@ -298,9 +298,9 @@ export interface CanaryImdsListenerOptions {
 }
 
 export interface CanaryDnsListenerOptions {
-  dnsHost?: string
-  dnsPort?: number
-  dnsDomain?: string
-  dnsSinkIp?: string
-  dnsProvider?: OobDnsProvider
+  dnsHost?: string | undefined
+  dnsPort?: number | undefined
+  dnsDomain?: string | undefined
+  dnsSinkIp?: string | undefined
+  dnsProvider?: OobDnsProvider | undefined
 }

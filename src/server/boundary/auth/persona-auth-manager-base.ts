@@ -98,9 +98,9 @@ export abstract class PersonaAuthManagerBase {
   private readonly launchBrowser: (
     pinnedHosts?: ReadonlyMap<string, readonly string[]>,
   ) => Promise<PlaywrightFormBrowserLike>
-  private readonly launchBrowserSession?: (
-    opts: BrowserSessionChromiumLaunchOptions,
-  ) => Promise<PlaywrightBrowserLike>
+  private readonly launchBrowserSession:
+    | ((opts: BrowserSessionChromiumLaunchOptions) => Promise<PlaywrightBrowserLike>)
+    | undefined
   private readonly timeoutMs: number
   private readonly reauthMinIntervalMs: number
   private readonly resolveHost: (hostname: string) => Promise<string[]>
@@ -116,7 +116,7 @@ export abstract class PersonaAuthManagerBase {
     {
       fn: () => Promise<void>
       lastAt: number
-      inFlight?: Promise<ReauthOutcome>
+      inFlight?: Promise<ReauthOutcome> | undefined
       tenantId?: string | null
     }
   >()

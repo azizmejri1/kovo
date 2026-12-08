@@ -153,28 +153,28 @@ export function buildApprovalRequestFacts(input: {
   origin: string
   method: string
   pathAndQuery: string
-  personaHandle?: string | null
-  bodyPreview?: string | null
-  headers?: Record<string, string>
-  hasMultipart?: boolean
-  multipartKind?: MultipartRequestKind
-  isRceProof?: boolean
-  isRaceBurst?: boolean
-  hasCompressedBody?: boolean
-  hasMethodOverride?: boolean
-  effectiveMethod?: string
-  isStructuralMutation?: boolean
-  mutationKind?: string
-  hostFloor?: ApprovalRiskLevel
-  environmentMode?: EnvironmentMode | null
-  confirmedGraphqlEndpoints?: readonly string[]
+  personaHandle?: string | null | undefined
+  bodyPreview?: string | null | undefined
+  headers?: Record<string, string> | undefined
+  hasMultipart?: boolean | undefined
+  multipartKind?: MultipartRequestKind | undefined
+  isRceProof?: boolean | undefined
+  isRaceBurst?: boolean | undefined
+  hasCompressedBody?: boolean | undefined
+  hasMethodOverride?: boolean | undefined
+  effectiveMethod?: string | undefined
+  isStructuralMutation?: boolean | undefined
+  mutationKind?: string | undefined
+  hostFloor?: ApprovalRiskLevel | undefined
+  environmentMode?: EnvironmentMode | null | undefined
+  confirmedGraphqlEndpoints?: readonly string[] | undefined
 }): ApprovalRequestFacts {
   const method = (input.method || 'GET').toUpperCase()
   const pathAndQuery = input.pathAndQuery || '/'
   const override = detectMethodOverride({
     method,
     pathAndQuery,
-    headers: input.headers,
+    ...(input.headers !== undefined ? { headers: input.headers } : {}),
     body: input.bodyPreview ?? null,
   })
   const hasMethodOverride = Boolean(input.hasMethodOverride) || override.hasOverride
@@ -211,7 +211,7 @@ export function buildApprovalRequestFacts(input: {
     pathAndQuery,
     personaHandle: input.personaHandle ?? null,
     bodyPreview: input.bodyPreview ?? null,
-    headers: input.headers,
+    ...(input.headers !== undefined ? { headers: input.headers } : {}),
     hasMultipart,
     multipartKind,
     isRceProof: Boolean(input.isRceProof),
@@ -242,15 +242,15 @@ export function authorizeStateChange(input: {
   origin: string
   method: string
   pathAndQuery: string
-  runId?: string
-  scopeRevision?: number
-  context?: StateChangeApprovalContext | null
-  facts?: ApprovalRequestFacts
-  leaseAuthorizes?: ApprovalLeaseAuthorizer
-  approvedPatterns?: readonly ApprovedEndpointPattern[]
-  ledger?: StateChangeApprovalLedger
-  localLabAutoApproval?: boolean
-  now?: number
+  runId?: string | undefined
+  scopeRevision?: number | undefined
+  context?: StateChangeApprovalContext | null | undefined
+  facts?: ApprovalRequestFacts | undefined
+  leaseAuthorizes?: ApprovalLeaseAuthorizer | undefined
+  approvedPatterns?: readonly ApprovedEndpointPattern[] | undefined
+  ledger?: StateChangeApprovalLedger | undefined
+  localLabAutoApproval?: boolean | undefined
+  now?: number | undefined
 }): { approved: boolean; via: StateChangeAuthorizationVia; pattern?: ApprovedEndpointPattern } {
   if (input.localLabAutoApproval) {
     return { approved: true, via: 'local_lab' }
@@ -297,7 +297,7 @@ export function authorizeStateChange(input: {
     const matchContext: LeaseMatchContext = {
       origin: input.origin,
       body: facts.bodyPreview ?? null,
-      headers: facts.headers,
+      ...(facts.headers !== undefined ? { headers: facts.headers } : {}),
       hasMultipart: facts.hasMultipart,
       multipartKind: facts.multipartKind,
       isRceProof: facts.isRceProof,
@@ -305,8 +305,8 @@ export function authorizeStateChange(input: {
       hasCompressedBody: facts.hasCompressedBody,
       hasMethodOverride: facts.hasMethodOverride,
       effectiveMethod: facts.effectiveMethod,
-      isStructuralMutation: facts.isStructuralMutation,
-      mutationKind: facts.mutationKind,
+      ...(facts.isStructuralMutation !== undefined ? { isStructuralMutation: facts.isStructuralMutation } : {}),
+      ...(facts.mutationKind !== undefined ? { mutationKind: facts.mutationKind } : {}),
       hostFloor: facts.hostFloor,
       ...(facts.environmentMode !== undefined ? { environmentMode: facts.environmentMode } : {}),
       ...(facts.confirmedGraphqlEndpoints !== undefined
@@ -407,8 +407,8 @@ const AUTH_PRIVILEGE_MUTATION_PATH_RE =
 function detectAutoReviewHighImpactSafeguardReason(input: {
   method: string
   pathAndQuery: string
-  personaHandle?: string | null
-  bodyPreview?: string | null
+  personaHandle?: string | null | undefined
+  bodyPreview?: string | null | undefined
 }): string | null {
   const pathname = (input.pathAndQuery.split(/[?#]/, 1)[0] ?? '/').toLowerCase()
   if (EXTERNAL_THIRD_PARTY_MUTATION_PATH_RE.test(pathname)) {
@@ -446,16 +446,16 @@ function detectAutoReviewHighImpactSafeguardReason(input: {
 export function computeHostApprovalRiskFloor(input: {
   method: string
   pathAndQuery: string
-  personaHandle?: string | null
-  bodyPreview?: string | null
-  headers?: Record<string, string>
-  hasMultipart?: boolean
-  isRceProof?: boolean
-  isRaceBurst?: boolean
-  hasCompressedBody?: boolean
-  hasMethodOverride?: boolean
-  isStructuralMutation?: boolean
-  mutationKind?: string
+  personaHandle?: string | null | undefined
+  bodyPreview?: string | null | undefined
+  headers?: Record<string, string> | undefined
+  hasMultipart?: boolean | undefined
+  isRceProof?: boolean | undefined
+  isRaceBurst?: boolean | undefined
+  hasCompressedBody?: boolean | undefined
+  hasMethodOverride?: boolean | undefined
+  isStructuralMutation?: boolean | undefined
+  mutationKind?: string | undefined
 }): ApprovalRiskLevel {
   const method = (input.method || 'GET').toUpperCase()
   const pathAndQuery = input.pathAndQuery || '/'
@@ -532,7 +532,7 @@ export async function evaluateTier3Approval(
   const override = detectMethodOverride({
     method,
     pathAndQuery,
-    headers: input.headers,
+    ...(input.headers !== undefined ? { headers: input.headers } : {}),
     body: input.bodyPreview ?? null,
   })
 
@@ -589,9 +589,9 @@ export async function evaluateTier3Approval(
     input.llmCall ??
     (input.profiles && input.profiles.length > 0
       ? createSafetyJudgeLlmCall(input.profiles, {
-          signal: input.signal,
-          secrets: input.secrets,
-          onUsage: input.onUsage,
+          ...(input.signal !== undefined ? { signal: input.signal } : {}),
+          ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
+          ...(input.onUsage !== undefined ? { onUsage: input.onUsage } : {}),
         })
       : undefined)
 

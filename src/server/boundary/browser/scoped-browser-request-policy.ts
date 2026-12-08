@@ -426,7 +426,7 @@ export function classifyBrowserHttpRequest(input: {
   tier: number
   canRead: (origin: string) => boolean
   allowLocalLab: boolean
-  assetScope?: AssetOriginScope
+  assetScope?: AssetOriginScope | undefined
   /** v6 three-tier scope: when present, the single `scope-policy` classifier is authoritative. Required key: callers must state `undefined` explicitly to use the legacy classifier. */
   scopePolicy: ScopePolicy | undefined
   /** Request headers (framework RPC detection in `safe_interactive`). */

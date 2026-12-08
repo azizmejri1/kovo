@@ -129,10 +129,10 @@ function isFullStore(s: Store | SecondOrderStore | undefined): s is Store {
 }
 
 export class CanaryBroker extends CanaryBrokerLedgerBase {
-  protected readonly defaultStorage?: Store | SecondOrderStore
+  protected readonly defaultStorage: Store | SecondOrderStore | undefined
   protected readonly now: () => number
   protected readonly oobRelayInstance: OobRelay
-  private readonly publicProfileConfig?: OobPublicRelayConfig
+  private readonly publicProfileConfig: OobPublicRelayConfig | undefined
   private activeRelayProfile?: OobRelayProfile
   protected readonly outbox: CanaryOutboxPort | null
   private lastRecovery: StageResult<OutboxDrainReport> | null = null
@@ -691,8 +691,8 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
       || Boolean(row)
     const memHits = ownedByRequestedRun ? [...(this.hitsByToken.get(normalized) ?? [])] : []
 
-    if (row && memHits.length > 0 && !row.triggered && isFullStore(storage)) {
-      const latest = memHits[memHits.length - 1]
+    const latest = memHits.at(-1)
+    if (row && latest !== undefined && !row.triggered && isFullStore(storage)) {
       const rowId = row.id
       const detail = { ...latest, hitCount: memHits.length, hits: memHits.slice(-10) }
       const backfill = attempt('canary.check_backfill',

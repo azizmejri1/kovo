@@ -33,14 +33,14 @@ type FailedLiveness = Exclude<SessionLivenessState, { status: 'alive' }>
 
 export interface LivenessProbeResult {
   /** Final HTTP status (`undefined` when the transport exposed none). */
-  status?: number
+  status?: number | undefined
   /** Final URL after redirects / client-side routing; `location` = 3xx target for non-following probes. */
-  finalUrl?: string
-  location?: string
-  headers?: Readonly<Record<string, string>>
+  finalUrl?: string | undefined
+  location?: string | undefined
+  headers?: Readonly<Record<string, string>> | undefined
   /** Raw response body (JSON / GraphQL envelopes) and rendered DOM (SPA shells render client-side). */
-  body?: string
-  renderedBody?: string
+  body?: string | undefined
+  renderedBody?: string | undefined
 }
 
 export type LivenessProbeFn = (method: string, path: string) => Promise<LivenessProbeResult>
@@ -182,7 +182,7 @@ export async function assertBrowserSessionLive(params: {
   page: { url(): string; content?(): Promise<string> }
   navResponse: unknown
   verifyPath: string
-  isRevoked?: () => boolean
+  isRevoked?: (() => boolean) | undefined
   signature?: Partial<AuthLivenessSignature>
 }): Promise<void> {
   const { page } = params
@@ -314,7 +314,7 @@ export function selectWireTruthCredential(
  */
 export function wireTruthStorageBearer(params: {
   targetOrigin: string
-  priorHeaders?: Readonly<Record<string, string>>
+  priorHeaders?: Readonly<Record<string, string>> | undefined
   freshHeaders: Readonly<Record<string, string>>
   priorStorage: PlaywrightStorageState
   freshStorage: PlaywrightStorageState

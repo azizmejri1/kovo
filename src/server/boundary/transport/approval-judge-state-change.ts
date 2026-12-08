@@ -22,43 +22,43 @@ import type { MultipartRequestKind } from './approval-judge-request-shape.ts'
 
 export interface StateChangeApprovalContext {
   /** Approved persona handle (null/undefined for unauthenticated requests). */
-  personaHandle?: string | null
+  personaHandle?: string | null | undefined
   /** Raw request body when the caller has it; used to derive the body hash if bodyHash is absent. */
-  body?: string | null
+  body?: string | null | undefined
   /** SHA-256 body/parts digest as computed by computeStateChangeBodyHash. */
-  bodyHash?: string | null
+  bodyHash?: string | null | undefined
   /** H-4: Caller headers included in canonical digest & structural checks. */
-  headers?: Record<string, string>
+  headers?: Record<string, string> | undefined
   /** H-4: Pre-computed canonical headers digest (`computeApprovalHeadersDigest`). */
-  headersDigest?: string | null
-  hasMultipart?: boolean
+  headersDigest?: string | null | undefined
+  hasMultipart?: boolean | undefined
   /** H-4: Explicit multipart classification (`none` | `multipart` | `malformed_multipart`). */
-  multipartKind?: MultipartRequestKind
-  isRaceBurst?: boolean
-  isRceProof?: boolean
+  multipartKind?: MultipartRequestKind | undefined
+  isRaceBurst?: boolean | undefined
+  isRceProof?: boolean | undefined
   /** True when the caller declared a non-identity Content-Encoding (gzip/br/deflate/...). */
-  hasCompressedBody?: boolean
+  hasCompressedBody?: boolean | undefined
   /** R2-H-1: True when a method-override header or `_method` carrier was detected. */
-  hasMethodOverride?: boolean
+  hasMethodOverride?: boolean | undefined
   /** R2-H-1: Effective HTTP verb after accounting for override carriers. */
-  effectiveMethod?: string
+  effectiveMethod?: string | undefined
   /** R2-01: Host-derived minimum risk floor computed from mutation classification + domain HIGH_RISK tokens. */
-  hostFloor?: ApprovalRiskLevel
+  hostFloor?: ApprovalRiskLevel | undefined
   /** Optional mutation-classification hints passed from RequestAdmissionEngine (`R3-03`). */
-  isStructuralMutation?: boolean
-  mutationKind?: string
-  environmentMode?: EnvironmentMode | null
-  confirmedGraphqlEndpoints?: readonly string[]
+  isStructuralMutation?: boolean | undefined
+  mutationKind?: string | undefined
+  environmentMode?: EnvironmentMode | null | undefined
+  confirmedGraphqlEndpoints?: readonly string[] | undefined
   /** Optional assignment ID binding a grant to a specific worker assignment (`H-4`). */
-  assignmentId?: string
+  assignmentId?: string | undefined
 }
 
 export interface StateChangeFingerprintInput extends StateChangeApprovalContext {
-  runId?: string
+  runId?: string | undefined
   origin: string
   method: string
   pathAndQuery: string
-  scopeRevision?: number
+  scopeRevision?: number | undefined
 }
 
 export interface MultipartBodyPart {
@@ -115,8 +115,8 @@ export function buildStateChangeFingerprint(input: StateChangeFingerprintInput):
     Boolean(input.hasCompressedBody) || hasCompressedContentEncoding(input.headers)
   const override = detectMethodOverride({
     method: input.method,
-    pathAndQuery: input.pathAndQuery,
-    headers: input.headers,
+    ...(input.pathAndQuery !== undefined ? { pathAndQuery: input.pathAndQuery } : {}),
+    ...(input.headers !== undefined ? { headers: input.headers } : {}),
     body: input.body ?? null,
   })
   const hasOverride = Boolean(input.hasMethodOverride) || override.hasOverride
@@ -195,8 +195,8 @@ export class StateChangeApprovalLedger {
         Boolean(input.hasCompressedBody) || hasCompressedContentEncoding(input.headers)
       const override = detectMethodOverride({
         method: input.method,
-        pathAndQuery: input.pathAndQuery,
-        headers: input.headers,
+        ...(input.pathAndQuery !== undefined ? { pathAndQuery: input.pathAndQuery } : {}),
+        ...(input.headers !== undefined ? { headers: input.headers } : {}),
         body: input.body ?? null,
       })
       if (

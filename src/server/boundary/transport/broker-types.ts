@@ -331,7 +331,7 @@ export type RawHttpResponse = {
   body?: string
   bodyBytes?: number
   bodyTruncated?: boolean
-  tls?: TlsMetadata
+  tls?: TlsMetadata | undefined
   egressIp?: string | null
 }
 
@@ -599,7 +599,7 @@ export function buildWireCredentialProvenance(input: {
   vaultCookieNames: readonly string[]
   jarCookieNames: readonly string[]
   mergedCookieNames: readonly string[]
-  injectedCsrfHeaderName?: string
+  injectedCsrfHeaderName?: string | undefined
   personaHandle: string | null
   session: string | null
   authMutated: boolean
@@ -693,8 +693,8 @@ export type AggregateRateBucket = {
 export type OriginHealth = {
   errors5xx: number[]
   errors429: number[]
-  openReason?: string
-  openUntil?: number
+  openReason?: string | undefined
+  openUntil?: number | undefined
   /** Consecutive trips drive the per-origin exponential backoff. */
   consecutiveOpens: number
   /** Last computed backoff (exposed for tests/diagnostics). */
@@ -705,15 +705,15 @@ export type OriginHealth = {
   lastRefill: number
   inFlight: number
   /** R2-H-19: Owner-scoped batch/race lock with TTL so a stalled burst can never leak permanently. */
-  batchLock?: { owner: string; expiresAt: number }
+  batchLock?: { owner: string; expiresAt: number } | undefined
   /** Adaptive rate cap after 429 pressure; recovers toward the configured cap on healthy responses. */
-  adaptiveRps?: number
-  retryAfterUntil?: number
+  adaptiveRps?: number | undefined
+  retryAfterUntil?: number | undefined
 }
 
 export type RouteHealth = {
   failures: number[]
-  openUntil?: number
+  openUntil?: number | undefined
   cooldownMs: number
   halfOpen: boolean
   consecutiveOpens: number

@@ -77,10 +77,10 @@ export interface EgressRawHttp1Response<TTls = unknown> {
 }
 
 export interface EgressHttp2Init {
-  method?: string
-  headers?: Record<string, string>
-  body?: string | Buffer | Uint8Array | null
-  signal?: AbortSignal
+  method?: string | undefined
+  headers?: Record<string, string> | undefined
+  body?: string | Buffer | Uint8Array | null | undefined
+  signal?: AbortSignal | undefined
 }
 
 export interface EgressHttp2Response {

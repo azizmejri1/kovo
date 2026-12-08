@@ -19,7 +19,7 @@ import {
 import { boundSignal, requireWebsocketResult, websocketResponse } from './pipeline.ts'
 import type { ExchangeHooks, WebsocketWireResult } from './spi.ts'
 import { resolveGrantMaxRps } from './broker-admission-helpers.ts'
-import { canonicalizeCallerHeaders } from './broker-helpers.ts'
+import { canonicalizeCallerHeaders, preferredPinnedAddress } from './broker-helpers.ts'
 import { BrokerRaceBase } from './broker-race.ts'
 import { BrokerDenied, normalizeHeaders, type PublicAddress } from './broker-types.ts'
 import type { Grant } from './broker.ts'
@@ -86,7 +86,7 @@ export type WebsocketTransport = (
   signal: AbortSignal,
   options: {
     headers: Record<string, string>
-    subprotocols?: string[]
+    subprotocols?: string[] | undefined
     sendMessages: string[]
     maxFrames: number
     maxBytes: number
@@ -133,7 +133,7 @@ function encodeWsClientFrame(opcode: number, payload: Buffer): Buffer {
   }
   const masked = Buffer.alloc(len)
   for (let i = 0; i < len; i += 1) {
-    masked[i] = payload[i] ^ mask[i & 3]
+    masked[i] = payload.readUInt8(i) ^ mask.readUInt8(i & 3)
   }
   return Buffer.concat([header, mask, masked])
 }
@@ -144,7 +144,7 @@ export function defaultWsTransport(
   signal: AbortSignal,
   options: {
     headers: Record<string, string>
-    subprotocols?: string[]
+    subprotocols?: string[] | undefined
     sendMessages: string[]
     maxFrames: number
     maxBytes: number
@@ -272,8 +272,8 @@ export function defaultWsTransport(
 
     const processFrames = () => {
       while (buf.length >= 2) {
-        const b0 = buf[0]
-        const b1 = buf[1]
+        const b0 = buf.readUInt8(0)
+        const b1 = buf.readUInt8(1)
         const opcode = b0 & 0x0f
         const masked = (b1 & 0x80) !== 0
         let payloadLen = b1 & 0x7f
@@ -300,7 +300,7 @@ export function defaultWsTransport(
           const maskKey = buf.subarray(offset, offset + 4)
           const unmasked = Buffer.alloc(payloadLen)
           for (let i = 0; i < payloadLen; i += 1) {
-            unmasked[i] = payload[i] ^ maskKey[i & 3]
+            unmasked[i] = payload.readUInt8(i) ^ maskKey.readUInt8(i & 3)
           }
           payload = unmasked
         }
@@ -552,8 +552,10 @@ export abstract class BrokerWsBase extends BrokerRaceBase {
                 {
                   method: 'WS' as HttpMethod,
                   pathAndQuery: req.pathAndQuery,
-                  personaHeaders: req.personaHeaders,
-                  secrets: req.secrets,
+                  ...(req.personaHeaders !== undefined
+                    ? { personaHeaders: req.personaHeaders }
+                    : {}),
+                  ...(req.secrets !== undefined ? { secrets: req.secrets } : {}),
                 },
                 grant,
                 initialOrigin,
@@ -594,7 +596,7 @@ export abstract class BrokerWsBase extends BrokerRaceBase {
         targetClassOverride = this.resolveTargetClassOverride(grant)
         wsTargetClass = classifyTargetClass(initialOrigin, {
           allowLocalLab: localLab,
-          targetClassOverride,
+          ...(targetClassOverride !== undefined ? { targetClassOverride } : {}),
         })
         wsScopeRunKey = this.resolveScopeRunKey(undefined, grant)
         wsTelemetryRunId = wsScopeRunKey === 'default' ? null : wsScopeRunKey
@@ -611,7 +613,7 @@ export abstract class BrokerWsBase extends BrokerRaceBase {
           },
           localLab,
         )
-        chosen = addresses.find(a => a.family === 4) ?? addresses[0]
+        chosen = preferredPinnedAddress(addresses)
       },
       'credential-injection': () => {
         wsHeaders = { ...cleanHeaders, ...(resolvedPersonaHeaders ?? {}) }
@@ -631,7 +633,7 @@ export abstract class BrokerWsBase extends BrokerRaceBase {
               localLab,
               wsScopeRunKey,
               {
-                resolvedIp: chosen?.address,
+                resolvedIp: chosen.address,
                 targetClassOverride,
                 storage: grant.storage,
                 admissionBudgetMs: timeoutMs,

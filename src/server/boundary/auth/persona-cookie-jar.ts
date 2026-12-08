@@ -59,7 +59,7 @@ export function parseSetCookieLine(line: string, origin: URL): PersonaCookieReco
   let maxAgeExpires: number | undefined
   let expiresAttr: number | undefined
   for (const attr of parts.slice(1)) {
-    const [rawKey, ...rest] = attr.split('=')
+    const [rawKey = '', ...rest] = attr.split('=')
     const key = rawKey.trim().toLowerCase()
     const val = rest.join('=').trim()
     if (key === 'domain' && val) domain = val.replace(/^\.+/, '').toLowerCase()

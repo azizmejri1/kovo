@@ -347,7 +347,11 @@ export abstract class BrokerCircuitBase extends BrokerJarBase {
     route: RouteHealth,
     status: number,
     audit: Grant['audit'],
-    meta: { runId?: string | null; targetClass?: TargetClass; storage?: SecondOrderStore },
+    meta: {
+      runId?: string | null
+      targetClass?: TargetClass
+      storage?: SecondOrderStore | undefined
+    },
     why: (cooldownSec: number) => string,
   ): never {
     route.consecutiveOpens += 1
@@ -385,7 +389,7 @@ export abstract class BrokerCircuitBase extends BrokerJarBase {
     meta: {
       runId?: string | null
       targetClass?: TargetClass
-      storage?: SecondOrderStore
+      storage?: SecondOrderStore | undefined
       status?: number
       retryAfterSec?: number
     },
@@ -419,7 +423,11 @@ export abstract class BrokerCircuitBase extends BrokerJarBase {
     scope: RouteScope,
     status: number,
     audit: Grant['audit'],
-    meta: { runId?: string | null; targetClass?: TargetClass; storage?: SecondOrderStore } = {},
+    meta: {
+      runId?: string | null
+      targetClass?: TargetClass
+      storage?: SecondOrderStore | undefined
+    } = {},
   ) {
     const key = routeCircuitKey(origin, scope)
     const now = this.now()
@@ -460,7 +468,7 @@ export abstract class BrokerCircuitBase extends BrokerJarBase {
     meta: {
       runId?: string | null
       targetClass?: TargetClass
-      storage?: SecondOrderStore
+      storage?: SecondOrderStore | undefined
       err?: unknown
     } = {},
   ) {
@@ -501,7 +509,11 @@ export abstract class BrokerCircuitBase extends BrokerJarBase {
           runId,
           targetClass:
             targetClass ??
-            classifyTargetClass(origin, { targetClassOverride: this.options.targetClassOverride }),
+            classifyTargetClass(origin, {
+              ...(this.options.targetClassOverride !== undefined
+                ? { targetClassOverride: this.options.targetClassOverride }
+                : {}),
+            }),
         },
         storage,
       )

@@ -56,16 +56,21 @@ export function readVerifiedSessionFile(
   const bundle = normalizePersonaBundle(parsed.bundle)
   const session: MintedPersonaSession = {
     headerType: parsed.headerType,
-    headerName:
-      typeof parsed.headerName === 'string' && parsed.headerName ? parsed.headerName : undefined,
+    ...(typeof parsed.headerName === 'string' && parsed.headerName
+      ? { headerName: parsed.headerName }
+      : {}),
     value: parsed.value,
-    expiresAt: typeof parsed.expiresAt === 'number' ? parsed.expiresAt : undefined,
+    ...(typeof parsed.expiresAt === 'number' ? { expiresAt: parsed.expiresAt } : {}),
     adapterUsed: typeof parsed.adapterUsed === 'string' ? parsed.adapterUsed : 'login',
-    scrubTokens: Array.isArray(parsed.scrubTokens)
-      ? parsed.scrubTokens.filter((v): v is string => typeof v === 'string' && v.length > 0)
-      : undefined,
+    ...(Array.isArray(parsed.scrubTokens)
+      ? {
+          scrubTokens: parsed.scrubTokens.filter(
+            (v): v is string => typeof v === 'string' && v.length > 0,
+          ),
+        }
+      : {}),
     ...(bundle ? { bundle } : {}),
-    updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : undefined,
+    ...(typeof parsed.updatedAt === 'number' ? { updatedAt: parsed.updatedAt } : {}),
   }
   return { session, mtimeMs: stat.mtimeMs, ino: stat.ino }
 }
@@ -84,9 +89,9 @@ export function normalizeClerkClientCookie(raw: string): string {
   const parts = text.split(';')
   for (const part of parts) {
     const trimmed = part.trim()
-    const match = /^__client\s*=\s*(.+)$/i.exec(trimmed)
-    if (match) {
-      let val = match[1].trim()
+    const captured = /^__client\s*=\s*(.+)$/i.exec(trimmed)?.[1]
+    if (captured !== undefined) {
+      let val = captured.trim()
       if (
         (val.startsWith('"') && val.endsWith('"')) ||
         (val.startsWith("'") && val.endsWith("'"))
