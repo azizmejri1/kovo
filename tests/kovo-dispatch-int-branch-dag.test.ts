@@ -396,9 +396,15 @@ describe('transient <synthetic> retry classifier', () => {
     ])
     // Pinned pools stay pinned; a lone headless node retries on itself rather than leaving the pool.
     assert.deepEqual(ladder('kovo-worker-1', 'local'), [{ pool: 'local', nodes: ['local'] }])
-    assert.deepEqual(ladder('kovo-worker-1', 'remote'), [{ pool: 'remote', nodes: ['kovo-worker-2'] }])
+    assert.deepEqual(ladder('kovo-worker-1', 'remote'), [
+      { pool: 'remote', nodes: ['kovo-worker-2'] },
+    ])
     assert.deepEqual(
-      h.retryPlacementLadder({ node: 'kovo-worker-1', pool: 'remote', registry: registry.slice(0, 2) }),
+      h.retryPlacementLadder({
+        node: 'kovo-worker-1',
+        pool: 'remote',
+        registry: registry.slice(0, 2),
+      }),
       [{ pool: 'remote', nodes: ['kovo-worker-1'] }],
     )
     assert.deepEqual(h.retryPlacementLadder({ node: 'local', pool: 'auto', registry: [] }), [
