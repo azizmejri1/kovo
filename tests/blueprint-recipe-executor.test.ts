@@ -1,9 +1,11 @@
 /**
  * C34 W1-C `$0` Turn-0 `BlueprintRecipeExecutor`: kernel-confirmed recipes settle at zero LLM turns, genuine target
- * denial (HTTP 401 / 403, GraphQL FORBIDDEN / UNAUTHORIZED) settles `refuted_clean`, and every malformed / ceremony /
+ * denial (HTTP 401 / 403, GraphQL FORBIDDEN) settles `refuted_clean`, and every malformed / ceremony /
  * timeout failure falls back to a repair hunter with a structured `Turn0RecipeDiagnostic` (never `refuted_clean`).
  * Also: bounded pool (<= 4 in flight), per-persona slot binding (zero cross-persona bleed), transport envelopes, the
- * typed `bp/*` unit recipe brief, and Pass-2 retry eligibility of recoverable `bp/*` units. Hermetic, < 2s.
+ * typed `bp/*` unit recipe brief, and Pass-2 retry eligibility of recoverable `bp/*` units. BH24: `refuted_clean` and the
+ * Turn-0 lane settlement derive ONLY from `turn0RefutationEvidence` (GraphQL UNAUTHENTICATED / UNAUTHORIZED stays
+ * repairable; null evidence never settles `refuted`). Hermetic, < 2s.
  */
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
@@ -14,6 +16,8 @@ import {
   KERNEL_EVALUATIONS_EVENT,
   withTurn0Receipt,
   type BlueprintRecipeExecutorDeps,
+  type BlueprintTurn0Result,
+  type Turn0RecipeDiagnostic,
   type Turn0VerifyContext,
   type Turn0VerifyResult,
 } from '../src/server/engine/blueprint-recipe-executor.ts'
@@ -21,6 +25,11 @@ import type { CamVerificationRecipeV1 } from '../src/server/engine/code-auditor-
 import type { PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
 import { swarmClaimKey, type SwarmWorkUnit } from '../src/server/engine/swarm-blackboard.ts'
 import { blueprintWorkUnit, SwarmFrontierLedger } from '../src/server/engine/swarm-unit-planning.ts'
+import {
+  BLUEPRINT_OUTCOME_SETTLED_EVENT,
+  turn0RefutationEvidence,
+} from '../src/server/engine/swarm-blueprint-settlement.ts'
+import { SwarmBlueprintTurn0Lane } from '../src/server/engine/swarm-blueprint-turn0.ts'
 import type { VerifyFindingArgs } from '../src/server/engine/tools/verify-finding.ts'
 
 const ORIGIN = 'http://app.test'
@@ -352,13 +361,109 @@ describe('BlueprintRecipeExecutor classification', () => {
     assert.equal(isRecoverableTurn0Failure(res.diagnostic), false)
   })
 
-  it('GraphQL FORBIDDEN / UNAUTHORIZED error extensions on a 200 are genuine denial -> refuted_clean', async () => {
-    for (const code of ['FORBIDDEN', 'UNAUTHORIZED']) {
+  it('GraphQL FORBIDDEN error extension on a 200 is genuine denial -> refuted_clean', async () => {
+    const preview = JSON.stringify({
+      errors: [{ message: 'no', extensions: { code: 'FORBIDDEN' } }],
+    })
+    const res = await classify(rejected('probe_not_ok_or_empty_data', { status: 200 }, preview))
+    assert.equal(res.outcome, 'refuted_clean')
+    assert.equal(res.diagnostic?.graphqlErrorCode, 'FORBIDDEN')
+    assert.equal(turn0RefutationEvidence(res.diagnostic)?.kind, 'graphql_forbidden')
+  })
+
+  it('BH24: GraphQL UNAUTHENTICATED / UNAUTHORIZED alone is a setup failure, never refuted_clean', async () => {
+    for (const code of ['UNAUTHENTICATED', 'UNAUTHORIZED', 'unauthenticated']) {
       const preview = JSON.stringify({ errors: [{ message: 'no', extensions: { code } }] })
-      const res = await classify(rejected('probe_not_ok_or_empty_data', { status: 200 }, preview))
-      assert.equal(res.outcome, 'refuted_clean', code)
-      assert.equal(res.diagnostic?.graphqlErrorCode, code)
+      for (const probe of [{ status: 200 }, { status: 200, graphqlErrorCode: code }]) {
+        const res = await classify(rejected('graphql_error_unclassified', probe, preview))
+        assert.equal(res.outcome, 'repair_fallback', code)
+        assert.equal(res.diagnostic?.graphqlErrorCode, code.toUpperCase())
+        assert.equal(turn0RefutationEvidence(res.diagnostic), null, code)
+        assert.equal(
+          withTurn0Receipt(unit(), res).turn0Diagnostic,
+          res.diagnostic,
+          'repair hunter gets the receipt',
+        )
+      }
     }
+  })
+
+  it('BH24: refuted_clean <=> direct-denial turn0RefutationEvidence (one authoritative rule, no split brain)', async () => {
+    const gql = (code: string) =>
+      JSON.stringify({ errors: [{ message: 'no', extensions: { code } }] })
+    const cases: Array<[string, Turn0VerifyResult['probe'], string]> = [
+      ['probe_not_ok_or_empty_data', { status: 401 }, ''],
+      ['probe_not_ok_or_empty_data', { status: 403 }, ''],
+      ['probe_not_ok_or_empty_data', { status: 200 }, gql('FORBIDDEN')],
+      ['probe_not_ok_or_empty_data', { status: 200 }, gql('UNAUTHENTICATED')],
+      ['probe_not_ok_or_empty_data', { status: 200 }, gql('UNAUTHORIZED')],
+      ['probe_not_ok_or_empty_data', { status: 400 }, ''],
+      ['probe_not_ok_or_empty_data', { status: 422 }, ''],
+      ['probe_not_ok_or_empty_data', { status: 404 }, ''],
+      ['probe_not_ok_or_empty_data', { status: 500 }, ''],
+      ['control_not_denied', { status: 200 }, ''],
+      ['preflight_no_victim_setup', { status: 403 }, ''],
+    ]
+    for (const [code, probe, preview] of cases) {
+      const res = await classify(rejected(code, probe, preview))
+      const evidence = turn0RefutationEvidence(res.diagnostic)
+      const direct = evidence !== null && evidence.kind !== 'kernel_refuted'
+      assert.equal(res.outcome === 'refuted_clean', direct, JSON.stringify([code, probe, preview]))
+      if (res.outcome === 'refuted_clean') assert.notEqual(evidence, null)
+      // Pass-2 eligibility never admits a genuine denial.
+      if (evidence) assert.equal(isRecoverableTurn0Failure(res.diagnostic), false)
+    }
+  })
+
+  it('BH24: the Turn-0 lane never settles `refuted` on null evidence (fail-closed -> repair hunter)', async () => {
+    const events: Array<[string, Record<string, unknown>]> = []
+    const lane = new SwarmBlueprintTurn0Lane({
+      executeTool: async () => '',
+      onConfirmed: () => {},
+      onDrained: () => {},
+      signal: new AbortController().signal,
+      emit: (type, data) => events.push([type, data as Record<string, unknown>]),
+    })
+    const u = unit()
+    const settle = async (diagnostic: Turn0RecipeDiagnostic) => {
+      const result: BlueprintTurn0Result = {
+        module: u.module,
+        claimKey: swarmClaimKey(ORIGIN, u.module),
+        outcome: 'refuted_clean',
+        verifyMode: 'witness_replay',
+        durationMs: 1,
+        diagnostic,
+      }
+      // A forged `refuted_clean` (the pre-BH24 split brain): the lane must re-derive from the evidence helper.
+      Object.assign(lane, { executor: { execute: async () => result } })
+      let repaired: SwarmWorkUnit | undefined
+      let settled: string | undefined
+      await new Promise<void>(done => {
+        lane.submit(u, {
+          repair: unit => ((repaired = unit), done()),
+          settled: outcome => ((settled = outcome), done()),
+        })
+      })
+      return { repaired, settled }
+    }
+    const ZERO_STATS = { queued: 0, launched: 0, confirmed: 0, refuted: 0, inconclusive: 0 }
+    const base = {
+      failedStage: 'verify',
+      reasonCode: 'graphql_error_unclassified',
+      probeStatus: 200,
+    }
+    for (const graphqlErrorCode of ['UNAUTHENTICATED', 'UNAUTHORIZED']) {
+      const out = await settle({ ...base, graphqlErrorCode })
+      assert.equal(out.settled, undefined, graphqlErrorCode)
+      assert.equal(out.repaired?.turn0Diagnostic?.graphqlErrorCode, graphqlErrorCode)
+    }
+    assert.equal(lane.mergeStats(ZERO_STATS).refuted, 0, 'never damped live_refuted')
+    assert.equal(events.filter(([t]) => t === BLUEPRINT_OUTCOME_SETTLED_EVENT).length, 0)
+    const forbidden = await settle({ ...base, graphqlErrorCode: 'FORBIDDEN' })
+    assert.equal(forbidden.settled, 'refuted')
+    assert.equal(lane.mergeStats(ZERO_STATS).refuted, 1)
+    const ev = events.find(([t]) => t === BLUEPRINT_OUTCOME_SETTLED_EVENT)?.[1]
+    assert.equal(ev?.refutationKind, 'graphql_forbidden')
   })
 
   it('malformed 400 / 422 / 404 are repair_fallback with a structured diagnostic (never refuted_clean)', async () => {

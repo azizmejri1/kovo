@@ -10,8 +10,8 @@
  *      compiled Mode D script, `host_claim` as the recipe's host-claim args;
  *   3. classify strictly:
  *      - `confirmed`       the kernel confirmed (zero LLM turns);
- *      - `refuted_clean`   genuine target denial of the attacker probe (HTTP 401 / 403, GraphQL FORBIDDEN /
- *                          UNAUTHORIZED / UNAUTHENTICATED), never on 400 / 404 / 422 / ceremony / `preflight_*`;
+ *      - `refuted_clean`   direct target denial per `turn0RefutationEvidence` (HTTP 401 / 403, GraphQL FORBIDDEN), never
+ *                          on GraphQL UNAUTHENTICATED / UNAUTHORIZED alone, 400 / 404 / 422 / ceremony / `preflight_*`;
  *      - `repair_fallback` everything else (incl. timeout / transport error), carrying a structured
  *                          `Turn0RecipeDiagnostic` (stage, code, status, missing setup, bounded reason excerpt) that
  *                          leads the Turn-1 repair hunter's kickoff.
@@ -22,6 +22,7 @@ import {
   TURN0_RECIPE_CONCURRENCY,
   TURN0_RECIPE_TIMEOUT_MS,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
+import { REFUTED_KERNEL_REJECT_CODES } from '../verify/leads/refuted-reject-codes.ts'
 import type { ReproducerStep } from './captured-fork-source.ts'
 import type {
   CamRecipeActor,
@@ -31,7 +32,10 @@ import type {
 } from './code-auditor-recipe.ts'
 import type { PersonaObjectEntry, PersonaObjectQuery } from './persona-object-ledger.ts'
 import type { SwarmWorkUnit } from './swarm-blackboard.ts'
-import type { BlueprintTurn0Diagnostic } from './swarm-blueprint-settlement.ts'
+import type {
+  BlueprintRefutationEvidence,
+  BlueprintTurn0Diagnostic,
+} from './swarm-blueprint-settlement.ts'
 import type { VerifyFindingArgs, VerifyFindingOutcome } from './tools/verify-finding.ts'
 
 /** Structured Turn-0 receipt: the settlement receipt + repair facts (secret-free; never raw bodies or probe strings). */
@@ -61,20 +65,10 @@ export const KERNEL_EVALUATIONS_EVENT = 'swarm.verify_finding.kernel_evaluations
 // kovo-cap: render:turn0-reason-excerpt (repair-hunter kickoff fact, never a raw body)
 export const TURN0_REASON_EXCERPT_CHARS = 160
 
-// ---- Shared classifier (the ONE denial / recoverability rule: executor + Pass-2 retry in `swarm-unit-planning.ts`).
+// ---- Shared classifier: the ONE genuine-denial rule (executor `refuted_clean`, Pass-2 retry in
+// `swarm-unit-planning.ts`, Turn-0 lane + hunter settlement in `swarm-blueprint-settlement.ts`, which re-exports it).
 
-/** Genuine target denial of a Turn-0 probe: HTTP 401 / 403 or a GraphQL auth error extension. */
-export const TURN0_DENIAL_STATUSES: ReadonlySet<number> = new Set([401, 403])
-export const TURN0_DENIAL_GRAPHQL_CODES: ReadonlySet<string> = new Set([
-  'FORBIDDEN',
-  'UNAUTHORIZED',
-  'UNAUTHENTICATED',
-])
 type Turn0Facts = Pick<BlueprintTurn0Diagnostic, 'probeStatus' | 'graphqlErrorCode' | 'reasonCode'>
-
-export const isTurn0Denial = (d: Partial<Turn0Facts> | undefined): boolean =>
-  (d?.probeStatus !== undefined && TURN0_DENIAL_STATUSES.has(d.probeStatus)) ||
-  TURN0_DENIAL_GRAPHQL_CODES.has(d?.graphqlErrorCode?.trim().toUpperCase() ?? '')
 
 /** Probe statuses that are a malformed request, never refutation (repairable shape / route errors). */
 const CEREMONY_STATUSES: ReadonlySet<number> = new Set([400, 404, 422])
@@ -93,10 +87,42 @@ const CEREMONY_CODES: ReadonlySet<string> = new Set([
 const isCeremonyCode = (code: string): boolean =>
   code.startsWith('preflight_') || CEREMONY_CODES.has(code)
 
+/** Probe statuses that are the target's own authorization denial (a 400 / 404 / 5xx is no refutation). */
+const DENIAL_STATUSES: ReadonlySet<number> = new Set([401, 403])
+const GRAPHQL_FORBIDDEN = 'FORBIDDEN'
+
+/** Exact membership in the kernel's refuted-class reject codes (an unclassified code is NOT refutation here). */
+export const isRefutedKernelCode = (code: unknown): code is string =>
+  typeof code === 'string' &&
+  Object.prototype.hasOwnProperty.call(REFUTED_KERNEL_REJECT_CODES, code.trim().toLowerCase())
+
+/**
+ * Pure: the genuine denial a Turn-0 receipt recorded, `null` for a ceremony / schema / transport failure. Accepts ONLY
+ * HTTP 401 / 403, GraphQL `FORBIDDEN`, or a refuted-class kernel code on an exercised (non-ceremony) probe: GraphQL
+ * `UNAUTHENTICATED` / `UNAUTHORIZED` alone on an authenticated principal probe is a credential / setup failure, never
+ * authorization denial.
+ */
+export function turn0RefutationEvidence(
+  diag: Partial<Turn0Facts> | undefined,
+): BlueprintRefutationEvidence | null {
+  if (!diag) return null
+  if (typeof diag.probeStatus === 'number' && DENIAL_STATUSES.has(diag.probeStatus))
+    return { source: 'turn0', kind: 'http_denial', code: `http_${diag.probeStatus}` }
+  if (diag.graphqlErrorCode?.trim().toUpperCase() === GRAPHQL_FORBIDDEN)
+    return { source: 'turn0', kind: 'graphql_forbidden', code: GRAPHQL_FORBIDDEN }
+  // A malformed / unrouted probe (400 / 404 / 422) or a ceremony reject never exercised the guard: no evidence of safety.
+  const ceremony =
+    (typeof diag.probeStatus === 'number' && CEREMONY_STATUSES.has(diag.probeStatus)) ||
+    isCeremonyCode(diag.reasonCode?.trim().toLowerCase() ?? '')
+  if (!ceremony && isRefutedKernelCode(diag.reasonCode))
+    return { source: 'turn0', kind: 'kernel_refuted', code: diag.reasonCode.trim().toLowerCase() }
+  return null
+}
+
 /** Pass-2 retry eligibility of a `bp/*` unit: its Turn-0 receipt failed ONLY on a recoverable ceremony error. */
 export const isRecoverableTurn0Failure = (d: Turn0Facts | undefined): boolean =>
   !!d &&
-  !isTurn0Denial(d) &&
+  turn0RefutationEvidence(d) === null &&
   (isCeremonyCode(d.reasonCode) ||
     (d.probeStatus !== undefined && CEREMONY_STATUSES.has(d.probeStatus)))
 
@@ -496,7 +522,12 @@ export function classifyTurn0Verdict(
         ...(status !== undefined ? { probeStatus: status } : {}),
         ...(gqlCode ? { graphqlErrorCode: gqlCode } : {}),
       }
-  return { outcome: isTurn0Denial(diagnostic) ? 'refuted_clean' : 'repair_fallback', diagnostic }
+  // Fail closed: `refuted_clean` ONLY on the authoritative evidence of a direct target denial (a GraphQL
+  // UNAUTHENTICATED / UNAUTHORIZED on an authenticated probe is a credential / setup failure: it stays repairable). A
+  // `kernel_refuted` receipt gets one bounded repair hunter, seeded with that same evidence by the settlement.
+  const evidence = turn0RefutationEvidence(diagnostic)
+  const refuted = evidence !== null && evidence.kind !== 'kernel_refuted'
+  return { outcome: refuted ? 'refuted_clean' : 'repair_fallback', diagnostic }
 }
 
 // ---- Executor.
