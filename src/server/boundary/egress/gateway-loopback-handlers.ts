@@ -587,11 +587,12 @@ export async function handleLoopbackConnect(
   }
 
   // In local-lab mode, Chromium may tunnel `ws://` via CONNECT to a port allowlisted as `http://`.
+  // `allowedOrigins` is folded into the intersecting `allowOrigin` below, so the derived policy drops it.
+  const { allowedOrigins: _intersectedOrigins, ...policySansOrigins } = policy
   const effectivePolicy: EgressPolicy =
     allowLocalLab && (policy.allowOrigin || policy.allowedOrigins)
       ? {
-          ...policy,
-          allowedOrigins: undefined,
+          ...policySansOrigins,
           allowOrigin: (origin, method, url) => {
             const checkOne = (o: string): boolean => {
               // H10-egress: intersect allowedOrigins AND allowOrigin when both are set.

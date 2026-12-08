@@ -544,7 +544,7 @@ export abstract class BrokerH1ExchangeBase extends BrokerH2ExchangeBase {
             headers: s.outboundHeaders,
             // Binary multipart bodies are staged as a Buffer; the raw dialer writes a Buffer verbatim, while every
             // non-broker transport consumer keeps the shared string-typed wire contract (one documented bridge).
-            body: s.hopBody as string | undefined,
+            ...(s.hopBody !== undefined ? { body: s.hopBody as string } : {}),
             maxBodyBytes: Math.min(req.maxBodyBytes ?? defaultMaxBodyBytes, hardMaxBodyBytes),
             readBody: true,
             rejectUnauthorized: this.options.rejectUnauthorized ?? true,

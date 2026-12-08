@@ -130,7 +130,7 @@ export function mintExecutionAttestationNonce(): string {
  * can never flip `verified` without presenting the exact host-minted nonce through `exposeBinding`.
  */
 export function createHostExecutionAttestor(options: {
-  nonce?: string
+  nonce?: string | undefined
   bindingName?: string
   expectedOrigin?: string | null
 } = {}): HostExecutionAttestor {
@@ -233,9 +233,9 @@ export function createHostExecutionAttestor(options: {
  */
 export function buildVerifiedTraceSinks(input: {
   attestation: BrowserExecutionAttestation | null | undefined
-  executedSentinels?: readonly string[]
-  title?: string | null
-  domSinkTraces?: readonly BrowserDomSinkTrace[]
+  executedSentinels?: readonly string[] | undefined
+  title?: string | null | undefined
+  domSinkTraces?: readonly BrowserDomSinkTrace[] | undefined
 }): string[] {
   const att = input.attestation
   if (!att || att.verified !== true || att.callbackCount < 1 || !att.nonce || att.nonce.length < 16) {

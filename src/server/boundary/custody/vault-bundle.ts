@@ -59,9 +59,10 @@ export interface PersonaCredentialFrame {
 
 export interface MintedPersonaSession {
   headerType: 'cookie' | 'bearer' | 'header'
-  headerName?: string
+  headerName?: string | undefined
   value: string
-  expiresAt?: number
+  /** `undefined` = no known expiry (JSON persistence drops it). */
+  expiresAt?: number | undefined
   adapterUsed: string
   /**
    * Additional sensitive tokens associated with this persona's login session

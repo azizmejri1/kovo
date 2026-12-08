@@ -25,15 +25,15 @@ export interface ChromiumPlaywrightLauncher<TBrowser> {
 
 export interface ChromiumLaunchArgOptions {
   /** Explicit insecure opt-in (`KOVO_INSECURE_NO_SANDBOX=1`). */
-  insecureNoSandbox?: boolean
+  insecureNoSandbox?: boolean | undefined
   /** Optional environment override (used when `insecureNoSandbox` is omitted). */
-  env?: NodeJS.ProcessEnv
+  env?: NodeJS.ProcessEnv | undefined
   /**
    * Optional hostname -> validated addresses map resolved once before launch.
    * Chromium is pinned to the first validated address with `--host-resolver-rules`;
    * every other name fails closed to `~NOTFOUND` while allowing the host loopback proxy (`127.0.0.1`).
    */
-  pinnedHosts?: ReadonlyMap<string, readonly string[]>
+  pinnedHosts?: ReadonlyMap<string, readonly string[]> | undefined
 }
 
 const CHROMIUM_SANDBOX_FAILURE_RE =

@@ -377,10 +377,10 @@ export interface CreateBrowserSessionPersonaInput {
   originAllowlist: string[]
   /** Either a raw Playwright storageState object/JSON string or a wrapped BrowserStorageBundle. */
   storageState: unknown
-  observedHeaders?: Record<string, string>
-  verifyPath?: string
-  refreshIntervalSec?: number
-  canaryMarkers?: string[]
+  observedHeaders?: Record<string, string> | undefined
+  verifyPath?: string | undefined
+  refreshIntervalSec?: number | undefined
+  canaryMarkers?: string[] | undefined
 }
 
 function collectProjectScopeAnchorOrigins(storage: Store, projectId: string): Set<string> {
@@ -501,10 +501,10 @@ export interface UpdateBrowserSessionPersonaInput {
   originAllowlist: string[]
   /** Optional replacement Playwright storageState or BrowserStorageBundle; omit to keep existing. */
   storageState?: unknown
-  observedHeaders?: Record<string, string>
-  verifyPath?: string
-  refreshIntervalSec?: number
-  canaryMarkers?: string[]
+  observedHeaders?: Record<string, string> | undefined
+  verifyPath?: string | undefined
+  refreshIntervalSec?: number | undefined
+  canaryMarkers?: string[] | undefined
 }
 
 export function updateBrowserSessionPersona(

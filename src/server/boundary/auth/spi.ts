@@ -29,13 +29,13 @@ export interface CredentialAuthRequest {
   readonly email: string
   readonly password: string
   readonly targetOrigin: string
-  readonly signal?: AbortSignal
+  readonly signal?: AbortSignal | undefined
   readonly tenantId: string | null
   readonly persist: boolean
   /** Clerk Frontend API origin discovered by `auto` detection (`null` when not detected). */
   readonly detectedClerkFapiOrigin: string | null
   /** Supabase origin/anon key discovered by `auto` detection. */
-  readonly detectedSupabase?: { origin: string | null; apiKey: string | null }
+  readonly detectedSupabase?: { origin: string | null; apiKey: string | null } | undefined
 }
 
 /** Captured browser-session refresh request (`loginConfig.adapter === 'browser_session'`). */
@@ -45,9 +45,9 @@ export interface BrowserSessionAuthRequest {
   readonly config: BrowserSessionLoginConfig
   /** Default target origin (`persona.originAllowlist[0]`); adapters may prefer a configured verify origin. */
   readonly defaultTargetOrigin: string
-  readonly signal?: AbortSignal
+  readonly signal?: AbortSignal | undefined
   readonly tenantId: string | null
-  readonly runId?: string
+  readonly runId?: string | undefined
   readonly persist: boolean
 }
 

@@ -24,10 +24,9 @@ export interface DerivedCapabilityMeta {
   derivedFromCapabilityId?: DerivedCapabilityHandle; defaultHeaderName?: string; defaultCookieName?: string; allowedOrigins?: readonly string[]
 }
 export interface DerivedCapabilityVaultOptions { runId: string; persistPath?: string; defaultTtlMs?: number | null; maxEntries?: number; maxSealAttempts?: number; now?: () => number }
-export interface SealDerivedCapabilityInput {
-  hopReceiptId: string; slot: string; rawValue: string; kind?: DerivedSecretKind; ttlMs?: number | null; derivedFromCapabilityId?: DerivedCapabilityHandle
-  defaultHeaderName?: string; defaultCookieName?: string; allowedOrigins?: readonly string[]; sourceProvenance?: CapabilitySourceProvenance
-}
+export interface SealDerivedCapabilityInput { hopReceiptId: string; slot: string; rawValue: string; kind?: DerivedSecretKind
+  ttlMs?: number | null | undefined; derivedFromCapabilityId?: DerivedCapabilityHandle; defaultHeaderName?: string
+  defaultCookieName?: string; allowedOrigins?: readonly string[] | undefined; sourceProvenance?: CapabilitySourceProvenance }
 export interface MatchedSealedHandle { handleId: DerivedCapabilityHandle; rawDigest: string }
 export interface MatchSealedHandlesInput { runId?: string; targetOrigin?: string; parts: readonly string[]; minLength?: number }
 
@@ -138,7 +137,7 @@ function cloneProvenance(prov: CapabilitySourceProvenance | undefined): Capabili
   return prov ? { ...prov } : null
 }
 interface VaultInternals {
-  readonly runId: string; readonly persistPath?: string; readonly defaultTtlMs: number | null
+  readonly runId: string; readonly persistPath?: string | undefined; readonly defaultTtlMs: number | null
   readonly maxEntries: number; readonly maxSealAttempts: number; sealAttempts: number; readonly now: () => number
   readonly entries: Map<DerivedCapabilityHandle, SealedEntry>; readonly scrubHistory: Map<string, ScrubRecord>
   readonly sealedDigests: Map<DerivedCapabilityHandle, string>
@@ -150,7 +149,8 @@ function getInternals(vault: DerivedCapabilityVault): VaultInternals {
   return state
 }
 
-function resolveActiveEntry(vault: DerivedCapabilityVault, handle: string, opts?: { runId?: string; targetOrigin?: string }): SealedEntry {
+function resolveActiveEntry(vault: DerivedCapabilityVault, handle: string,
+  opts?: { runId?: string | undefined; targetOrigin?: string }): SealedEntry {
   const state = getInternals(vault)
   assertCustody(opts?.runId === undefined || opts.runId === state.runId, 'RUN_MISMATCH', `Vault runId "${state.runId}" != "${opts?.runId}".`)
   assertCustody(isDerivedCapabilityHandle(handle), 'INVALID_HANDLE', `Malformed derived capability handle "${handle}".`)

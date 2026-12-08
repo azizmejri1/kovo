@@ -261,8 +261,15 @@ export function isDurableRouteLeaseEligible(
     context?: LeaseMatchContext
   } = {},
 ): boolean {
+  // The classification is authoritative for these facts: drop the context's copies so an absent fact stays absent.
+  const {
+    hasMultipart: _contextMultipart,
+    isStructuralMutation: _contextStructural,
+    mutationKind: _contextMutationKind,
+    ...context
+  } = options.context ?? {}
   return evaluateLeaseEligibility({
-    ...options.context,
+    ...context,
     scope: options.scope ?? 'route',
     method: classification.effectiveMethod ?? 'POST',
     effectiveMethod: classification.effectiveMethod ?? 'POST',
@@ -272,9 +279,13 @@ export function isDurableRouteLeaseEligible(
     hasOverCapBody: classification.hasOverCapBody,
     overrideScanIncomplete: classification.overrideScanIncomplete,
     hasOverrideRisk: classification.hasOverrideRisk,
-    hasMultipart: classification.hasMultipart,
-    isStructuralMutation: classification.isStructuralMutation,
-    mutationKind: classification.kind,
+    ...(classification.hasMultipart !== undefined
+      ? { hasMultipart: classification.hasMultipart }
+      : {}),
+    ...(classification.isStructuralMutation !== undefined
+      ? { isStructuralMutation: classification.isStructuralMutation }
+      : {}),
+    ...(classification.kind !== undefined ? { mutationKind: classification.kind } : {}),
     isRaceBurst: options.isRaceBurst === true,
   }).eligible
 }

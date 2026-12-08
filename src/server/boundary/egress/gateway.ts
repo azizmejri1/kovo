@@ -318,9 +318,8 @@ export async function egressFetch(
     for (let hop = 0; ; hop += 1) {
       ks.assertAllowed(tenantId)
       // Only the initial hop may use caller-supplied `pinnedAddresses`; redirect hops MUST resolve fresh.
-      const hopPolicy: EgressPolicy = hop === 0
-        ? policy
-        : { ...policy, pinnedAddresses: undefined }
+      const { pinnedAddresses: _initialHopPins, ...freshHopPolicy } = policy
+      const hopPolicy: EgressPolicy = hop === 0 ? policy : freshHopPolicy
       const validated = await resolveAndValidateHost(currentUrl, hopPolicy, method)
       ks.assertAllowed(tenantId)
       policy.onAllow?.({

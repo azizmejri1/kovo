@@ -339,7 +339,7 @@ export function admitScopeContract(
       headers: normalizedHeaders,
       ...(confirmedGraphqlEndpoints !== undefined ? { confirmedGraphqlEndpoints } : {}),
       ...(derivedStaging ? { derivedEnvironmentMode: true } : {}),
-      redirectHop: request.redirectHop,
+      ...(request.redirectHop !== undefined ? { redirectHop: request.redirectHop } : {}),
       hook: request.scopeHook ?? null,
       surface: request.surface ?? (kind === 'browser' ? 'browser' : 'broker'),
     })

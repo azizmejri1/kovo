@@ -72,7 +72,7 @@ interface PersonaSessionPoolEntry {
   generation: number
   refresh?: (signal?: AbortSignal) => Promise<MintedPersonaSession | null>
   onRefreshError?: (error: unknown) => void
-  inFlight?: Promise<PersonaSessionRefreshOutcome>
+  inFlight?: Promise<PersonaSessionRefreshOutcome> | undefined
   refreshCount: number
   lastRefreshedAt: number
   consecutiveFailures: number
@@ -97,7 +97,7 @@ export class PersonaSessionCloneImpl implements PersonaSessionClone {
   constructor(handle: string, entry: PersonaSessionPoolEntry, id?: string) {
     this.id = id ?? `clone-${handle}-${Math.random().toString(36).slice(2, 10)}`
     this.handle = handle
-    this.runId = entry.runId
+    if (entry.runId !== undefined) this.runId = entry.runId
     this.entry = entry
     this.seenGeneration = entry.generation
     this.lastServedGeneration = entry.generation
@@ -139,7 +139,9 @@ export class PersonaSessionCloneImpl implements PersonaSessionClone {
     if (!this.localCookies.length) return this.entry.session
     const base = this.entry.session
     const baseBundle = promoteFlatSessionBundle(base, this.entry.allowlist, base.headerName)
-    return { ...base, bundle: mergeBundleCookies(baseBundle, this.localCookies) }
+    const { bundle: _flatBundle, ...rest } = base
+    const bundle = mergeBundleCookies(baseBundle, this.localCookies)
+    return bundle ? { ...rest, bundle } : rest
   }
 
   headersFor(origin: string): Record<string, string> | null {

@@ -76,9 +76,9 @@ export interface ResolvedPersona {
   secretMtimeMs?: number
   secretIno?: number
   secretHistory?: string[]
-  sessionPath?: string
-  sessionMtimeMs?: number
-  sessionIno?: number
+  sessionPath?: string | undefined
+  sessionMtimeMs?: number | undefined
+  sessionIno?: number | undefined
   session?: MintedPersonaSession | null
   /** Operator-supplied extra headers sent alongside a static persona's primary credential (0600 `.headers` sidecar). */
   extraHeaders?: Record<string, string>

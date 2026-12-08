@@ -180,6 +180,7 @@ export async function dialPinnedHttp2(
         targetStream.once('end', () => {
           try {
             const body = Buffer.concat(chunks).toString('utf8')
+            const egressIp = socketEgressIp(activeSocket)
             const outHeaders = Object.create(null) as Record<string, string>
             for (const [k, v] of Object.entries(rawHeaders)) {
               if (!RESERVED_PROTO_HEADER_KEYS.has(k.toLowerCase())) outHeaders[k] = v
@@ -196,7 +197,7 @@ export async function dialPinnedHttp2(
               bodyBytes: captured,
               bodyTruncated: truncated,
               pinnedAddress: pinned.address,
-              ...(socketEgressIp(activeSocket) ? { egressIp: socketEgressIp(activeSocket) } : {}),
+              ...(egressIp ? { egressIp } : {}),
               durationMs: Date.now() - started,
             })
           } catch (err) {

@@ -104,13 +104,14 @@ export function resolveTransportConfig(
     if (!headerProfile.userAgent && fromEnv.userAgent) headerProfile.userAgent = fromEnv.userAgent
   }
 
+  const effectiveProxy = overrides.proxy ?? proxy
+  const effectiveMtls = overrides.mtls ?? mtls
+  const effectiveHeaderProfile = overrides.headerProfile ?? headerProfile
   return {
     http2: overrides.http2 ?? envHttp2 ?? false,
-    ...(overrides.proxy ?? proxy ? { proxy: overrides.proxy ?? proxy } : {}),
-    ...(overrides.mtls ?? mtls ? { mtls: overrides.mtls ?? mtls } : {}),
-    ...(overrides.headerProfile ?? headerProfile
-      ? { headerProfile: overrides.headerProfile ?? headerProfile }
-      : {}),
+    ...(effectiveProxy ? { proxy: effectiveProxy } : {}),
+    ...(effectiveMtls ? { mtls: effectiveMtls } : {}),
+    ...(effectiveHeaderProfile ? { headerProfile: effectiveHeaderProfile } : {}),
     ...(overrides.http2MaxSessions !== undefined ? { http2MaxSessions: overrides.http2MaxSessions } : {}),
   }
 }

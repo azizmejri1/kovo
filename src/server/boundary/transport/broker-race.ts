@@ -15,7 +15,7 @@ import { extractTlsMetadata, RaceBarrier } from './transport.ts'
 import { withAbort } from './wire-helpers.ts'
 import { resolveGrantMaxRps } from './broker-admission-helpers.ts'
 import { BrokerHttpBase } from './broker-http.ts'
-import { observed } from './broker-helpers.ts'
+import { observed, preferredPinnedAddress } from './broker-helpers.ts'
 import {
   BrokerCircuitOpen,
   BrokerDenied,
@@ -248,10 +248,10 @@ export abstract class BrokerRaceBase extends BrokerHttpBase {
         localLab,
       )
       check()
-      const chosenAddress = addresses.find(a => a.family === 4) ?? addresses[0]
+      const chosenAddress = preferredPinnedAddress(addresses)
       const hopTargetClass = classifyTargetClass(url.origin, {
         allowLocalLab: localLab,
-        targetClassOverride,
+        ...(targetClassOverride !== undefined ? { targetClassOverride } : {}),
       })
       const release = await this.admitWithinBudget(url.origin, signal, deadline, () =>
         this.acquireSlot(
@@ -263,7 +263,7 @@ export abstract class BrokerRaceBase extends BrokerHttpBase {
           localLab,
           scopeRunKey,
           {
-            resolvedIp: chosenAddress?.address,
+            resolvedIp: chosenAddress.address,
             targetClassOverride,
             storage: grant.storage,
             admissionBudgetMs: 15_000,
@@ -450,8 +450,8 @@ export abstract class BrokerRaceBase extends BrokerHttpBase {
         origin: string
         method: string
         path: string
-        persona?: string
-        secrets?: readonly NamedSecret[]
+        persona?: string | undefined
+        secrets?: readonly NamedSecret[] | undefined
       }
     >()
     for (const { req, prepared } of preparedList) {
@@ -657,7 +657,7 @@ export abstract class BrokerRaceBase extends BrokerHttpBase {
           path: '/',
         },
       )
-      const picked = addresses.find(a => a.family === 4) ?? addresses[0]
+      const picked = preferredPinnedAddress(addresses)
       const inspector = this.options.tlsInspector ?? defaultTlsInspector
 
       ks.assertAllowed(grant.tenantId ?? null)

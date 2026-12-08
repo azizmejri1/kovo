@@ -152,13 +152,13 @@ function sessionStepActions(step: BrowserSessionStep): BrowserInteractiveAction[
       actions.push({
         type: 'wait_for_selector',
         selector: step.selector,
-        timeoutMs: step.waitAfterLoadMs,
+        ...(step.waitAfterLoadMs !== undefined ? { timeoutMs: step.waitAfterLoadMs } : {}),
       })
     } else if (step.action === 'wait_for_xhr') {
       actions.push({
         type: 'wait_for_xhr',
-        urlPattern: step.urlPattern,
-        timeoutMs: step.waitAfterLoadMs,
+        ...(step.urlPattern !== undefined ? { urlPattern: step.urlPattern } : {}),
+        ...(step.waitAfterLoadMs !== undefined ? { timeoutMs: step.waitAfterLoadMs } : {}),
       })
     } else if (step.action === 'evaluate_builtin' && step.builtinCheck) {
       actions.push({ type: 'evaluate_builtin', builtinCheck: step.builtinCheck })

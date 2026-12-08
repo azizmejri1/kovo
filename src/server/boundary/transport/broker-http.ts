@@ -97,7 +97,11 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
   protected prepareHttpRequest(
     req: BrokerHttpRequest,
     grant: Grant,
-    options: { raceBurst?: boolean; preAdmitted?: AdmissionDecision; kind?: 'http' | 'http2' } = {},
+    options: {
+      raceBurst?: boolean
+      preAdmitted?: AdmissionDecision | undefined
+      kind?: 'http' | 'http2'
+    } = {},
   ): {
     initialOrigin: string
     url: URL
@@ -371,8 +375,10 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
       refreshedHeaders,
       extraSecrets,
       isolatedSessions: this.isolatedSessions,
-      mintIsolatedSession: this.mintIsolatedSessionHandler,
-      raceBurst,
+      ...(this.mintIsolatedSessionHandler !== undefined
+        ? { mintIsolatedSession: this.mintIsolatedSessionHandler }
+        : {}),
+      ...(raceBurst !== undefined ? { raceBurst } : {}),
     })
   }
 
@@ -386,16 +392,19 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     jar: SessionJar | undefined
   }) {
     const { req, grant, initialOrigin, urlOrigin, personaHandle, isolatedKey, jar } = params
+    const reauthRunId = req.runId ?? grant.scopePolicy?.runId ?? undefined
     return refreshBrokerPersonaHeadersForRetry({
       runId: this.resolveScopeRunKey(req, grant),
-      reauthRunId: req.runId ?? grant.scopePolicy?.runId ?? undefined,
+      ...(reauthRunId !== undefined ? { reauthRunId } : {}),
       initialOrigin,
       urlOrigin,
       personaHandle,
       isolatedKey,
       isolatedSessions: this.isolatedSessions,
-      mintIsolatedSession: this.mintIsolatedSessionHandler,
-      reauthHandler: this.reauthHandler,
+      ...(this.mintIsolatedSessionHandler !== undefined
+        ? { mintIsolatedSession: this.mintIsolatedSessionHandler }
+        : {}),
+      ...(this.reauthHandler !== undefined ? { reauthHandler: this.reauthHandler } : {}),
       rebuildSharedHeaders: () => {
         const p = grant.personas?.get(personaHandle)
         return p ? buildPersonaHeader(p, initialOrigin) : null
@@ -468,10 +477,10 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     let originalJwt = ''
     for (const [k, v] of Object.entries(hdrs)) {
       if (k.toLowerCase() === 'authorization') {
-        const m = /^Bearer\s+(\S+)$/i.exec(v.trim())
-        if (m && m[1].split('.').length === 3) {
+        const bearer = /^Bearer\s+(\S+)$/i.exec(v.trim())?.[1]
+        if (bearer !== undefined && bearer.split('.').length === 3) {
           jwtSource = { kind: 'header', key: k }
-          originalJwt = m[1]
+          originalJwt = bearer
           break
         }
       }
@@ -495,10 +504,15 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     }
 
     const parts = originalJwt.split('.')
-    if (parts.length !== 3) {
+    const [headerB64, payloadB64, sigB64] = parts
+    if (
+      parts.length !== 3 ||
+      headerB64 === undefined ||
+      payloadB64 === undefined ||
+      sigB64 === undefined
+    ) {
       deny('Persona credential is not a valid 3-part JWT.')
     }
-    const [headerB64, payloadB64, sigB64] = parts
     const header = decodeJwtSegmentJson(headerB64)
     const payload = decodeJwtSegmentJson(payloadB64)
     if (!header || !payload) {
@@ -585,9 +599,9 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
           pathAndQuery: parsedJwks.pathname + parsedJwks.search,
           headers: { accept: 'application/json' },
           followRedirects: false,
-          runId: req.runId,
-          assignmentId: req.assignmentId,
-          traceId: req.traceId,
+          ...(req.runId !== undefined ? { runId: req.runId } : {}),
+          ...(req.assignmentId !== undefined ? { assignmentId: req.assignmentId } : {}),
+          ...(req.traceId !== undefined ? { traceId: req.traceId } : {}),
         },
         grant,
         signal,
@@ -758,7 +772,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
   }): void {
     try {
       const runKey = this.resolveScopeRunKey(
-        { runId: input.runId },
+        input.runId !== undefined ? { runId: input.runId } : {},
         input.grant as Grant | undefined,
       )
       const store = input.grant?.storage ?? this.options.storage

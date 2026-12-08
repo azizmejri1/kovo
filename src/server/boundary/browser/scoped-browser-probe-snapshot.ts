@@ -33,7 +33,7 @@ export type VerifiedTraceSinkBuilder = (input: {
 }) => string[]
 
 export interface ProbeSnapshotOptions {
-  checkKind?: string
+  checkKind?: string | undefined
   canaryToken: string | null
   selector: string | null
   postMessageOrigin: string | null
@@ -349,7 +349,11 @@ export interface ProbeVisitResultInput {
   initialHref: string
   /** Second-order marker scan: endpoint label + request identity + optional store. */
   endpoint: string
-  identity: { runId?: string; assignmentId?: string; persona?: string }
+  identity: {
+    runId?: string | undefined
+    assignmentId?: string | undefined
+    persona?: string | undefined
+  }
   secondOrderStorage: SecondOrderStore | undefined
   canaryToken: string | null
   /** Evaluated when the result is assembled (after the title read), like the inline original. */
@@ -402,7 +406,9 @@ export async function assembleProbeVisitResult(
     scanSecondOrderMarkers({
       text: snapshot.domHtml,
       runId: input.identity.runId,
-      assignmentId: input.identity.assignmentId,
+      ...(input.identity.assignmentId !== undefined
+        ? { assignmentId: input.identity.assignmentId }
+        : {}),
       origin: finalOrigin,
       endpoint: input.endpoint,
       persona: input.identity.persona ?? null,

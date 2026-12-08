@@ -306,7 +306,7 @@ export interface SecretNeedleBuilder {
   ): void
   addPersona(
     persona: ResolvedPersona,
-    options?: { placeholder?: string; refreshFromDisk?: boolean },
+    options?: { placeholder?: string; refreshFromDisk?: boolean | undefined },
   ): void
   build(): NamedSecret[]
   values(): string[]
@@ -492,7 +492,7 @@ export function createSecretNeedleBuilder(): SecretNeedleBuilder {
 
   const addPersona = (
     persona: ResolvedPersona,
-    options: { placeholder?: string; refreshFromDisk?: boolean } = {},
+    options: { placeholder?: string; refreshFromDisk?: boolean | undefined } = {},
   ): void => {
     if (options.refreshFromDisk !== false) {
       try {
@@ -573,7 +573,11 @@ export function createSecretNeedleBuilder(): SecretNeedleBuilder {
       }
     }
     addBundle(placeholder, persona.session?.bundle, 'heuristic_derived')
-    addBundle(placeholder, { headers: persona.extraHeaders }, 'primary_credential')
+    addBundle(
+      placeholder,
+      persona.extraHeaders ? { headers: persona.extraHeaders } : undefined,
+      'primary_credential',
+    )
   }
 
   return {

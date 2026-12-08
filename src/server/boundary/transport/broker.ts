@@ -219,12 +219,12 @@ export type BrokerOptions = {
 }
 
 export interface JarKeyScope {
-  runId?: string
-  assignmentId?: string
-  sessionGroupRole?: string
-  persona?: string
-  personaHandle?: string
-  session?: string
+  runId?: string | undefined
+  assignmentId?: string | undefined
+  sessionGroupRole?: string | undefined
+  persona?: string | undefined
+  personaHandle?: string | undefined
+  session?: string | undefined
   scopePolicy?: Pick<ScopePolicy, 'runId'>
 }
 
@@ -275,7 +275,7 @@ function defaultTransport(
   options?: {
     method?: string
     headers?: Record<string, string>
-    body?: string
+    body?: string | undefined
     maxBodyBytes?: number
     readBody?: boolean
     rejectUnauthorized?: boolean
@@ -304,7 +304,7 @@ function defaultTransport(
   return EgressGateway.egressRawHttp1(wireUrl, address, {
     method: options?.method ?? 'GET',
     headers,
-    body: options?.body,
+    ...(options?.body !== undefined ? { body: options.body } : {}),
     maxBodyBytes: Math.min(options?.maxBodyBytes ?? defaultMaxBodyBytes, hardMaxBodyBytes),
     readBody: options?.readBody ?? false,
     rejectUnauthorized: options?.rejectUnauthorized ?? true,
@@ -386,20 +386,22 @@ export class RequestBroker extends BrokerH1ExchangeBase implements BrokerPort {
     const requestedRps = grant
       ? (grant.getMaxRpsPerOrigin ? grant.getMaxRpsPerOrigin() : grant.maxRpsPerOrigin)
       : undefined
+    const targetClassOverride = this.resolveTargetClassOverride(grant)
+    const knobs = this.options
     return resolveTargetLoadPolicy({
       env: options.env ?? process.env,
-      origins: options.origins,
-      allowLocalLab: grant?.allowLocalLab,
-      targetClassOverride: this.resolveTargetClassOverride(grant),
-      requestedMaxRpsPerOrigin: requestedRps,
-      externalApexMaxRps: this.options.externalApexMaxRps,
-      externalIpMaxRps: this.options.externalIpMaxRps,
-      externalIpMaxInFlight: this.options.externalIpMaxInFlight,
-      circuit5xxThreshold: this.options.circuit5xxThreshold,
-      circuit429Threshold: this.options.circuit429Threshold,
-      circuitWindowMs: this.options.circuitWindowMs,
-      circuitBackoffBaseMs: this.options.circuitBackoffBaseMs,
-      circuitBackoffMaxMs: this.options.circuitBackoffMaxMs,
+      ...(options.origins !== undefined ? { origins: options.origins } : {}),
+      ...(grant?.allowLocalLab !== undefined ? { allowLocalLab: grant.allowLocalLab } : {}),
+      ...(targetClassOverride !== undefined ? { targetClassOverride } : {}),
+      ...(requestedRps !== undefined ? { requestedMaxRpsPerOrigin: requestedRps } : {}),
+      ...(knobs.externalApexMaxRps !== undefined ? { externalApexMaxRps: knobs.externalApexMaxRps } : {}),
+      ...(knobs.externalIpMaxRps !== undefined ? { externalIpMaxRps: knobs.externalIpMaxRps } : {}),
+      ...(knobs.externalIpMaxInFlight !== undefined ? { externalIpMaxInFlight: knobs.externalIpMaxInFlight } : {}),
+      ...(knobs.circuit5xxThreshold !== undefined ? { circuit5xxThreshold: knobs.circuit5xxThreshold } : {}),
+      ...(knobs.circuit429Threshold !== undefined ? { circuit429Threshold: knobs.circuit429Threshold } : {}),
+      ...(knobs.circuitWindowMs !== undefined ? { circuitWindowMs: knobs.circuitWindowMs } : {}),
+      ...(knobs.circuitBackoffBaseMs !== undefined ? { circuitBackoffBaseMs: knobs.circuitBackoffBaseMs } : {}),
+      ...(knobs.circuitBackoffMaxMs !== undefined ? { circuitBackoffMaxMs: knobs.circuitBackoffMaxMs } : {}),
     })
   }
 
@@ -412,9 +414,9 @@ export class RequestBroker extends BrokerH1ExchangeBase implements BrokerPort {
     localLab = false,
     runKey?: string,
     slotOptions?: {
-      resolvedIp?: string
-      targetClassOverride?: TargetClass
-      storage?: SecondOrderStore
+      resolvedIp?: string | undefined
+      targetClassOverride?: TargetClass | undefined
+      storage?: SecondOrderStore | undefined
       /** Max admission wait: a Retry-After longer than this fails fast with `BrokerThrottled` instead of sleeping. */
       admissionBudgetMs?: number
     },
@@ -422,7 +424,7 @@ export class RequestBroker extends BrokerH1ExchangeBase implements BrokerPort {
     const targetClassOverride = slotOptions?.targetClassOverride ?? this.options.targetClassOverride
     const targetClass = classifyTargetClass(origin, {
       allowLocalLab: localLab,
-      targetClassOverride,
+      ...(targetClassOverride !== undefined ? { targetClassOverride } : {}),
     })
     const inFlightCap = resolveBrokerPerOriginConcurrencyCap(origin, localLab, process.env, targetClassOverride)
     const readConfiguredRps = () =>
@@ -618,7 +620,7 @@ export class RequestBroker extends BrokerH1ExchangeBase implements BrokerPort {
     signal: AbortSignal,
     options: {
       bypassConcurrency: boolean
-      preResolvedAddresses?: PublicAddress[]
+      preResolvedAddresses?: PublicAddress[] | undefined
       reauthAttempted?: boolean
       refreshedPersonaHeaders?: Record<string, string>
       raceBurst?: boolean

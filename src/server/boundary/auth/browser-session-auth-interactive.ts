@@ -140,7 +140,7 @@ export function classifyCapturedOriginsWithIdpHosts(
     finalUrl: string
     visitedDocOrigins: ReadonlySet<string>
     observedRequestOrigins?: ReadonlySet<string>
-    storageState?: PlaywrightStorageState
+    storageState?: PlaywrightStorageState | undefined
     allowLocalLab: boolean
   },
 ): InteractiveCaptureMetadata {

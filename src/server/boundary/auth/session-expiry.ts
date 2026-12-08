@@ -28,7 +28,7 @@ export interface SessionExpiryRequestContext {
 export interface SessionExpiryResponseInput {
   status: number
   headers?: Record<string, string | string[] | undefined>
-  body?: string
+  body?: string | undefined
   requestOrigin?: string
   loginUrl?: string | null
   /** Request that produced the response; enables exact protocol decoding and structural SPA login-shell detection. */

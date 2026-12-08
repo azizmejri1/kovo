@@ -476,7 +476,7 @@ export abstract class ScopedBrowserPool implements AsyncDisposable {
         throw new Error('Pooled browser context was closed while waiting for lease.')
       }
       await new Promise<void>((resolve, reject) => {
-        const waiter: PooledLeaseWaiter = { resolve, reject, signal }
+        const waiter: PooledLeaseWaiter = { resolve, reject, ...(signal ? { signal } : {}) }
         if (signal) {
           const onAbort = () => {
             const idx = runtime.leaseQueue.indexOf(waiter)

@@ -56,7 +56,7 @@ export interface VisitLoopbackProxyParams {
   grant: Grant
   tier: number
   allowLocalLab: boolean
-  assetScope?: AssetOriginScope
+  assetScope?: AssetOriginScope | undefined
   wireVault?: BrowserWirePlaceholderVault
   getBlockedOrigins: () => Set<string>
 }
@@ -66,7 +66,7 @@ export interface ScopedBrowserVisitHelpers {
   hasDestructiveInput: DestructiveInputCheck
   collectSecrets(req: BrowserVisitRequest, grant: Grant): NamedSecret[]
   createHostExecutionAttestor(options: {
-    nonce?: string
+    nonce?: string | undefined
     expectedOrigin?: string | null
   }): HostExecutionAttestor
   buildVerifiedTraceSinks: VerifiedTraceSinkBuilder

@@ -53,9 +53,9 @@ export function isEmptyOrTrivialBody(body: string | null | undefined): boolean {
 export type MultipartRequestKind = 'none' | 'multipart' | 'malformed_multipart'
 
 export function detectMultipartRequest(input: {
-  headers?: Record<string, string>
-  hasMultipart?: boolean
-  bodyPreview?: string | null
+  headers?: Record<string, string> | undefined
+  hasMultipart?: boolean | undefined
+  bodyPreview?: string | null | undefined
 }): MultipartRequestKind {
   const contentType = (headerLookup(input.headers, 'content-type') ?? '').trim()
   const declared = /^multipart\//i.test(contentType)
@@ -151,15 +151,15 @@ export function isReadOnlySearchPost(
  * HTTP method-override carriers (`R2-H-1`).
  */
 export function detectNonOverridableEscalationReason(input: {
-  method?: string
-  pathAndQuery?: string
-  bodyPreview?: string | null
-  headers?: Record<string, string>
-  hasMultipart?: boolean
-  isRceProof?: boolean
-  isRaceBurst?: boolean
-  hasCompressedBody?: boolean
-  hasMethodOverride?: boolean
+  method?: string | undefined
+  pathAndQuery?: string | undefined
+  bodyPreview?: string | null | undefined
+  headers?: Record<string, string> | undefined
+  hasMultipart?: boolean | undefined
+  isRceProof?: boolean | undefined
+  isRaceBurst?: boolean | undefined
+  hasCompressedBody?: boolean | undefined
+  hasMethodOverride?: boolean | undefined
 }): string | null {
   if (input.isRceProof) {
     return 'RCE proof-of-execution probe always requires explicit human approval.'
@@ -169,8 +169,8 @@ export function detectNonOverridableEscalationReason(input: {
   }
   const override = detectMethodOverride({
     method: input.method ?? 'POST',
-    pathAndQuery: input.pathAndQuery,
-    headers: input.headers,
+    ...(input.pathAndQuery !== undefined ? { pathAndQuery: input.pathAndQuery } : {}),
+    ...(input.headers !== undefined ? { headers: input.headers } : {}),
     body: input.bodyPreview ?? null,
   })
   if (input.hasMethodOverride || override.hasOverride) {
@@ -201,10 +201,10 @@ export function detectNonOverridableEscalationReason(input: {
  */
 export function detectRouteStructuralEscalationReason(input: {
   method: string
-  pathAndQuery?: string
-  bodyPreview?: string | null
-  headers?: Record<string, string>
-  hasMultipart?: boolean
+  pathAndQuery?: string | undefined
+  bodyPreview?: string | null | undefined
+  headers?: Record<string, string> | undefined
+  hasMultipart?: boolean | undefined
 }): string | null {
   const multipartKind = detectMultipartRequest(input)
   if (multipartKind === 'multipart') {
@@ -212,8 +212,8 @@ export function detectRouteStructuralEscalationReason(input: {
   }
   const effectiveMethod = detectMethodOverride({
     method: input.method,
-    pathAndQuery: input.pathAndQuery,
-    headers: input.headers,
+    ...(input.pathAndQuery !== undefined ? { pathAndQuery: input.pathAndQuery } : {}),
+    ...(input.headers !== undefined ? { headers: input.headers } : {}),
     body: input.bodyPreview ?? null,
   }).effectiveMethod
   if (input.method === 'DELETE' || effectiveMethod === 'DELETE') {

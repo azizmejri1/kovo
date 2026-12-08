@@ -284,7 +284,7 @@ export async function dialPinnedRawHttp1<TTls = unknown>(
                 body: '',
                 bodyBytes: 0,
                 bodyTruncated: false,
-                tls,
+                ...(tls !== undefined ? { tls } : {}),
                 ...(egressIp ? { egressIp } : {}),
               })
             }
@@ -317,7 +317,7 @@ export async function dialPinnedRawHttp1<TTls = unknown>(
                 body: Buffer.concat(chunks).toString('utf8'),
                 bodyBytes: total,
                 bodyTruncated: truncated,
-                tls,
+                ...(tls !== undefined ? { tls } : {}),
                 ...(egressIp ? { egressIp } : {}),
               })
             } catch (err) {

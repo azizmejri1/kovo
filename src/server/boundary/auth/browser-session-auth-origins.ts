@@ -217,7 +217,7 @@ export function filterStorageStateForRefresh(
   storageState: PlaywrightStorageState,
   options: {
     allowedOrigins: ReadonlySet<string>
-    allowThirdPartyCookies?: boolean
+    allowThirdPartyCookies?: boolean | undefined
   },
 ): {
   storageState: PlaywrightStorageState

@@ -106,47 +106,47 @@ export interface RequestMutationClassification {
 }
 
 export interface AdmissionRequest {
-  kind?: AdmissionRequestKind
+  kind?: AdmissionRequestKind | undefined
   origin: string
-  method?: string
-  pathAndQuery?: string
+  method?: string | undefined
+  pathAndQuery?: string | undefined
   /** Host-only local-lab opt-in to preserve raw relative/encoded path segments on `kind: 'http'`. */
-  rawWirePath?: boolean
-  headers?: Record<string, string>
-  body?: string
-  multipartParts?: readonly MultipartBodyPart[]
-  personaHandle?: string | null
-  authMutation?: BrokerAuthMutation
+  rawWirePath?: boolean | undefined
+  headers?: Record<string, string> | undefined
+  body?: string | undefined
+  multipartParts?: readonly MultipartBodyPart[] | undefined
+  personaHandle?: string | null | undefined
+  authMutation?: BrokerAuthMutation | undefined
   /** Explicit opt-in for deliberate revocation testing: lets a persona request reach a logout / signout path. */
-  allowSessionDestructive?: boolean
-  scopeHook?: ScopeHook | null
-  surface?: ScopeSurface
-  redirectHop?: boolean
-  isRaceBurst?: boolean
+  allowSessionDestructive?: boolean | undefined
+  scopeHook?: ScopeHook | null | undefined
+  surface?: ScopeSurface | undefined
+  redirectHop?: boolean | undefined
+  isRaceBurst?: boolean | undefined
   /** Override query allowance (false for passive root discovery). Defaults to true. */
-  allowQuery?: boolean
+  allowQuery?: boolean | undefined
   /** Validate caller-supplied headers against forbidden/control-char rules. Defaults to true. */
-  checkCallerHeaders?: boolean
+  checkCallerHeaders?: boolean | undefined
   /** Strip `:`-prefixed HTTP/2 pseudo-headers when validating caller headers. */
-  stripPseudoHeaders?: boolean
+  stripPseudoHeaders?: boolean | undefined
   /** WebSocket-specific outbound inputs checked against the destructive denylist. */
-  wsSendMessages?: readonly string[]
-  wsOriginHeader?: string
-  wsSubprotocols?: readonly string[]
+  wsSendMessages?: readonly string[] | undefined
+  wsOriginHeader?: string | undefined
+  wsSubprotocols?: readonly string[] | undefined
   /** Canonical lower-case header map produced once by admission validation. */
-  normalizedHeaders?: Record<string, string>
+  normalizedHeaders?: Record<string, string> | undefined
   /** Optional semantic or numeric tier override for standalone evaluation. */
-  tierOverride?: CapabilityTier | AdmissionTier
+  tierOverride?: CapabilityTier | AdmissionTier | undefined
   /** H-3: Optional per-request confirmed GraphQL endpoints list. */
-  confirmedGraphqlEndpoints?: readonly string[]
+  confirmedGraphqlEndpoints?: readonly string[] | undefined
   /**
    * Q4: Optional run-scoped predicate returning true ONLY when the exact SHA-256 digest of a
    * caller-supplied `Authorization: Bearer` token was observed in an in-scope non-privileged
    * exchange response during the same run (and is never a Vault secret).
    */
-  isAuthorizedEphemeralBearer?: (tokenDigestSha256: string) => boolean
-  runId?: string
-  assignmentId?: string
+  isAuthorizedEphemeralBearer?: ((tokenDigestSha256: string) => boolean) | undefined
+  runId?: string | undefined
+  assignmentId?: string | undefined
 }
 
 export interface AdmissionDecision {
@@ -165,7 +165,7 @@ export interface AdmissionDecision {
   localLab?: boolean
   parsedUrl?: URL
   classification?: RequestMutationClassification
-  normalizedHeaders?: Record<string, string>
+  normalizedHeaders?: Record<string, string> | undefined
   /** Q4: True when a caller-supplied Authorization header passed via provenance-bound ephemeral digest match. */
   ephemeralObservedAuth?: boolean
   approvalContext?: StateChangeApprovalContext

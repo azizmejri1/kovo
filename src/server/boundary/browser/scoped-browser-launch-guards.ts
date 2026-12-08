@@ -29,7 +29,7 @@ export function chromiumLaunchArgs(options: ChromiumLaunchOptions = {}): string[
  * `--no-sandbox` whenever `chromiumSandbox !== true`.
  */
 export function buildChromiumLaunchOptions(
-  options: ChromiumLaunchOptions & { env?: NodeJS.ProcessEnv } = {},
+  options: ChromiumLaunchOptions & { env?: NodeJS.ProcessEnv | undefined } = {},
 ): PlaywrightChromiumLaunchOptions {
   const base = buildPlaywrightChromiumLaunchOptions({
     insecureNoSandbox: options.insecureNoSandbox,
@@ -62,7 +62,7 @@ export function isBrowserConnectPortAllowed(params: {
   hostname: string
   grant: Pick<Grant, 'canRead' | 'allowedPorts' | 'scopePolicy'>
   allowLocalLab: boolean
-  assetScope?: AssetOriginScope
+  assetScope?: AssetOriginScope | undefined
 }): boolean {
   const { port, hostname, grant, allowLocalLab, assetScope } = params
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return false
@@ -107,7 +107,7 @@ export async function installWebSocketGuard(
     canRead: (origin: string) => boolean
     allowLocalLab: boolean | (() => boolean)
     scopePolicy: ScopePolicy | (() => ScopePolicy | undefined) | undefined
-    allowedPorts?: readonly number[] | (() => readonly number[] | undefined)
+    allowedPorts?: readonly number[] | (() => readonly number[] | undefined) | undefined
     allowConnectPort?: (port: number, hostname: string) => boolean
     audit?: (decision: 'denied', origin: string) => void
   },

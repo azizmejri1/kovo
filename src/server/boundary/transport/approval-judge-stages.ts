@@ -99,7 +99,7 @@ export function evaluateEnvironmentContractStage(
         method,
         pathAndQuery,
         body: input.bodyPreview ?? null,
-        headers: input.headers,
+        ...(input.headers !== undefined ? { headers: input.headers } : {}),
         hook: input.hook ?? null,
       },
     )
@@ -239,7 +239,7 @@ export function evaluateOperatorLeaseStage(
     const stage1bMatchContext: LeaseMatchContext = {
       origin: input.origin,
       body: facts.bodyPreview ?? null,
-      headers: facts.headers,
+      ...(facts.headers !== undefined ? { headers: facts.headers } : {}),
       hasMultipart: facts.hasMultipart,
       multipartKind: facts.multipartKind,
       isRceProof: facts.isRceProof,
@@ -247,8 +247,10 @@ export function evaluateOperatorLeaseStage(
       hasCompressedBody: facts.hasCompressedBody,
       hasMethodOverride: facts.hasMethodOverride,
       effectiveMethod: facts.effectiveMethod,
-      isStructuralMutation: facts.isStructuralMutation,
-      mutationKind: facts.mutationKind,
+      ...(facts.isStructuralMutation !== undefined
+        ? { isStructuralMutation: facts.isStructuralMutation }
+        : {}),
+      ...(facts.mutationKind !== undefined ? { mutationKind: facts.mutationKind } : {}),
       hostFloor: effectiveHostFloor,
       environmentMode: facts.environmentMode ?? input.mode ?? null,
       ...(facts.confirmedGraphqlEndpoints !== undefined

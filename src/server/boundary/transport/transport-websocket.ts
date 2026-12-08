@@ -18,7 +18,7 @@ export type WsSessionOptions = {
   headers?: Record<string, string>
   /** Convenience cookie attachment: appended as a `Cookie` header when no Cookie header is set. */
   cookie?: string
-  subprotocols?: string[]
+  subprotocols?: string[] | undefined
   rejectUnauthorized?: boolean
   timeoutMs?: number
   userAgent?: string
@@ -52,7 +52,7 @@ function encodeClientFrame(opcode: number, payload: Buffer, fin = true): Buffer 
     header.writeBigUInt64BE(BigInt(len), 2)
   }
   const masked = Buffer.alloc(len)
-  for (let i = 0; i < len; i += 1) masked[i] = payload[i]! ^ mask[i % 4]
+  for (let i = 0; i < len; i += 1) masked[i] = payload.readUInt8(i) ^ mask.readUInt8(i % 4)
   return Buffer.concat([header, mask, masked])
 }
 

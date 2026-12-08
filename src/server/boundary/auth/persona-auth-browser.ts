@@ -80,7 +80,7 @@ export function formChromiumLaunchArgs(options: FormChromiumLaunchOptions = {}):
  * Explicitly sets `chromiumSandbox: true` by default so Playwright never silently appends `--no-sandbox`.
  */
 export function buildFormChromiumLaunchOptions(
-  options: FormChromiumLaunchOptions & { env?: NodeJS.ProcessEnv } = {},
+  options: FormChromiumLaunchOptions & { env?: NodeJS.ProcessEnv | undefined } = {},
 ): PlaywrightChromiumLaunchOptions {
   const base = buildPlaywrightChromiumLaunchOptions({
     insecureNoSandbox: options.insecureNoSandbox,

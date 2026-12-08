@@ -126,16 +126,20 @@ export interface WireTapEvent {
   readonly error?: unknown
 }
 
+/** Call sites forward step fields verbatim; `undefined` means "absent" and is stripped before the broker call. */
 export interface WireTapBrokerScope {
-  readonly session?: string
-  readonly sessionGroupRole?: 'setup' | 'control' | 'probe' | 'cleanup'
-  readonly csrfBind?: CsrfBind
-  readonly runId?: string
-  readonly assignmentId?: string
-  readonly traceId?: string
+  readonly session?: string | undefined
+  readonly sessionGroupRole?: 'setup' | 'control' | 'probe' | 'cleanup' | undefined
+  readonly csrfBind?: CsrfBind | undefined
+  readonly runId?: string | undefined
+  readonly assignmentId?: string | undefined
+  readonly traceId?: string | undefined
   /** `run_scoped`: baseline persona jar shared across assignments of the run (safe-interactive harvesting). */
   readonly jarIsolation?: 'isolated' | 'run_scoped'
 }
+
+/** {@link WireTapBrokerScope} after its `undefined` entries are stripped (the broker request shape). */
+type DefinedBrokerScope = { readonly [K in keyof WireTapBrokerScope]?: Exclude<WireTapBrokerScope[K], undefined> }
 
 /** Everything one intercepted request needs from its call site, resolved at interception time. */
 export interface WireTapSite {
@@ -476,7 +480,7 @@ async function sendThroughBroker(route: WireTapRoute, context: WireTapContext, s
     if (assetHydration && /^x-/i.test(k)) continue
     forwardedHeaders[k] = v
   }
-  const scope = Object.fromEntries(Object.entries(site.brokerScope).filter(([, v]) => v !== undefined)) as WireTapBrokerScope
+  const scope = Object.fromEntries(Object.entries(site.brokerScope).filter(([, v]) => v !== undefined)) as DefinedBrokerScope
   const base = { method, url: '', origin: url.origin, resourceType }
   if (await serveCachedStaticChunk(route, site, req, assetHydration)) return
   try {
@@ -485,7 +489,7 @@ async function sendThroughBroker(route: WireTapRoute, context: WireTapContext, s
       method: method as 'GET' | 'HEAD' | 'OPTIONS' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
       pathAndQuery: url.pathname + url.search,
       headers: forwardedHeaders,
-      body: req.body ?? undefined,
+      ...(req.body !== null ? { body: req.body } : {}),
       ...(persona ? { persona } : {}),
       ...scope,
       // Documents keep their 3xx so Chromium follows natively and SPA routers hydrate at the real URL.
