@@ -82,13 +82,14 @@ describe('worker-memcap: sizes and flag/env precedence', () => {
     for (const bad of ['', 'infinity', '[not set]', '0', '-1G', '12X', 'G']) assert.equal(mc.parseMemSize(bad), null, bad)
   })
 
-  it('default 12G per worker, 64G slice', () => {
+  it('default 12G per worker; node-role slice: 48G local, 56G headless', () => {
     const c = cfg()
     assert.equal(c.enabled, true)
     assert.equal(c.memMaxBytes, 12 * G)
     assert.equal(c.source, 'default')
-    assert.equal(c.sliceMaxBytes, 64 * G)
+    assert.equal(c.sliceMaxBytes, 48 * G)
     assert.equal(c.slice, 'kovo-workers.slice')
+    assert.equal(cfg({}, { KOVO_POOL_NODE: 'kovo-worker-1' }).sliceMaxBytes, 56 * G)
   })
 
   it('--mem-max > --mem-tier heavy > KOVO_WORKER_MEM_MAX > default; KOVO_WORKERS_MEM_MAX sets the slice', () => {
@@ -169,7 +170,7 @@ describe('worker-memcap: probe + graceful fallback', () => {
   it('caps the slice once when absent (infinity); leaves an existing cap alone unless KOVO_WORKERS_MEM_MAX differs', () => {
     const absent = fakeRun({ 'systemctl show': () => ({ status: 0, stdout: 'MemoryMax=infinity\n' }) })
     assert.equal(mc.probeSystemdScope({ config: cfg(), run: absent.run, platform: 'linux' }).sliceSet, true)
-    assert.ok(absent.calls.includes(`systemctl --user set-property --runtime kovo-workers.slice MemoryMax=${64 * G}`), absent.calls.join('\n'))
+    assert.ok(absent.calls.includes(`systemctl --user set-property --runtime kovo-workers.slice MemoryMax=${48 * G}`), absent.calls.join('\n'))
 
     const operatorSet = fakeRun({ 'systemctl show': () => ({ status: 0, stdout: `MemoryMax=${48 * G}\n` }) })
     assert.equal(mc.probeSystemdScope({ config: cfg(), run: operatorSet.run, platform: 'linux' }).sliceSet, false)
@@ -383,7 +384,7 @@ describe('worker-memcap: dispatch-worker CLI with fake systemd', { skip: process
     assert.ok(sd.argv.includes('bypassPermissions'))
     assert.equal(c.find((x) => x.who === 'mock-claude')?.kill, '1', 'kill-switch env reaches claude through the scope')
     assert.equal(readFileSync(join(f.stateDir, 'claude-stdin'), 'utf8'), 'Do the thing.', 'prompt reaches claude on stdin')
-    assert.equal(readFileSync(join(f.stateDir, 'slice'), 'utf8'), String(64 * G))
+    assert.equal(readFileSync(join(f.stateDir, 'slice'), 'utf8'), String(48 * G))
     assert.equal(c.filter((x) => x.argv[1] === 'set-property').length, 1)
   })
 

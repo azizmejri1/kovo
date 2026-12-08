@@ -13,10 +13,10 @@
  *   3. Discover local `agents/*` branches (or `--branches`) ahead of base; skip `dirty` worktrees,
  *      `in_progress` worktrees (live `claude` / `dispatch-worker` process inside), and branches whose
  *      deterministic rework brief still matches their head SHA (`skipped_rework`; new commits re-arm them).
- *   4. Run `<merge-cmd> --train <eligible...>` and parse `TRAIN_MERGED=… TRAIN_FAILED=… TRAIN_CONFLICT=…
+ *   4. Run `<merge-cmd> --train <eligible...> --remote-gate <mode>` and parse `TRAIN_MERGED=… TRAIN_FAILED=… TRAIN_CONFLICT=…
  *      TRAIN_SKIP_KERNEL=…`.
  *   5. Classify each failed / conflicted branch: `flake` (transient pattern, no deterministic check failed)
- *      -> retried ONCE in isolation via `<merge-cmd> <branch>`; `deterministic` -> structured rework brief
+ *      -> retried ONCE in isolation via `<merge-cmd> <branch> --remote-gate <mode>`; `deterministic` -> structured rework brief
  *      `<state>/rework-briefs/<branch-slug>.{json,md}` (failing check, error lines, suggested fix commands).
  *   6. `--push` and something merged -> `git -c credential.helper='!gh auth git-credential' push origin <base>`.
  *      `--cleanup-worktrees` -> remove the worktree + local branch ONLY for branches that merged.
@@ -36,6 +36,11 @@
  *   --lock-wait <s>       Wait up to <s> seconds for the queue lock (default 0 = skip pass if busy)
  *   --retry-failed        Re-queue branches whose deterministic rework brief matches their head SHA
  *   --prefix <p>          Branch namespace to scan (default: agents/)
+ *   --remote-gate <mode>  Merged-tree gate placement passed EXPLICITLY to every merge-stream invocation:
+ *                         auto (default; leased pool-scheduler pick of the best headless node with a bounded
+ *                         wait on transient capacity, local fallback) | local | <host>. Env default:
+ *                         KOVO_MERGE_REMOTE_GATE. The rolling --drain/--watch cycle always runs
+ *                         `merge-batch.mjs --remote-gate auto`.
  *
  * Exit codes (`--once`): 0 idle / all merged / BLOCKED_RED_LOCK / LOCK_BUSY; 1 a branch failed,
  * conflicted, train aborted, or push/cleanup failed; 2 usage error.
@@ -75,7 +80,8 @@ const USAGE = `usage:
   merge-queue-daemon.mjs --daemon [--interval 60] [--push] [--cleanup-worktrees] [--json]
   merge-queue-daemon.mjs --status [--json]
   merge-queue-daemon.mjs --drain|--watch [--interval 60] [--push] [--json]
-options: --base <ref> --repo <dir> --merge-cmd <cmd> --lock-wait <s> --retry-failed --prefix <p>`
+options: --base <ref> --repo <dir> --merge-cmd <cmd> --lock-wait <s> --retry-failed --prefix <p>
+         --remote-gate auto|local|<host> (default: auto, env KOVO_MERGE_REMOTE_GATE)`
 
 export function parseArgs(argv) {
   const opts = {
@@ -91,6 +97,7 @@ export function parseArgs(argv) {
     lockWait: 0,
     retryFailed: false,
     prefix: 'agents/',
+    remoteGate: process.env.KOVO_MERGE_REMOTE_GATE || 'auto',
     help: false,
   }
   const need = (i, flag) => {
@@ -123,6 +130,7 @@ export function parseArgs(argv) {
       case '--repo': opts.repo = resolve(need(i, a)); i++; break
       case '--merge-cmd': opts.mergeCmd = need(i, a); i++; break
       case '--prefix': opts.prefix = need(i, a); i++; break
+      case '--remote-gate': opts.remoteGate = need(i, a); i++; break
       case '-h':
       case '--help': opts.help = true; break
       default: throw new UsageError(`unknown argument: ${a}`)
@@ -130,6 +138,9 @@ export function parseArgs(argv) {
   }
   if (!opts.mode && !opts.help) throw new UsageError('one of --once, --daemon, --status, --drain, --watch is required')
   if (opts.branches && opts.branches.length === 0) throw new UsageError('--branches requires at least one branch')
+  if (!/^(auto|local|[A-Za-z0-9][A-Za-z0-9._-]{0,62})$/.test(opts.remoteGate)) {
+    throw new UsageError(`invalid --remote-gate '${opts.remoteGate}' (expected auto|local|<host>)`)
+  }
   return opts
 }
 
@@ -336,6 +347,11 @@ let activeChild = null
  */
 export function baseArgs(opts) {
   return opts.base && opts.base !== 'main' ? ['--base', opts.base] : []
+}
+
+/** Explicit merged-tree gate placement for every merge-stream invocation (`auto` unless overridden). */
+export function remoteGateArgs(opts) {
+  return ['--remote-gate', opts.remoteGate || 'auto']
 }
 
 /** Run `<mergeCmd> <args...>` with stderr folded into stdout; resolves `{ code, output }`. */
@@ -662,7 +678,7 @@ function slim(list) {
 
 async function retryFlake(opts, ctx, branch, entry, firstText) {
   log(`${branch}: flake signature (${ctx.verdicts[branch].flakeSignals.join(', ')}) — retrying once in isolation`)
-  const r = await runMergeCmd(opts, [branch, ...baseArgs(opts)])
+  const r = await runMergeCmd(opts, [branch, ...baseArgs(opts), ...remoteGateArgs(opts)])
   const logFile = saveTrainLog(r.output, `retry-${branchSlug(branch)}`)
   const status = parseSingleStatus(r.output)
   ctx.retried.push({ branch, status, log: logFile })
@@ -751,7 +767,7 @@ async function runLockedPass(opts, startedAt) {
   }
   const names = found.ready.map((e) => e.branch)
   log(`train: ${names.length} branch(es) -> ${opts.base}: ${names.join(', ')}`)
-  const r = await runMergeCmd(opts, ['--train', ...names, ...baseArgs(opts)])
+  const r = await runMergeCmd(opts, ['--train', ...names, ...baseArgs(opts), ...remoteGateArgs(opts)])
   const trainLog = saveTrainLog(r.output, 'train')
   const summary = parseTrainSummary(r.output)
   const ctx = { merged: [...summary.merged], retried: [], failedRework: [], verdicts: {}, blockedDuringRun: summary.status === 'BLOCKED_RED_MAIN' }

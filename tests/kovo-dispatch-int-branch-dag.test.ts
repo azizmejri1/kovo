@@ -363,7 +363,7 @@ describe('transient <synthetic> retry classifier', () => {
     assert.equal(h.classifySyntheticHandoff(null).verdict, 'no-handoff')
   })
 
-  it('reads only a fresh handoff record; the retry prefers the other pool node unless the pool is pinned', () => {
+  it('reads only a fresh handoff record; the retry ladder tries a headless sibling before local unless the pool is pinned', () => {
     const now = Date.parse('2026-12-05T12:00:00Z')
     const read = (createdAt: string) =>
       h.readFreshHandoff('/x', {
@@ -378,10 +378,38 @@ describe('transient <synthetic> retry classifier', () => {
     )
     assert.equal(h.readFreshHandoff('/x', { readFile: () => '{torn' }), null)
     assert.equal(h.readFreshHandoff(null), null)
-    assert.equal(h.syntheticRetryPool({ node: 'local', pool: 'auto' }), 'remote')
-    assert.equal(h.syntheticRetryPool({ node: 'kovo-worker-1', pool: 'auto' }), 'local')
-    assert.equal(h.syntheticRetryPool({ node: 'local', pool: 'local' }), 'local')
-    assert.equal(h.syntheticRetryPool({ node: 'kovo-worker-1', pool: 'remote' }), 'remote')
+    const registry = [
+      { name: 'local', local: true },
+      { name: 'kovo-worker-1' },
+      { name: 'kovo-worker-2' },
+      { name: 'desk-2', interactive: true },
+    ]
+    const ladder = (node: string, pool: string) => h.retryPlacementLadder({ node, pool, registry })
+    // auto: a headless sibling first (never the node that just failed), then local.
+    assert.deepEqual(ladder('kovo-worker-1', 'auto'), [
+      { pool: 'remote', nodes: ['kovo-worker-2'] },
+      { pool: 'local', nodes: ['local'] },
+    ])
+    assert.deepEqual(ladder('local', 'auto'), [
+      { pool: 'remote', nodes: ['kovo-worker-1', 'kovo-worker-2'] },
+      { pool: 'local', nodes: ['local'] },
+    ])
+    // Pinned pools stay pinned; a lone headless node retries on itself rather than leaving the pool.
+    assert.deepEqual(ladder('kovo-worker-1', 'local'), [{ pool: 'local', nodes: ['local'] }])
+    assert.deepEqual(ladder('kovo-worker-1', 'remote'), [
+      { pool: 'remote', nodes: ['kovo-worker-2'] },
+    ])
+    assert.deepEqual(
+      h.retryPlacementLadder({
+        node: 'kovo-worker-1',
+        pool: 'remote',
+        registry: registry.slice(0, 2),
+      }),
+      [{ pool: 'remote', nodes: ['kovo-worker-1'] }],
+    )
+    assert.deepEqual(h.retryPlacementLadder({ node: 'local', pool: 'auto', registry: [] }), [
+      { pool: 'local', nodes: ['local'] },
+    ])
   })
 })
 

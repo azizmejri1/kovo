@@ -29,14 +29,17 @@
  * `insufficient_cores` / `insufficient_ram` (a healthy node exists but the job does not fit it right now).
  *
  * Cross-process leases (`scripts/lib/pool-leases.mjs`): `pick` folds every live lease into the
- *    in-flight load and records its own placement lease (`leaseId`) in one locked transaction, so
- *    concurrent picks from separate processes never stampede the same node.
+ *    in-flight load (pool-headroom `leaseInflight`: 45s decay-only CPU launch reservation, I/O-bound Claude
+ *    billing) plus pending container reservations, and records its own placement lease (`leaseId`) in one
+ *    locked transaction, so concurrent picks from separate processes never stampede the same node. A ledger
+ *    error is a `lease_ledger_unavailable` wait (never a lease-less placement); `renew` heartbeats long jobs.
  *
  * CLI:
  *   node scripts/pool-scheduler.mjs status [--json] [--ssh-timeout-ms <ms>]
  *   node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>] [--no-lease] [--dry-run]
  *        [--lease-pid <pid>] [--lease-ttl-ms <ms>]
  *   node scripts/pool-scheduler.mjs release --lease-id <id>
+ *   node scripts/pool-scheduler.mjs renew --lease-id <id>   (exit 0 renewed, 3 lease gone)
  *     (exit 0 = placed, 3 = wait / no eligible node, 2 = usage error)
  *
  * Zero dependencies.
@@ -49,11 +52,13 @@ import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
+  createMemoryLeaseStore,
   leasesDisabled,
-  leasesToInflight,
   readLeaseSnapshot,
   releasePlacementLease,
+  renewPlacementLease,
   transactPlacement,
+  withContainerReservations,
 } from './lib/pool-leases.mjs'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { resolveRemoteRepoDir } from './lib/pool-remote-repo-dir.mjs'
@@ -62,6 +67,7 @@ import { REMOTE_DISK_PROBE_FIELDS, REMOTE_DISK_PROBE_SH, parseRemoteDiskFields }
 import { probeLocalContainerActivity, probeLocalDiskAndContainers, readUsageQuota } from './lib/pool-disk-quota.mjs'
 import { MIN_HEADROOM, REMOTE_PSI_PROBE_FIELDS, REMOTE_PSI_PROBE_SH, computeHeadroom } from './lib/pool-headroom.mjs'
 import { parseRemotePsiFields, probeLocalPsi, selectNodeForProfile, inflightWeight } from './lib/pool-headroom.mjs'
+import { billedProfile, leaseInflight } from './lib/pool-headroom.mjs'
 import { gcPool } from './lib/docker-node-gc.mjs'
 import { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, countHeavyProcesses, parseHeavyField } from './lib/pool-heavy-procs.mjs'
 import {
@@ -76,6 +82,8 @@ export { countHeavyProcesses, heavyGroupCores, parseHeavyField } from './lib/poo
 export { CAPACITY_WAIT_REASONS, HEADLESS_FIRST_MIN_RATIO, HEALTHY_HEADROOM_RATIO, HEAVY_PROC_BURST_CORES } from './lib/pool-headroom.mjs'
 export { INFLIGHT_RAMP_MS, INFLIGHT_RESIDUAL, MEM_PSI_WEIGHT, MIN_HEADROOM, NEAR_TIE_RATIO } from './lib/pool-headroom.mjs'
 export { admissionRefusal, computeHeadroom, inflightWeight, untrackedHeavyCores } from './lib/pool-headroom.mjs'
+export { GATE_JOB_KINDS, HEADLESS_GATE_FLOOR, IO_BOUND_JOB_COST, LAUNCH_CPU_DECAY_MS } from './lib/pool-headroom.mjs'
+export { billedProfile, launchCpuWeight, leaseInflight } from './lib/pool-headroom.mjs'
 export { DEFAULT_JOB_KIND, DEFAULT_LEASE_TTL_MS, DEFAULT_POOL, JOB_PROFILES, LEASE_TTL_MS, RESERVES, leaseTtlMs } from './lib/pool-profiles.mjs'
 
 export const USAGE_EXIT_CODE = 2
@@ -378,13 +386,13 @@ export function resolveProfile(jobKind) {
   if (jobKind && typeof jobKind === 'object') return jobKind
   const p = JOB_PROFILES[jobKind]
   if (!p) throw new PoolConfigError(`unknown job kind "${jobKind}" (known: ${Object.keys(JOB_PROFILES).join(', ')})`)
-  return p
+  return billedProfile(p, jobKind) // SCHEDULER-TURBO cost model (I/O-bound Claude billing, headless gate floor)
 }
 
 /**
  * Pick the node for one job (scripts/lib/pool-headroom.mjs selectNodeForProfile). `poolState` is probePool()'s
  * result (or its `nodes` array); `inflightByNode` maps node name -> { cores, ramGb, jobs } already scheduled there
- * (see inflightLoad / leasesToInflight). `lastPlacedAt` maps node name -> epoch ms of its last placement.
+ * (see inflightLoad / pool-headroom leaseInflight). `lastPlacedAt` maps node name -> epoch ms of its last placement.
  */
 export function selectNode(poolState, jobKind = DEFAULT_JOB_KIND, inflightByNode = {}, opts = {}) {
   const nodes = Array.isArray(poolState) ? poolState : poolState?.nodes ?? []
@@ -1115,6 +1123,7 @@ export const USAGE = `Usage:
   node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>] [--no-lease] [--dry-run]
       [--lease-pid <pid>] [--lease-ttl-ms <ms>]
   node scripts/pool-scheduler.mjs release --lease-id <id> [--json]
+  node scripts/pool-scheduler.mjs renew --lease-id <id> [--json]
   node scripts/pool-scheduler.mjs gc [--node-name <name>] [--dry-run] [--json]
   node scripts/pool-scheduler.mjs remote-gate --host <host> [--repo <dir>] [--remote-repo <dir>]
       [--branch <ref>] [--sha <sha>] [--base-sha <sha>] [--base-ref <ref>] [--gate-cmd <cmd>] [--full] [--json]
@@ -1128,11 +1137,12 @@ pick records a cross-process placement lease (leaseId) in \${KOVO_STATE_DIR:-~/.
 (KOVO_POOL_LEASES_PATH overrides, KOVO_POOL_LEASES_OFF=1 disables); the lease pid defaults to the caller (ppid).
 Docker kinds need >= 25 GiB free disk + room under the container ceiling; status shows the Claude usage-quota tier.
 gc prunes builder cache + orphan dev.kovo.lab=1 networks/volumes on idle nodes below 45 GiB free disk.
-pick exit: 0 placed, ${WAIT_EXIT_CODE} wait (pool saturated / no eligible node), ${USAGE_EXIT_CODE} usage error.
+pick exit: 0 placed, ${WAIT_EXIT_CODE} wait (pool saturated / no eligible node / lease ledger unavailable), ${USAGE_EXIT_CODE} usage error.
+renew (lease heartbeat for long jobs) exit: 0 renewed, ${WAIT_EXIT_CODE} lease gone (expired / released: re-place, never run lease-less).
 remote-gate / remote-exec exit: 0 pass, ${REMOTE_UNREACHABLE_EXIT_CODE} ssh/repo unreachable (fallback), non-zero fail-closed.
 `
 
-const CLI_CMDS = new Set(['status', 'pick', 'release', 'gc', 'remote-gate', 'remote-exec'])
+const CLI_CMDS = new Set(['status', 'pick', 'release', 'renew', 'gc', 'remote-gate', 'remote-exec'])
 
 export function parseCliArgs(argv) {
   const opts = {
@@ -1201,12 +1211,12 @@ export function parseCliArgs(argv) {
     else throw new PoolConfigError(flag.startsWith('-') ? `unknown option ${flag}` : `unexpected argument "${flag}"`)
   }
   if (opts.help) return opts
-  if (!opts.cmd) throw new PoolConfigError('expected a command: status | pick | release | gc | remote-gate | remote-exec')
+  if (!opts.cmd) throw new PoolConfigError('expected a command: status | pick | release | renew | gc | remote-gate | remote-exec')
   if (opts.cmd === 'pick') {
     if (!opts.job) throw new PoolConfigError('pick requires --job <kind>')
     resolveProfile(opts.job)
-  } else if (opts.cmd === 'release') {
-    if (!opts.leaseId || !/^[\w.-]{1,80}$/.test(opts.leaseId)) throw new PoolConfigError('release requires a valid --lease-id <id>')
+  } else if (opts.cmd === 'release' || opts.cmd === 'renew') {
+    if (!opts.leaseId || !/^[\w.-]{1,80}$/.test(opts.leaseId)) throw new PoolConfigError(`${opts.cmd} requires a valid --lease-id <id>`)
   } else if (opts.cmd === 'remote-gate') {
     if (!opts.host || !NODE_NAME_RE.test(opts.host)) throw new PoolConfigError(`remote-gate requires a valid --host (got ${JSON.stringify(opts.host)})`)
     if (opts.remoteRepoDir) validateRemoteRepoDir(opts.remoteRepoDir)
@@ -1265,33 +1275,46 @@ export function formatStatus(state, inflightByNode = {}, { lastPlacedAt = {}, ac
 
 /** Live cross-process leases folded into inflightByNode (empty when disabled or the ledger is unreadable). */
 function readLeaseView() {
-  if (leasesDisabled()) return { inflightByNode: {}, activeLeases: 0, lastPlacedAt: {} }
+  if (leasesDisabled()) return { inflightByNode: {}, activeLeases: 0, lastPlacedAt: {}, leases: [] }
   try {
     const { leases, lastPlacedAt } = readLeaseSnapshot()
-    const inflightByNode = leasesToInflight(leases, Date.now(), { weight: inflightWeight })
-    return { inflightByNode, activeLeases: leases.length, lastPlacedAt }
+    return { inflightByNode: leaseInflight(leases, Date.now()), activeLeases: leases.length, lastPlacedAt, leases }
   } catch (err) {
     process.stderr.write(`[pool-scheduler] warn: pool-leases unreadable (${err?.message ?? err}); status ignores leases\n`)
-    return { inflightByNode: {}, activeLeases: 0, lastPlacedAt: {} }
+    return { inflightByNode: {}, activeLeases: 0, lastPlacedAt: {}, leases: [] }
   }
 }
 
+/** Process-local ledger used when the file ledger is disabled, so an in-process caller never places lease-less. */
+let memoryLeaseStore = null
+
 /**
- * `pick`: fold live cross-process leases into in-flight load, select, and record this placement's
- * lease in ONE locked transaction. `--dry-run` / `--no-lease` select against leases without recording.
+ * `pick`: ONE pool-leases transaction (the same accounting run-batch and pool-daemon use): live leases folded with
+ * the turbo model (`leaseInflight`), pending container reservations (`withContainerReservations`), select, record.
+ * `--dry-run` / `--no-lease` select against leases without recording. A disabled file ledger falls back to a
+ * process-local memory store; a ledger error is a `lease_ledger_unavailable` wait, never a lease-less placement.
  */
 export function pickWithLeases(state, { job, dryRun = false, noLease = false, leasePid, leaseTtlMs: ttlOverride } = {}, leaseOpts = {}) {
   const prof = resolveProfile(job)
-  const select = ({ inflightByNode, lastPlacedAt }) => selectNode(state, job, inflightByNode, { lastPlacedAt })
+  const nodes = Array.isArray(state) ? state : state?.nodes ?? []
+  const now = leaseOpts.now ?? Date.now()
+  const select = ({ lastPlacedAt, leases }) =>
+    selectNode(withContainerReservations(nodes, leases, now), job, leaseInflight(leases, now), { lastPlacedAt })
   const lease = dryRun || noLease
     ? null
-    : () => ({ jobKind: job, pid: leasePid ?? process.ppid, ttlMs: ttlOverride ?? leaseTtlMs(job), cores: prof.cores, ramGb: prof.ramGb })
+    : () => ({
+      jobKind: job, pid: leasePid ?? process.ppid, ttlMs: ttlOverride ?? leaseTtlMs(job),
+      cores: prof.cores, ramGb: prof.ramGb, containers: prof.containers,
+    })
+  const fileOff = !leaseOpts.store && (leaseOpts.path ? false : leasesDisabled(leaseOpts.env ?? process.env))
+  const store = leaseOpts.store ?? (fileOff ? (memoryLeaseStore ??= createMemoryLeaseStore()) : undefined)
   try {
-    return transactPlacement({ select, lease, weight: inflightWeight, ...leaseOpts })
+    return transactPlacement({ select, lease, ...leaseOpts, ...(store ? { store } : {}), now })
   } catch (err) {
-    // The ledger is advisory: a busy/unwritable lock never blocks placement.
-    process.stderr.write(`[pool-scheduler] warn: pool-leases unavailable (${err?.message ?? err}); placing without a lease\n`)
-    return { decision: selectNode(state, job), lease: null, activeLeases: 0 }
+    const reason = err instanceof Error ? err.name : 'Error'
+    process.stderr.write(`[pool-scheduler] POOL_LEASE_UNAVAILABLE job=${job} (${reason}: ${err?.message ?? err}); not placing\n`)
+    const decision = { action: 'wait', reason: 'lease_ledger_unavailable', bestHeadroom: null, bestNode: null, rejected: [] }
+    return { decision, lease: null, activeLeases: 0 }
   }
 }
 
@@ -1354,6 +1377,13 @@ async function main() {
     process.exitCode = res.exitCode
     return
   }
+  if (opts.cmd === 'renew') {
+    const renewed = renewPlacementLease(opts.leaseId)
+    const text = opts.json ? JSON.stringify({ leaseId: opts.leaseId, renewed: !!renewed }) : renewed ? 'renewed' : 'not_found'
+    process.stdout.write(`${text}\n`)
+    if (!renewed) process.exitCode = WAIT_EXIT_CODE
+    return
+  }
   if (opts.cmd === 'release') {
     const released = releasePlacementLease(opts.leaseId)
     const text = opts.json ? JSON.stringify({ leaseId: opts.leaseId, released }) : released ? 'released' : 'not_found'
@@ -1369,7 +1399,9 @@ async function main() {
     return
   }
   if (opts.cmd === 'status') {
-    const { inflightByNode, activeLeases, lastPlacedAt } = readLeaseView()
+    const view = readLeaseView()
+    const { inflightByNode, activeLeases, lastPlacedAt } = view
+    state.nodes = withContainerReservations(state.nodes, view.leases, Date.now())
     const usageQuota = readUsageQuota()
     if (opts.json) {
       const recommend = (k) => [k, selectNode(state, k, inflightByNode, { lastPlacedAt })]

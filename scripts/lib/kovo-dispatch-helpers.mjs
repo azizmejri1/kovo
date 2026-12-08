@@ -10,6 +10,10 @@
  *      ONE retry; every other / legacy / corrupt record keeps the exit-42 escalation ladder.
  *   3. File-size headroom preflight: backticked `src/` / `scripts/` files in a brief that are already
  *      `>= 720` lines get a `## File-Size Headroom Warning` section (the 800-line layer cap).
+ *   4. Pool placement: `retryPlacementLadder` orders the single retry's placements (a job that failed on a
+ *      headless worker tries its headless siblings before the interactive `local` desktop), and
+ *      `recordCooldownLease` holds a brief (POST_JOB_COOLDOWN_MS) pool-leases lease on a node whose job just
+ *      ended so the next placement does not stack onto a node still cleaning up.
  */
 
 import { readFileSync, statSync } from 'node:fs'
@@ -17,6 +21,9 @@ import { join } from 'node:path'
 import { extractCitedPaths, indexTrackedFiles, resolveCitedPath } from './dispatch-preflight.mjs'
 import { parseHandoffRecord } from './dispatch-outcome.mjs'
 import { buildMergeCommand } from './kovo-dispatch-results.mjs'
+import { leasesDisabled, transactPlacement } from './pool-leases.mjs'
+import { billedProfile } from './pool-headroom.mjs'
+import { JOB_PROFILES } from './pool-profiles.mjs'
 
 // ---------------------------------------------------------------------------------------------
 // 1. Integration branch
@@ -277,15 +284,6 @@ export function readFreshHandoff(
   return at + HANDOFF_SKEW_MS >= notBefore ? record : null
 }
 
-/**
- * Pool for the single transient retry: prefer a different node (a local attempt retries remote, a remote
- * attempt retries local) unless the run pinned the pool. `pool-unavailable` on the remote retry falls back local.
- */
-export function syntheticRetryPool({ node, pool }) {
-  if (pool === 'local' || pool === 'remote') return pool
-  return !node || node === 'local' ? 'remote' : 'local'
-}
-
 // ---------------------------------------------------------------------------------------------
 // 3. File-size headroom preflight
 // ---------------------------------------------------------------------------------------------
@@ -357,5 +355,95 @@ export function repoLineCounter(repoRoot, readFile = p => readFileSync(p, 'utf8'
     } catch {
       return null
     }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Pool placement: cross-headless retry ladder + post-job cooldown lease
+// ---------------------------------------------------------------------------------------------
+
+/** How long a node stays (partially) leased after a dispatched job ends: worktree removal, pull-back, teardown. */
+export const POST_JOB_COOLDOWN_MS = 30_000
+/** Share of the finished job kind's JOB_PROFILES cost the cooldown lease reserves. */
+const COOLDOWN_COST_SHARE = 0.25
+
+const isHeadless = n => !n.local && !n.interactive
+
+/**
+ * Ordered retry placements for one failed job. registry: pool nodes ({ name, local?, interactive? }).
+ * Returns [{ pool: 'remote'|'local', nodes: string[] }] (steps with no nodes are dropped).
+ *  - pool 'local'  -> [{ pool:'local', nodes:[<local name>] }]
+ *  - pool 'remote' -> [{ pool:'remote', nodes: headless siblings of `node` (all headless when none / node not headless) }]
+ *  - pool 'auto' (or undefined): failed on a headless node -> headless siblings first (excluding `node`), then local;
+ *    failed on local / unknown node -> all headless nodes, then local.
+ * "headless" = !local && !interactive. Registry order is preserved.
+ */
+export function retryPlacementLadder({ node, pool, registry }) {
+  const nodes = Array.isArray(registry) ? registry.filter(n => n && typeof n.name === 'string') : []
+  const local = { pool: 'local', nodes: [nodes.find(n => n.local)?.name ?? 'local'] }
+  const headless = nodes.filter(isHeadless).map(n => n.name)
+  const siblings = headless.includes(node) ? headless.filter(n => n !== node) : headless
+  const steps =
+    pool === 'local'
+      ? [local]
+      : pool === 'remote'
+        ? [{ pool: 'remote', nodes: siblings.length > 0 ? siblings : headless }]
+        : [{ pool: 'remote', nodes: siblings }, local]
+  return steps.filter(s => s.nodes.length > 0)
+}
+
+/**
+ * Hold a short cooldown placement lease on `node` after a dispatched job finished there, so the next placement
+ * (any process sharing the pool-leases ledger) does not stack onto a node still doing post-job cleanup. The lease
+ * reserves COOLDOWN_COST_SHARE of the kind's billed cost (pool-headroom `billedProfile`; no container slot), is owned by this process, and
+ * expires after `ttlMs`. `registry` supplies the node's local/host fields. leaseOpts: pool-leases { env, store,
+ * path, now }. Returns the lease, or null when leases are off (tests, KOVO_POOL_LEASES_OFF) or on a ledger error,
+ * which is reported as ONE `POOL_COOLDOWN_SKIPPED` stderr line and never thrown into the dispatch flow.
+ */
+export function recordCooldownLease({
+  node,
+  jobKind,
+  ttlMs = POST_JOB_COOLDOWN_MS,
+  registry = [],
+  stderr = process.stderr,
+  ...leaseOpts
+}) {
+  if (!node || typeof node !== 'string') return null
+  // A copied env does not carry this process's `--test` execArgv: stay off the operator ledger under node --test.
+  if (
+    !leaseOpts.store &&
+    !leaseOpts.path &&
+    leasesDisabled(leaseOpts.env ?? process.env, process.execArgv)
+  )
+    return null
+  const entry = Array.isArray(registry) ? registry.find(n => n?.name === node) : undefined
+  const decision = {
+    action: 'place',
+    node,
+    local: entry ? Boolean(entry.local) : node === 'local',
+    ...(entry?.host ? { host: entry.host } : {}),
+  }
+  const prof = JOB_PROFILES[jobKind]
+    ? billedProfile(JOB_PROFILES[jobKind], jobKind)
+    : { cores: 0, ramGb: 0 }
+  try {
+    return transactPlacement({
+      ...leaseOpts,
+      select: () => decision,
+      lease: () => ({
+        jobKind,
+        pid: process.pid,
+        caller: 'kovo-dispatch:cooldown',
+        ttlMs,
+        cores: prof.cores * COOLDOWN_COST_SHARE,
+        ramGb: prof.ramGb * COOLDOWN_COST_SHARE,
+        containers: 0,
+      }),
+    }).lease
+  } catch (err) {
+    stderr.write(
+      `[kovo-dispatch] POOL_COOLDOWN_SKIPPED node=${node} reason=${err?.name ?? 'Error'}\n`,
+    )
+    return null
   }
 }

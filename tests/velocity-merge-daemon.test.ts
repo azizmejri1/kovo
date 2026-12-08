@@ -287,9 +287,9 @@ describe('VELOCITY c: merge-queue-daemon.mjs', () => {
     // Train invoked once with every eligible branch, then exactly one isolated retry of the flake.
     const calls = fm.calls()
     assert.equal(calls.length, 2, calls.join('\n'))
-    assert.match(calls[0], /^--train /)
-    assert.deepEqual(calls[0].split(' ').slice(1).sort(), ['agents/clean', 'agents/conf', 'agents/flaky', 'agents/grow', 'agents/kern'])
-    assert.equal(calls[1], 'agents/flaky')
+    assert.match(calls[0], /^--train .* --remote-gate auto$/)
+    assert.deepEqual(calls[0].split(' ').slice(1, -2).sort(), ['agents/clean', 'agents/conf', 'agents/flaky', 'agents/grow', 'agents/kern'])
+    assert.equal(calls[1], 'agents/flaky --remote-gate auto')
 
     assert.ok(r.train)
     assert.deepEqual(r.train.trainMerged, ['agents/clean'])
@@ -370,7 +370,7 @@ describe('VELOCITY c: merge-queue-daemon.mjs', () => {
 
     const res = runDaemon(repo, stateDir, ['--once', '--json', '--merge-cmd', fm.cmd])
     assert.equal(res.status, 1, res.out)
-    assert.deepEqual(fm.calls(), ['--train agents/flaky', 'agents/flaky'], 'exactly one isolated retry')
+    assert.deepEqual(fm.calls(), ['--train agents/flaky --remote-gate auto', 'agents/flaky --remote-gate auto'], 'exactly one isolated retry')
     const brief = readBrief(stateDir, 'agents/flaky')
     assert.equal(brief.classification, 'deterministic')
     assert.equal(brief.retried, true)

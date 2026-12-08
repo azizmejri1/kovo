@@ -10,11 +10,15 @@
  *   4. Detached, non-fatal `npm ci --no-audit --no-fund` ONLY when a lockfile hash drifted.
  * A per-host lockfile coalesces back-to-back merges (busy -> COALESCED + pending request, re-synced by the
  * holder). `--async` re-spawns detached (-> sync-remote.log). Exit: 0 ok/skip, 1 host error, 2 usage.
+ * Low priority: the heavy git work (local `git bundle create` via `lowPriorityArgv`; remote `git fetch`,
+ * `reset --hard`, and the detached `npm ci` via `$LP` in the apply script) runs under `nice -n 10 ionice -c 2 -n 7`
+ * when those tools exist (bare command otherwise), so background syncs never spike interactive latency.
  */
 import { spawn } from 'node:child_process'
+import { accessSync, constants as fsConstants } from 'node:fs'
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   DEFAULT_REMOTE_REPO_DIR,
@@ -90,6 +94,38 @@ export function defaultRun(cmd, args, { env = process.env } = {}) {
 
 const sshOpts = (sec) => ['-o', `ConnectTimeout=${sec}`, '-o', 'BatchMode=yes']
 
+/** Remote shell prelude: `$LP` = `nice -n 10 ionice -c 2 -n 7` when both exist on the node, else empty. */
+export const REMOTE_LOW_PRIORITY_SH =
+  'LP=; command -v nice >/dev/null 2>&1 && command -v ionice >/dev/null 2>&1 && LP="nice -n 10 ionice -c 2 -n 7"'
+
+const onPathCache = new Map()
+/** PATH lookup for an executable, probed once per binary per process. */
+function onPath(bin, env = process.env) {
+  if (!onPathCache.has(bin)) {
+    const hit = String(env.PATH ?? '')
+      .split(delimiter)
+      .some((dir) => {
+        if (!dir) return false
+        try {
+          accessSync(join(dir, bin), fsConstants.X_OK)
+          return true
+        } catch (err) {
+          if (err?.code !== 'ENOENT' && err?.code !== 'EACCES' && err?.code !== 'ENOTDIR') throw err
+          return false // not executable in this PATH entry; keep looking
+        }
+      })
+    onPathCache.set(bin, hit)
+  }
+  return onPathCache.get(bin)
+}
+
+/** `{ cmd, args }` prefixed with `nice -n 10` / `ionice -c 2 -n 7` (each only when on PATH, Linux only). */
+export function lowPriorityArgv(cmd, args, { platform = process.platform, has = onPath } = {}) {
+  if (platform !== 'linux') return { cmd, args }
+  const prefix = [...(has('nice') ? ['nice', '-n', '10'] : []), ...(has('ionice') ? ['ionice', '-c', '2', '-n', '7'] : [])]
+  return prefix.length ? { cmd: prefix[0], args: [...prefix.slice(1), cmd, ...args] } : { cmd, args }
+}
+
 export function buildQueryScript({ repoDir, branch }) {
   return [
     `PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH`,
@@ -144,15 +180,16 @@ export function buildApplyScript({ repoDir, branch, remoteBundle, bundleRef, old
   const syncRef = shellQuote(`refs/remotes/local-sync/${branch}`)
   const lines = [
     `PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH`,
+    REMOTE_LOW_PRIORITY_SH,
     'set -e',
     `B=${shellQuote(remoteBundle)}; trap 'rm -f "$B"' EXIT`,
     `cd ${remotePathExpr(repoDir)}`,
-    `git fetch --force -q "$B" ${shellQuote(`${bundleRef}:refs/remotes/local-sync/${branch}`)}`,
+    `$LP git fetch --force -q "$B" ${shellQuote(`${bundleRef}:refs/remotes/local-sync/${branch}`)}`,
     `[ "$(git rev-parse ${syncRef})" = ${shellQuote(targetSha)} ] || { echo sync_ref_mismatch >&2; exit 4; }`,
     // Compare-and-swap: a concurrent writer moved the branch since the query -> fail closed.
     `CUR="$(git rev-parse -q --verify ${br} || true)"; [ "$CUR" = ${shellQuote(oldSha ?? '')} ] || { echo remote_moved >&2; exit 5; }`,
     checkedOut === `refs/heads/${branch}`
-      ? `git reset -q --hard ${syncRef}`
+      ? `$LP git reset -q --hard ${syncRef}`
       : `git update-ref ${br} ${syncRef}${oldSha ? ` ${shellQuote(oldSha)}` : ''}`,
     'G="$(git rev-parse --git-dir)"',
   ]
@@ -173,7 +210,8 @@ export function buildApplyScript({ repoDir, branch, remoteBundle, bundleRef, old
   // Remote mkdir-lock: overlapping syncs never run two `npm ci` in one tree (stale after 30 min).
   const L = '"$G/kovo-sync-npm.lock"'
   const bg = `find ${L} -maxdepth 0 -mmin +30 -exec rmdir {} + 2>/dev/null; mkdir ${L} 2>/dev/null || exit 0; trap 'rmdir ${L}' EXIT; ${ci.join(' && ')} && ${stampCmd}`
-  return [...lines, `nohup sh -c ${shellQuote(`G="$1"; ${bg}`)} sh "$G" </dev/null >"$G/kovo-sync-npm.log" 2>&1 &`, 'echo NPM=triggered'].join('\n')
+  const nohup = `$LP nohup sh -c ${shellQuote(`G="$1"; ${bg}`)} sh "$G" </dev/null >"$G/kovo-sync-npm.log" 2>&1 &`
+  return [...lines, nohup, 'echo NPM=triggered'].join('\n')
 }
 
 /** Per-host lock: { acquired: true, release } or { acquired: false } after recording a pending request. */
@@ -257,7 +295,9 @@ export async function syncHost(target, { branch, targetSha, repoRoot, dryRun, fo
   try {
     const git = (...a) => run('git', ['-C', repoRoot, ...a])
     if ((await git('update-ref', bundleRef, targetSha)).code !== 0) return done({ status: 'ERROR', error: 'bundle_failed', ...info })
-    const b = await git('bundle', 'create', '-q', bundle, ...(plan.prereq ? [`^${plan.prereq}`] : []), bundleRef)
+    const bundleArgs = ['-C', repoRoot, 'bundle', 'create', '-q', bundle, ...(plan.prereq ? [`^${plan.prereq}`] : []), bundleRef]
+    const bundleCmd = lowPriorityArgv('git', bundleArgs)
+    const b = await run(bundleCmd.cmd, bundleCmd.args)
     await git('update-ref', '-d', bundleRef)
     if (b.code !== 0) return done({ status: 'ERROR', error: 'bundle_failed', ...info })
     const bundleBytes = statSync(bundle).size

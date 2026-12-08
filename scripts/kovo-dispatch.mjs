@@ -38,7 +38,8 @@
  * scripts/lib/kovo-dispatch-merge.mjs. `--auto-repair <N>` hot-resumes mechanical merge bounces and
  * `--dag <dag.json>` runs an eager dependency DAG (scripts/lib/kovo-dispatch-dag.mjs). `--target-branch <ref>`
  * (+ `--promote-main`) lands jobs on an integration branch instead of main; a transient `<synthetic>` exit-42
- * frame (safetyStops 0) retries once (research too: its out-of-repo handoff is relayed back through the job log);
+ * frame (safetyStops 0) retries once (research too: its out-of-repo handoff is relayed back through the job log)
+ * along a placement ladder (headless siblings before `local`); a node whose job ended keeps a short cooldown lease;
  * tight (>= 720L) cited files get a headroom warning (scripts/lib/kovo-dispatch-helpers.mjs).
  * Claude jobs (`--job-kind`) pass the usage-quota lane gate (scripts/lib/pool-disk-quota.mjs) before dispatch;
  * `--target-mirror <dir>` runs a read-only research/review audit inside an external repo mirror (local only).
@@ -75,7 +76,7 @@ import {
 import { applyPathPreflight, indexTrackedFiles, listTrackedFiles } from './lib/dispatch-preflight.mjs'
 import { applyFileSizePreflight, buildPromoteCommand, ensureTargetBranch, fastMergeOntoTarget } from './lib/kovo-dispatch-helpers.mjs'
 import { classifySyntheticHandoff, formatTargetBranchPlan, readFreshHandoff, repoLineCounter } from './lib/kovo-dispatch-helpers.mjs'
-import { syntheticRetryPool, targetBranchProblem, targetLockDir } from './lib/kovo-dispatch-helpers.mjs'
+import { recordCooldownLease, retryPlacementLadder, targetBranchProblem, targetLockDir } from './lib/kovo-dispatch-helpers.mjs'
 import { JOB_PROFILES, PoolConfigError, REMOTE_PATH_PREFIX, WAIT_EXIT_CODE, loadPoolConfig, shellQuote, validateBranchName } from './pool-scheduler.mjs'
 import { QUOTA_LANES, defaultQuotaLane, quotaAdmission, readUsageQuota } from './lib/pool-disk-quota.mjs'
 import { MirrorSpecError, resolveTargetMirror } from './lib/oss-mirror-cache.mjs'
@@ -183,8 +184,10 @@ ${PREFLIGHT_REVIEW_USAGE.trimEnd()}
                          HEAD but uniquely match a tracked file get a "## Path Preflight Notes" section;
                          cited src/ scripts/ files at >= 720 lines get a "## File-Size Headroom Warning".
   Transient retry: an implement/review/research exit 42 whose ${HANDOFF_FILENAME} reason is only
-                         model-mismatch:assistant:<synthetic> with safetyStops 0 is re-run ONCE (on the other
-                         pool node when possible) before surfacing 42; safetyStops > 0 never retries.
+                         model-mismatch:assistant:<synthetic> with safetyStops 0 is re-run ONCE before surfacing 42
+                         (safetyStops > 0 never retries) along a placement ladder: the failed worker's headless
+                         siblings (any headless worker after a local failure), then local (--pool remote: headless
+                         only); each next step runs only when the previous had no eligible node (exit ${POOL_UNAVAILABLE_EXIT_CODE}).
   --dry-run              Print the JSON plan (placement candidates, worker argv, remote bundle
                          transport, pull-back refspec, merge wiring); spawn nothing, probe nothing.
   -h, --help             Show this help.
@@ -905,6 +908,9 @@ export async function runWorkerExec(argv, deps = {}) {
 // Dispatcher main
 // ---------------------------------------------------------------------------------------------
 
+/** Pool registry for ladder / cooldown lookups (deps.poolNodes overrides the config, as in run-batch). */
+const poolRegistry = (deps, env) => [deps.poolNodes ?? (deps.loadPoolConfig ?? loadPoolConfig)({ env })].flat().filter((n) => n?.name)
+
 function poolConfigOk(env, deps, stderr) {
   try {
     ;(deps.loadPoolConfig ?? loadPoolConfig)({ env }) // fail fast on a malformed pool registry
@@ -962,7 +968,7 @@ export async function runJobDoneWithResume(argv, deps = {}) {
   return runJobDone(argv, { preGateOxfmt: preGateOxfmtWithScratch, runKernelReview: runPreMergeChain, ...deps })
 }
 
-/** run-batch + job-done hooks + deferred batch merge + auto-repair for one plan -> { exitCode, rows }. */
+/** run-batch + job-done hooks + post-job cooldown leases + deferred batch merge + auto-repair for one plan -> { exitCode, rows }. */
 async function executePlan(plan, opts, deps) {
   const env = ensureKovoTmpEnv(deps.env ?? process.env) // run-batch, hooks, remote-exec stay off /tmp tmpfs
   const stderr = deps.stderr ?? process.stderr
@@ -991,7 +997,8 @@ async function executePlan(plan, opts, deps) {
   stderr.write(`[kovo-dispatch] start ${head} ${jobsLine}\n`)
   try {
     const sink = { write: () => true } // run-batch's own table is replaced by the summary below
-    const batchDeps = { env, stdout: sink, stderr, hookDrainMs: HOOK_DRAIN_MS, inflightLedger: deps.inflightLedger }
+    const { inflightLedger, poolNodes } = deps
+    const batchDeps = { env, stdout: sink, stderr, hookDrainMs: HOOK_DRAIN_MS, inflightLedger, poolNodes }
     let jobs
     try {
       ;({ jobs } = await (deps.runBatch ?? runBatch)(buildRunBatchOptions(plan, { hookCmd }), batchDeps))
@@ -1000,8 +1007,13 @@ async function executePlan(plan, opts, deps) {
       const say = (l) => stderr.write(`${l}\n`)
       for (const j of plan.jobs) if (j.resume?.detachDuringRemote) syncResumeWorktree(j.stream, j.resume, { git, say })
     }
+    let registry
     const rows = jobs.map((bj) => {
       const p = plan.jobs.find((j) => j.stream === bj.name)
+      // Post-job cooldown: the node run-batch placed this job on stays briefly leased while it cleans up.
+      registry ??= bj.node ? poolRegistry(deps, env) : undefined
+      const cool = bj.node ? recordCooldownLease({ node: bj.node, jobKind: p.kind, registry, env, stderr }) : null
+      if (cool) stderr.write(`[kovo-dispatch] POOL_COOLDOWN node=${bj.node} ttl_ms=${cool.ttlMs}\n`)
       let hook = null
       try {
         hook = JSON.parse(readOr(join(resultsDir, `${bj.name}.json`), 'null'))
@@ -1072,20 +1084,13 @@ export function handoffPathFor(job, row, env = process.env) {
 
 /**
  * Re-run ONCE every exit-42 row whose fresh handoff is a transient gateway `<synthetic>` frame with
- * safetyStops 0 (genuine safety stops keep the Opus -> Gemini Neon -> OpenCode ladder). The retry prefers
- * the other pool node; a remote retry with no eligible node (pool-unavailable) falls back to local.
+ * safetyStops 0 (genuine safety stops keep the Opus -> Gemini Neon -> OpenCode ladder). The one retry walks
+ * retryPlacementLadder: a `remote` step runs with run-batch restricted (deps.poolNodes) to exactly that step's
+ * nodes; the next step runs only when a step had no eligible node (POOL_UNAVAILABLE_EXIT_CODE) or cannot be planned.
  */
 async function retryTransientSynthetic(res, plan, opts, deps, { planFor, startedAt, say, env }) {
   if (opts.noSyntheticRetry || !plan) return res
-  const planRetry = (job, pool) => {
-    const o = { ...opts, jobs: [job], pool, noSyntheticRetry: true }
-    try {
-      return { o, p: planFor(o) }
-    } catch (err) {
-      if (!(err instanceof KovoDispatchUsageError) || pool === 'local' || opts.pool === 'remote') throw err
-      return planRetry(job, 'local') // e.g. a dirty resume worktree pins the retry local
-    }
-  }
+  let registry
   let changed = false
   for (const [i, row] of res.rows.entries()) {
     const pj = plan.jobs.find((j) => j.stream === row.stream)
@@ -1096,21 +1101,26 @@ async function retryTransientSynthetic(res, plan, opts, deps, { planFor, started
     const { retry, verdict } = classifySyntheticHandoff(record)
     say(`[kovo-dispatch] SYNTHETIC_CHECK job=${row.stream} verdict=${verdict} safety_stops=${record?.safetyStops ?? '-'}`)
     if (!retry) continue
+    registry ??= poolRegistry(deps, env)
+    const ladder = retryPlacementLadder({ node: row.node, pool: opts.pool, registry })
+    if (ladder.length === 0) say(`[kovo-dispatch] SYNTHETIC_RETRY_SKIPPED job=${row.stream} reason=no-eligible-pool-node`)
     let next
-    try {
-      let { o, p } = planRetry(job, syntheticRetryPool({ node: row.node, pool: opts.pool }))
-      rmSync(path, { force: true }) // the retry writes a fresh record if it hands off again
-      say(`[kovo-dispatch] SYNTHETIC_RETRY job=${row.stream} from_node=${row.node ?? '-'} pool=${o.pool} (1/1)`)
-      next = (await executePlan(p, o, deps)).rows[0]
-      if (next?.exit === POOL_UNAVAILABLE_EXIT_CODE && o.pool !== 'local' && opts.pool !== 'remote') {
-        ;({ o, p } = planRetry(job, 'local'))
-        say(`[kovo-dispatch] SYNTHETIC_RETRY job=${row.stream} pool=local (remote unavailable)`)
-        next = (await executePlan(p, o, deps)).rows[0]
+    for (const [k, step] of ladder.entries()) {
+      const o = { ...opts, jobs: [job], pool: step.pool, noSyntheticRetry: true }
+      const nodes = step.pool === 'remote' ? registry.filter((n) => step.nodes.includes(n.name)) : undefined
+      try {
+        const p = planFor(o)
+        if (next === undefined) rmSync(path, { force: true }) // the retry writes a fresh record if it hands off again
+        const from = next === undefined ? `from_node=${row.node ?? '-'} pool=${o.pool} (1/1)` : `pool=${o.pool} (after pool-unavailable)`
+        say(`[kovo-dispatch] SYNTHETIC_RETRY job=${row.stream} ${from} nodes=${step.nodes.join(',')}`)
+        next = (await executePlan(p, o, nodes ? { ...deps, poolNodes: nodes } : deps)).rows[0] ?? null
+      } catch (err) {
+        if (!(err instanceof KovoDispatchUsageError)) throw err
+        if (k < ladder.length - 1) continue // e.g. a dirty resume worktree pins the retry local
+        say(`[kovo-dispatch] SYNTHETIC_RETRY_SKIPPED job=${row.stream} reason=${err.message}`)
+        break
       }
-    } catch (err) {
-      if (!(err instanceof KovoDispatchUsageError)) throw err
-      say(`[kovo-dispatch] SYNTHETIC_RETRY_SKIPPED job=${row.stream} reason=${err.message}`)
-      continue
+      if (next?.exit !== POOL_UNAVAILABLE_EXIT_CODE) break
     }
     if (!next) continue
     say(`[kovo-dispatch] SYNTHETIC_RETRY_DONE job=${row.stream} exit=${next.exit}`)
