@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import {
   type ArbitraryCapBaseline,
   type ArbitraryCapRule,
+  compareBaselineToBase,
   DEFAULT_BASELINE_REL,
   loadBaseline,
   maxAlternationBareWords,
@@ -223,17 +224,72 @@ test('ratchet: new hits and increases fail; decreases pass and lower via --updat
   assert.deepEqual(refused, ['src/server/x.ts WORDLIST-REGEX 2 -> 3', 'src/server/y.ts COUNT-CAP-CONST 0 -> 1'])
 })
 
+test('scripts/ scope: invented count / TTL / limit caps fail rule (b); telemetry and physical units pass', () => {
+  const scriptRules = (source: string, serverRel = 'foo.ts') => scanArbitraryCapsSource(source, { serverRel, scope: 'scripts' }).hits
+  assert.deepEqual(scriptRules('const MAX_ACTIVE_EXPERIMENTS = 3\n').map(h => [h.rule, h.file]), [['COUNT-CAP-CONST', 'scripts/foo.ts']])
+  assert.deepEqual(scriptRules('export const MAX_TTL_DAYS = 14\n').map(h => h.rule), ['COUNT-CAP-CONST'])
+  assert.deepEqual(scriptRules('const CACHE_TTL_MS = 14 * 24 * 3600 * 1000, RUN_LIMIT = 5, TTL_DAYS = 3\n').length, 3, 'TTL is never physical')
+  assert.deepEqual(scriptRules('const MAX_ROUNDS = 4\n', 'lib/loop.mjs').length, 1, '.mjs parses as JS')
+  // Informational telemetry and physical bounds are not caps; scripts/ holds rule (b) only (display slices are fine).
+  assert.deepEqual(scriptRules([
+    'const activeExperiments = experiments.length',
+    "console.log(JSON.stringify({ event: 'experiments', active: activeExperiments, oldestAgeDays: ageDays(experiments) }))",
+    'const MAX_WAIT_MS = 5_000, DEFAULT_CONCURRENCY = 4',
+    'const head = rows.slice(0, 20)',
+    "const MAX_LABEL = 'x'",
+  ].join('\n')), [])
+  // src/server keeps its original name set: `_LIMIT` / `_TTL_MS` widening is scripts-only.
+  assert.deepEqual(rules('const CACHE_TTL_MS = 60_000, RUN_LIMIT = 5\n'), [])
+})
+
+test('scripts/ ratchet: new caps fail the CLI; the scope bootstraps once and is then down-only against the base', t => {
+  const telemetry = 'export const report = (xs: unknown[]) => console.log(JSON.stringify({ active: xs.length }))\n'
+  const root = scratchRepo(t, {
+    'src/server/a.ts': 'export const ok = 1\n',
+    'scripts/foo.ts': telemetry,
+    'scripts/check-no-arbitrary-caps.ts': 'const MAX_SELF = 1\n',
+    'scripts/foo.test.ts': 'const MAX_FIXTURE = 2\n',
+  }, { version: 1, files: {} })
+  assert.equal(cli(root).code, 0, 'telemetry-only scripts pass; the checker and tests are not scanned')
+  for (const cap of ['const MAX_ACTIVE_EXPERIMENTS = 3', 'export const MAX_TTL_DAYS = 14']) {
+    writeAt(root, 'scripts/foo.ts', `${telemetry}${cap}\n`)
+    const r = cli(root)
+    assert.equal(r.code, 1, cap)
+    assert.match(r.out, /scripts\/foo\.ts:2 \[MONOTONE-RATCHET\] new file has 1 COUNT-CAP-CONST/)
+  }
+  writeAt(root, 'scripts/lib/bar.mjs', 'export const MAX_ROUNDS = 4\n')
+  assert.match(cli(root).out, /scripts\/lib\/bar\.mjs:1 \[MONOTONE-RATCHET\]/)
+
+  // A pre-`scopes` baseline (src/server only) bootstraps scripts/ once; afterwards scripts/ raises are refused.
+  const legacy: ArbitraryCapBaseline = { version: 1, files: { 'src/server/x.ts': { 'COUNT-CAP-CONST': 1 } } }
+  const counts = { 'src/server/x.ts': { 'COUNT-CAP-CONST': 2 }, 'scripts/foo.ts': { 'COUNT-CAP-CONST': 1 } }
+  const boot = nextBaseline(legacy, counts, false)
+  assert.deepEqual(boot.refused, ['src/server/x.ts COUNT-CAP-CONST 1 -> 2'])
+  assert.deepEqual(boot.baseline.scopes, ['src/server', 'scripts'])
+  assert.deepEqual(boot.baseline.files['scripts/foo.ts'], { 'COUNT-CAP-CONST': 1 })
+  assert.deepEqual(compareBaselineToBase(legacy, boot.baseline), [], 'bootstrapping a new scope is not a raise')
+  const raised: ArbitraryCapBaseline = { ...boot.baseline, files: { ...boot.baseline.files, 'scripts/new.mjs': { 'COUNT-CAP-CONST': 1 } } }
+  assert.deepEqual(compareBaselineToBase(boot.baseline, raised), ['scripts/new.mjs COUNT-CAP-CONST 0 -> 1'])
+  assert.deepEqual(nextBaseline(boot.baseline, { 'scripts/new.mjs': { 'COUNT-CAP-CONST': 1 } }, false).refused, ['scripts/new.mjs COUNT-CAP-CONST 0 -> 1'])
+  const { scopes: _dropped, ...unscoped } = raised
+  assert.deepEqual(compareBaselineToBase(boot.baseline, unscoped), ['scope scripts dropped', 'scripts/new.mjs COUNT-CAP-CONST 0 -> 1'])
+})
+
 test('malformed baselines fail closed; the committed baseline loads and never lists kernel or test files', t => {
   const root = scratchRepo(t, { 'src/server/a.ts': 'export const ok = 1\n' })
   writeAt(root, DEFAULT_BASELINE_REL, JSON.stringify({ version: 1, files: { 'src/server/a.ts': { 'NOT-A-RULE': 1 } } }))
   assert.equal(cli(root).code, 2)
   writeAt(root, DEFAULT_BASELINE_REL, JSON.stringify({ version: 1, files: { 'src/server/a.ts': { 'ARBITRARY-SLICE': -1 } } }))
   assert.equal(cli(root).code, 2)
+  writeAt(root, DEFAULT_BASELINE_REL, JSON.stringify({ version: 1, scopes: ['src/server', 'tests'], files: {} }))
+  assert.equal(cli(root).code, 2, 'unknown scan scope')
 
   const committed = loadBaseline(join(REPO_ROOT, DEFAULT_BASELINE_REL))
   assert.ok(committed && Object.keys(committed.files).length > 0)
+  assert.deepEqual(committed.scopes, ['src/server', 'scripts'])
   for (const file of Object.keys(committed.files)) {
-    assert.ok(file.startsWith('src/server/') && !file.startsWith('src/server/kernel/') && !/\.(?:test|spec)\.ts$/.test(file), file)
+    const scoped = file.startsWith('src/server/') ? !file.startsWith('src/server/kernel/') : file.startsWith('scripts/')
+    assert.ok(scoped && file !== 'scripts/check-no-arbitrary-caps.ts' && !/\.(?:test|spec)\.[^./]+$/.test(file), file)
   }
   assert.deepEqual(JSON.parse(readFileSync(join(REPO_ROOT, DEFAULT_BASELINE_REL), 'utf8')).version, 1)
 })
