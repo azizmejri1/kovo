@@ -51,7 +51,10 @@ function withEngineTree(driver: string, fn: (root: string) => void): void {
     mkdirSync(engine, { recursive: true })
     writeFileSync(join(engine, 'option7-coordinator.ts'), `${CANONICAL}\n`)
     writeFileSync(join(engine, 'live-turn-driver.ts'), `${driver}\n`)
-    writeFileSync(join(engine, 'live-turn-driver.test.ts'), `const maxGlobalTurns = 3\nexport { maxGlobalTurns }\n`)
+    writeFileSync(
+      join(engine, 'live-turn-driver.test.ts'),
+      `const maxGlobalTurns = 3\nexport { maxGlobalTurns }\n`,
+    )
     fn(root)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -79,7 +82,10 @@ describe('turn-budget single-source check', () => {
     withEngineTree(DIVERGENT_DRIVER, root => {
       const res = runCli(root)
       assert.equal(res.status, 1)
-      const lines = res.stderr.split('\n').filter(l => l.startsWith('  ')).map(l => l.trim())
+      const lines = res.stderr
+        .split('\n')
+        .filter(l => l.startsWith('  '))
+        .map(l => l.trim())
       const f = 'src/server/engine/live-turn-driver.ts'
       assert.deepEqual(lines, [
         `${f}:4:24 [divergent-option-bag] option bag lacks maxDurationMs passed by other call sites`,
@@ -94,7 +100,10 @@ describe('turn-budget single-source check', () => {
 
   test('a missing canonical resolver fails closed', () => {
     withEngineTree(CLEAN_DRIVER, root => {
-      writeFileSync(join(root, 'src', 'server', 'engine', 'option7-coordinator.ts'), 'export const x = 1\n')
+      writeFileSync(
+        join(root, 'src', 'server', 'engine', 'option7-coordinator.ts'),
+        'export const x = 1\n',
+      )
       const rules = checkBudgetSingleSource(root).violations.map(v => v.rule)
       assert.ok(rules.includes('canonical-resolver-missing'), rules.join(','))
     })
@@ -107,11 +116,16 @@ const HELPER = join(import.meta.dirname, '..', 'scripts', 'lib', 'merge-early-la
 function withPromotionRepo(changed: string, stubRc: number, fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-early-layer1-'))
   const git = (...args: string[]) =>
-    spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' })
+    spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], {
+      encoding: 'utf8',
+    })
   try {
     git('init', '-q', '-b', 'main')
     mkdirSync(join(dir, 'scripts'), { recursive: true })
-    writeFileSync(join(dir, 'scripts', 'verify-flip-gates.sh'), `echo "$@" > "$PWD/l1-args"\nexit ${stubRc}\n`)
+    writeFileSync(
+      join(dir, 'scripts', 'verify-flip-gates.sh'),
+      `echo "$@" > "$PWD/l1-args"\nexit ${stubRc}\n`,
+    )
     git('add', '-A')
     git('commit', '-qm', 'base')
     mkdirSync(join(dir, changed, '..'), { recursive: true })
@@ -124,7 +138,11 @@ function withPromotionRepo(changed: string, stubRc: number, fn: (dir: string) =>
   }
 }
 
-function runHelper(dir: string, ref: string, integration: boolean): { status: number | null; out: string } {
+function runHelper(
+  dir: string,
+  ref: string,
+  integration: boolean,
+): { status: number | null; out: string } {
   const script = [
     `source "${HELPER}"`,
     'say() { :; }',
@@ -142,28 +160,43 @@ function runHelper(dir: string, ref: string, integration: boolean): { status: nu
 describe('early parallel Layer-1 flip gate on integration promotion', () => {
   test('a cutover branch touching engine code runs Layer 1 and surfaces its failure', () => {
     withPromotionRepo('src/server/engine/turns.ts', 1, dir => {
-      assert.deepEqual(runHelper(dir, 'agents/c29-cutover-turns', false), { status: 0, out: 'started=1 rc=1' })
+      assert.deepEqual(runHelper(dir, 'agents/c29-cutover-turns', false), {
+        status: 0,
+        out: 'started=1 rc=1',
+      })
     })
   })
 
   test('--integration with a budgets diff runs Layer 1 (no build/ -> flip gate builds itself)', () => {
     withPromotionRepo('src/server/core/budgets/run-safety-budgets-x.ts', 0, dir => {
-      assert.deepEqual(runHelper(dir, 'agents/feature-x', true), { status: 0, out: 'started=1 rc=0' })
+      assert.deepEqual(runHelper(dir, 'agents/feature-x', true), {
+        status: 0,
+        out: 'started=1 rc=0',
+      })
       const argv = readFileSync(join(dir, 'l1-args'), 'utf8')
       assert.match(argv, /^--layer1 --artifacts \S+ --out \S+flip-gates\.json$/m)
       mkdirSync(join(dir, 'build', 'server'), { recursive: true })
       writeFileSync(join(dir, 'build', 'server', 'server.js'), '')
-      assert.deepEqual(runHelper(dir, 'agents/feature-x', true), { status: 0, out: 'started=1 rc=0' })
+      assert.deepEqual(runHelper(dir, 'agents/feature-x', true), {
+        status: 0,
+        out: 'started=1 rc=0',
+      })
       assert.match(readFileSync(join(dir, 'l1-args'), 'utf8'), /--skip-build/)
     })
   })
 
   test('ordinary feature merges and non-engine cutovers stay on the fast path', () => {
     withPromotionRepo('src/server/engine/turns.ts', 1, dir => {
-      assert.deepEqual(runHelper(dir, 'agents/feature-x', false), { status: 0, out: 'started=0 rc=0' })
+      assert.deepEqual(runHelper(dir, 'agents/feature-x', false), {
+        status: 0,
+        out: 'started=0 rc=0',
+      })
     })
     withPromotionRepo('docs/notes.md', 1, dir => {
-      assert.deepEqual(runHelper(dir, 'agents/c29-cutover-docs', true), { status: 0, out: 'started=0 rc=0' })
+      assert.deepEqual(runHelper(dir, 'agents/c29-cutover-docs', true), {
+        status: 0,
+        out: 'started=0 rc=0',
+      })
     })
   })
 })
