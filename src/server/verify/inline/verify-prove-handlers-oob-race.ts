@@ -86,7 +86,7 @@ function oobPrivilegedPersonaRejected(
     handle?: { exchangeId: string; token: string; url: string; dnsHost: string }
     subscription?: { subscriptionId?: string; status?: string }
     injection?: ProveHttpExchangeResult | null
-    eligible?: { handles: readonly string[]; omitted: number }
+    eligible?: { handles: readonly string[]; omitted: number } | undefined
   } = {},
 ): Record<string, unknown> {
   const named = opts.eligible?.handles ?? []

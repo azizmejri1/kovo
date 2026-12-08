@@ -172,17 +172,17 @@ export function upsertBaselineFinding(
         : status === 'pending'
           ? 'Resume the run to verify the observation.'
           : 'Review the verification evidence.',
-    impact: confirmed ? rule.impact : undefined,
-    recheck: confirmed ? rule.recheck : undefined,
-    category: rule.category,
-    cwe: rule.cwe,
+    ...(confirmed ? { impact: rule.impact, recheck: rule.recheck } : {}),
+    ...(rule.category !== undefined ? { category: rule.category } : {}),
+    ...(rule.cwe !== undefined ? { cwe: rule.cwe } : {}),
     confidence: confirmed ? 'high' : status === 'inconclusive' ? 'low' : 'medium',
-    verification: confirmed ? rule.verification : undefined,
-    verificationTier: confirmed ? 'baseline_confirmed' : undefined,
+    ...(confirmed
+      ? { verification: rule.verification, verificationTier: 'baseline_confirmed' as const }
+      : {}),
     findingKind: 'baseline_check',
     check: {
       id: rule.id,
-      caseId: coverage.caseId,
+      ...(coverage.caseId !== undefined ? { caseId: coverage.caseId } : {}),
       expected: coverage.expected,
       observed: coverage.observed,
     },
@@ -343,8 +343,10 @@ export function persistOobReceiptFinding(
             row.finding.status !== 'confirmed',
         )
   const findingId = existing?.id ?? randomUUID()
+  // The replay spec link is re-bound from this callback's matched spec only; a prior row's link never carries over.
+  const { replaySpecId: _priorReplaySpecId, ...prior }: Partial<Finding> = existing?.finding ?? {}
   const finding: Finding = {
-    ...(existing?.finding ?? {}),
+    ...prior,
     id: findingId,
     origin: input.origin,
     title: template.title,
@@ -360,7 +362,7 @@ export function persistOobReceiptFinding(
     verification: `ProofReceipt ${input.receipt.oobEventIds[0]} · ${input.verification.rule} rule · ${input.verification.reason}`,
     verificationTier: 'runtime_confirmed',
     findingKind: 'multi_step_chain',
-    replaySpecId: specRow?.id,
+    ...(specRow ? { replaySpecId: specRow.id } : {}),
     exchangeIds: [...new Set([...(existing?.finding.exchangeIds ?? []), input.carrier.id])],
     evidenceIds: [...new Set([...(existing?.finding.evidenceIds ?? []), evidence.id])],
     scopeRevision: run.scopeRevision,

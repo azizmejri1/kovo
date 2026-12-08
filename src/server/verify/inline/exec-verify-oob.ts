@@ -174,7 +174,7 @@ export function convertOobPromotionsToFindings(
             id: carrier.id,
             arm: 'probe',
             method: carrier.method,
-            route: carrier.pathAndQuery.split('?')[0],
+            route: carrier.pathAndQuery.split('?')[0] ?? carrier.pathAndQuery,
             pathAndQuery: carrier.pathAndQuery,
             status: carrier.status,
             actor: {

@@ -33,10 +33,10 @@ export function formatCollectionSelectorLines(params: {
   allowedSet: ReadonlySet<string> | undefined
   allowMultiTenant: boolean
   runOrigin: string | undefined
-  metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>
-  crossOwner?: CrossOwnerCompileCtx
+  metaByHandle?: ReadonlyMap<string, PersonaMetadataInput> | undefined
+  crossOwner?: CrossOwnerCompileCtx | undefined
   indent?: string
-  assignOnly?: boolean
+  assignOnly?: boolean | undefined
 }): string[] {
   const {
     cb,

@@ -293,7 +293,7 @@ export function withEnumRole(
     method: req.method,
     path: req.path,
     ...(req.headers ? { headers: req.headers } : {}),
-    body: req.body,
+    ...(req.body !== undefined ? { body: req.body } : {}),
   })
   for (const l of leaves) tree = SLOT_CODEC.patchSlot(tree, l.path, nextRole)
   const enc = SLOT_CODEC.encode(tree)

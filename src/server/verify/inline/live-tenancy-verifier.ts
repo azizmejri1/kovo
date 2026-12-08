@@ -119,7 +119,12 @@ function inferHostRole(p: ResolvedPersona): { role: string | null; roleRank: num
 function buildPersonaDirectory(personas: ReadonlyMap<string, ResolvedPersona>): Map<string, HostPersonaIdentity> {
   const map = new Map<string, HostPersonaIdentity>()
   for (const [key, p] of personas) {
-    const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef })
+    const cls = classifyPersonaMetadata({
+      handle: p.handle,
+      roleLabel: p.roleLabel,
+      privilege: p.privilege ?? null,
+      tenantRef: p.tenantRef ?? null,
+    })
     const rawTenant = norm(p.tenantRef) || norm(cls.tenants[0])
     const tenant = isNamedTenant(rawTenant) ? rawTenant : null
     const { role, roleRank } = inferHostRole(p)
@@ -294,6 +299,12 @@ function findVictimSeedExchange(
   return search(byPersona) ?? (ownerPersona ? search(byTenant) : undefined)
 }
 
+/** Re-bind a mint record to its minting exchange; an exchange without a recorded `seq` leaves `mintedSeq` absent (never stale). */
+function bindMintSite(rec: HostCanaryMintRecord, ex: Pick<TenancyCanaryExchange, 'exchangeId' | 'seq'>): HostCanaryMintRecord {
+  const { mintedSeq: _staleSeq, ...rest } = rec
+  return { ...rest, mintedInExchangeId: ex.exchangeId, ...(ex.seq !== undefined ? { mintedSeq: ex.seq } : {}) }
+}
+
 function buildHostMintLedger(
   allExchanges: readonly TenancyCanaryExchange[], dir: ReadonlyMap<string, HostPersonaIdentity>, probe: TenancyCanaryExchange,
   explicit: readonly HostCanaryMintRecord[], ownerExchangeId: string | undefined, ownScopeOf: OwnScopeOf,
@@ -307,9 +318,8 @@ function buildHostMintLedger(
           ?? allExchanges.find(ex => ex.actorPersona !== null && isNamedTenant(ex.actorTenant) && (ex.seq ?? 0) < probeSeq && ex.status >= 200 && ex.status < 300 && exchangeTextHas(ex, rec.canary, 'res'))
         : allExchanges.find(ex => ex.actorPersona !== null && isNamedTenant(ex.actorTenant) && exchangeTextHas(ex, rec.canary, 'req'))
       if (firstSub && firstSub.actorPersona && isNamedTenant(firstSub.actorTenant)) {
-        const minted = rec.purpose === 'victim_seed' && !rec.mintedInExchangeId
-          ? { mintedInExchangeId: firstSub.exchangeId, mintedSeq: firstSub.seq } : {}
-        rec = { ...rec, ownerPersona: firstSub.actorPersona, ownerTenant: norm(firstSub.actorTenant), ...minted }
+        const owned = { ...rec, ownerPersona: firstSub.actorPersona, ownerTenant: norm(firstSub.actorTenant) }
+        rec = rec.purpose === 'victim_seed' && !rec.mintedInExchangeId ? bindMintSite(owned, firstSub) : owned
       }
     }
     if ((rec.purpose === 'victim_seed' || rec.purpose === 'victim_baseline_id') && !rec.mintedInExchangeId && isNamedTenant(rec.ownerTenant)) {
@@ -319,7 +329,7 @@ function buildHostMintLedger(
             && baselineIdsOf(ex).includes(rec.canary))
         : findVictimSeedExchange(allExchanges, rec.ownerPersona, rec.ownerTenant, rec.canary, probeSeq, ownerExchangeId)
       const owner = seedEx?.actorPersona ? { ownerPersona: seedEx.actorPersona } : {}
-      if (seedEx) rec = { ...rec, ...owner, mintedInExchangeId: seedEx.exchangeId, mintedSeq: seedEx.seq }
+      if (seedEx) rec = bindMintSite({ ...rec, ...owner }, seedEx)
     }
     return rec
   }
@@ -339,7 +349,8 @@ function buildHostMintLedger(
       const key = `victim_baseline_id|${id}|${norm(ex.actorTenant)}`
       if (idxByKey.has(key)) continue
       idxByKey.set(key, out.length)
-      out.push({ canary: id, ownerPersona: ex.actorPersona, ownerTenant: norm(ex.actorTenant), purpose: 'victim_baseline_id', mintedInExchangeId: ex.exchangeId, mintedSeq: ex.seq })
+      const seed = { canary: id, ownerPersona: ex.actorPersona, ownerTenant: norm(ex.actorTenant), purpose: 'victim_baseline_id' as const }
+      out.push(bindMintSite(seed, ex))
     }
   }
   for (const ident of new Map([...dir.values()].map(i => [i.handle, i] as const)).values()) {
@@ -462,7 +473,7 @@ function evaluateLiveTenancyCanary(
     ? attackerMuts.find(m => exchangeTextHas(probe, m.canary, 'req')) ?? attackerMuts[0] : undefined
   const shouldRebindMint = Boolean(selectedMint && anchor && (!selectedMint.mintedInExchangeId || (selectedMint.purpose === 'victim_baseline_id' && selectedMint.mintedInExchangeId !== anchor.exchangeId)))
   const boundSelected = shouldRebindMint && selectedMint && anchor
-    ? { ...selectedMint, mintedInExchangeId: anchor.exchangeId, mintedSeq: anchor.seq } : selectedMint
+    ? bindMintSite(selectedMint, anchor) : selectedMint
   const isDupBaseline = (m: HostCanaryMintRecord): boolean =>
     boundSelected?.purpose === 'victim_baseline_id' && m.purpose === 'victim_baseline_id' && m.canary === boundSelected.canary
   const effectiveLedger = boundSelected

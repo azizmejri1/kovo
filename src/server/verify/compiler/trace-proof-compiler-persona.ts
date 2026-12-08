@@ -34,8 +34,8 @@ export function isCrossOwnerTracePersona(
   return isCrossTenantOwnerEligible({
     actor: tracePersonaCandidate(handle, metaByHandle),
     vulnClass: crossOwner.vulnClass,
-    oracleFamily: crossOwner.oracleFamily,
-    targetTenant: crossOwner.targetTenant,
+    ...(crossOwner.oracleFamily !== undefined ? { oracleFamily: crossOwner.oracleFamily } : {}),
+    ...(crossOwner.targetTenant !== undefined ? { targetTenant: crossOwner.targetTenant } : {}),
   })
 }
 function classifyTracePersona(
