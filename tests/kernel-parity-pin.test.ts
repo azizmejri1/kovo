@@ -959,7 +959,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     s1-impact-only-pending-draft-stub-neon-fp`,
   'dag_topology/-': `
     dual-pivot-privesc-no-causal-prime-fp v8-m2-r4-kernel-claude-bypass-fp r305-socketio-cross-namespace-public-veto-fp
-    v10-trpc-envelope-batch-slot-swap-fp`,
+    v10-trpc-envelope-batch-slot-swap-fp r305-c31-socketio-forged-ns-malformed-collapse-fp`,
   'dag_topology/multi_hop_chain_incomplete': `
     wbcp-single-hop-cross-tenant-export-fp wbcp-single-hop-tenant-scoped-cross-route-export-fp wbcp-single-hop-undeclared-export-hop-fp`,
   'schema/-': `

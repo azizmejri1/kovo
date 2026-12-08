@@ -73,10 +73,10 @@ type Ctx = {
   mode?: DualPrincipalBindingMode
   grantor?: string | null
   actor?: string | null
-  before?: FactExchange
-  after?: FactExchange
-  action?: FactExchange
-  control?: FactExchange
+  before?: FactExchange | undefined
+  after?: FactExchange | undefined
+  action?: FactExchange | undefined
+  control?: FactExchange | undefined
 }
 
 const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>

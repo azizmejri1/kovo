@@ -536,7 +536,7 @@ function trpcMetaFor(val: unknown, isBatch: boolean): NonNullable<WireFramingSta
  */
 export function decodeTrpcFraming(
   method: string, format: WireEnvelopeFormat, queryEntries: RawKeyValueEntry[], body: string | undefined,
-): { jsonRoot?: unknown; trpc?: WireFramingState['trpc'] } {
+): { jsonRoot?: unknown; trpc?: NonNullable<WireFramingState['trpc']> } {
   const isBatch = format === 'trpc-batch'
   if (method === 'GET') {
     const idx = queryEntries.findIndex(e => e.key === 'input')

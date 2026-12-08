@@ -16,7 +16,7 @@ export interface ControlLegitimacyExchange {
   readonly route?: string | null; readonly pathAndQuery?: string | null; readonly status?: number | null
   readonly actorHandle?: string | null; readonly actorRole?: string | null; readonly actorAuth?: string | null
   readonly sessionId?: string | null; readonly consumedCapabilityId?: string | null
-  readonly consumedCapabilities?: readonly string[]
+  readonly consumedCapabilities?: readonly string[] | undefined
   readonly requestHeaders?: Readonly<Record<string, string>> | null
   readonly responseHeaders?: Readonly<Record<string, string>> | null
   readonly requestJson?: unknown; readonly body?: string | null; readonly json?: unknown
@@ -582,7 +582,8 @@ function hydratableEntryToImpactStep(e: HydratableEntry): ImpactStep {
   const arm: ImpactStep['arm'] = rawArm === 'control' || rawArm === 'probe' || rawArm === 'setup' || rawArm === 'cleanup' ? rawArm : 'probe'
   return {
     id: e.exchangeId, ...(e.origin ? { origin: e.origin } : {}), arm,
-    method: e.step.method, route: e.step.route, pathAndQuery: e.step.pathAndQuery, status: e.step.status,
+    method: e.step.method, ...(e.step.route !== undefined ? { route: e.step.route } : {}),
+    ...(e.step.pathAndQuery !== undefined ? { pathAndQuery: e.step.pathAndQuery } : {}), status: e.step.status,
     actor: {
       handle: e.step.actor.handle ?? null,
       role: Object.hasOwn(ROLE_LOCAL_MAP, rl) ? ROLE_LOCAL_MAP[rl]! : null,

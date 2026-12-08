@@ -67,7 +67,7 @@ const DECIMAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/
 
 const jsonSeg = (key: string): string => (IDENT_KEY_RE.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`)
 
-// --- Bounded JSON leaf walk ----------------------------------------------------------------------------------------
+// --- Bounded JSON leaf walk ---
 
 export interface JsonLeafWalkOptions {
   /** Node depth (root = 0) above which a node overflows (<= `MAX_WIRE_DEPTH`). */
@@ -134,7 +134,7 @@ export function walkJsonLeaves(root: unknown, opts: JsonLeafWalkOptions = {}): J
   return { ok: !aborted, truncated, leaves }
 }
 
-// --- Leaf sink & body decoders --------------------------------------------------------------------------------------
+// --- Leaf sink & body decoders ---
 
 interface Sink { readonly leaves: WireLeaf[]; truncated: boolean; readonly cap: number }
 const newSink = (cap: number): Sink => ({ leaves: [], truncated: false, cap })
@@ -426,7 +426,7 @@ function declaredBodyFormat(mediaType: string): WireBodyFormat | null {
   return null
 }
 
-// --- Headers --------------------------------------------------------------------------------------------------------
+// --- Headers ---
 
 /** Lower-cased header name -> values (multi-value arrays + case-variant duplicates merged in key order). */
 export function wireHeaderValues(headers: WireHeadersLike | null | undefined): { values: Map<string, string[]>; malformed: boolean } {
@@ -468,7 +468,7 @@ function headerLeaves(headers: WireHeadersLike | null | undefined, sink: Sink): 
   }
 }
 
-// --- Public extraction API ------------------------------------------------------------------------------------------
+// --- Public extraction API ---
 
 /** Full extraction with the body format and the fail-closed `truncated` flag. */
 export function extractWireLeafSet(input: WireLeafInput): WireLeafExtraction {
@@ -523,7 +523,7 @@ export function wireLeafNumberAt(leaves: readonly WireLeaf[], path: string): num
 /** sha256 hex of a trimmed leaf value (what a host browser witness records for a value read cross-origin). */
 export const wireLeafValueDigest = (value: string): string => createHash('sha256').update(value.trim(), 'utf8').digest('hex')
 
-// --- Plane-1 witnessed exchange views (universal impact oracles) ---------------------------------------------------
+// --- Plane-1 witnessed exchange views (universal impact oracles) ---
 
 /** One host-recorded HTTP exchange (symbol-branded `hostWitness` + seal: deserialized JSON never validates). */
 export interface WitnessedWireExchange {
@@ -539,9 +539,9 @@ export interface WitnessedWireExchange {
   readonly principal: string
   /** Host fingerprint of the credential binding (empty for anonymous). */
   readonly credentialFingerprint?: string | null
-  readonly requestHeaders?: WireHeadersLike | null
+  readonly requestHeaders?: WireHeadersLike | null | undefined
   readonly requestBody?: string | null
-  readonly responseHeaders?: WireHeadersLike | null
+  readonly responseHeaders?: WireHeadersLike | null | undefined
   readonly responseBody?: string | null
 }
 

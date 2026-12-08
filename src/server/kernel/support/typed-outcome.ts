@@ -54,14 +54,14 @@ export type TypedOutcomeKind = TypedOutcome['kind']
  */
 export interface OutcomeExchange {
   readonly status: number | null | undefined
-  readonly origin?: string | null
+  readonly origin?: string | null | undefined
   readonly method?: string | null
   readonly pathAndQuery?: string | null
-  readonly requestHeaders?: Readonly<Record<string, string>> | null
-  readonly requestBody?: string | null
+  readonly requestHeaders?: Readonly<Record<string, string>> | null | undefined
+  readonly requestBody?: string | null | undefined
   readonly requestJson?: unknown
-  readonly responseHeaders?: Readonly<Record<string, string>> | null
-  readonly responseBody?: string | null
+  readonly responseHeaders?: Readonly<Record<string, string>> | null | undefined
+  readonly responseBody?: string | null | undefined
   readonly responseJson?: unknown
 }
 
@@ -191,7 +191,7 @@ export function foldTranscriptEntryOutcome(e: OutcomeTranscriptEntry, decodedReq
 /** Wire-only fold of a bare status (no headers, no envelope) — for status-only kernel call sites. */
 export const foldStatus = (status: number | null | undefined): TypedOutcome => foldOutcome({ status }, WIRE_ONLY)
 
-// ---- Outcome predicates (the kernel's only status vocabulary) -------------------------------------------------------
+// ---- Outcome predicates (the kernel's only status vocabulary) ----
 
 /** Succeeding exchange (`2xx` on the wire, not contradicted by its envelope when envelope-folded). */
 export const outcomeIsOk = (o: TypedOutcome): boolean => o.kind === 'ok'

@@ -55,24 +55,24 @@ describe('socket.io codec: request framing and canonical operation keys', () => 
   test('EVENT / CONNECT keys carry namespace and event; default namespace is "/"', () => {
     assert.equal(
       key('42["change_permission",{"docId":"d1"}]'),
-      'socketio:EVENT /socket.io#ns:/#event:change_permission',
+      'socketio:EVENT /socket.io#ns:/|event:change_permission',
     )
-    assert.equal(key('42/admin,7["update",1]'), 'socketio:EVENT /socket.io#ns:/admin#event:update')
-    assert.equal(key('40'), 'socketio:CONNECT /socket.io#ns:/#connect')
+    assert.equal(key('42/admin,7["update",1]'), 'socketio:EVENT /socket.io#ns:/admin|event:update')
+    assert.equal(key('40'), 'socketio:CONNECT /socket.io#ns:/|connect')
     assert.equal(
       key('40/admin,{"token":"opaque"}'),
-      'socketio:CONNECT /socket.io#ns:/admin#connect',
+      'socketio:CONNECT /socket.io#ns:/admin|connect',
     )
-    assert.equal(key('40/admin?legacy=1,'), 'socketio:CONNECT /socket.io#ns:/admin#connect')
-    assert.equal(key('41/admin,'), 'socketio:DISCONNECT /socket.io#ns:/admin#disconnect')
-    assert.equal(key('433["ok"]'), 'socketio:ACK /socket.io#ns:/#ack')
+    assert.equal(key('40/admin?legacy=1,'), 'socketio:CONNECT /socket.io#ns:/admin|connect')
+    assert.equal(key('41/admin,'), 'socketio:DISCONNECT /socket.io#ns:/admin|disconnect')
+    assert.equal(key('433["ok"]'), 'socketio:ACK /socket.io#ns:/|ack')
     assert.equal(
       key('451-["upload",{"_placeholder":true,"num":0}]'),
-      'socketio:EVENT /socket.io#ns:/#event:upload',
+      'socketio:EVENT /socket.io#ns:/|event:upload',
     )
     assert.equal(
       key('461-/files,9[{"_placeholder":true,"num":0}]'),
-      'socketio:ACK /socket.io#ns:/files#ack',
+      'socketio:ACK /socket.io#ns:/files|ack',
     )
     const names = [
       '42/a,["x"]',
@@ -107,11 +107,11 @@ describe('socket.io codec: request framing and canonical operation keys', () => 
 
   test('v4 record-separated and v3 length-prefixed payloads decode as position-preserving batches', () => {
     const v4 = decodeProtocolRequest(post(`42["a",{"k":1}]${RS}2${RS}42/x,["b",2]`))
-    assert.equal(v4.operationKey, 'socketio:BATCH /socket.io#batch:ns:/#event:a,ns:/x#event:b')
-    assert.deepEqual(v4.subOperations, ['ns:/#event:a', 'ns:/x#event:b'])
+    assert.equal(v4.operationKey, 'socketio:BATCH /socket.io#batch:ns:/|event:a,ns:/x|event:b')
+    assert.deepEqual(v4.subOperations, ['ns:/|event:a', 'ns:/x|event:b'])
     assert.deepEqual(v4.args, { '0.k': 1, '1.$0': 2 })
     const legacy = decodeProtocolRequest(post(v3('42["a",{"k":1}]', '40'), POLL3))
-    assert.deepEqual(legacy.subOperations, ['ns:/#event:a', 'ns:/#connect'])
+    assert.deepEqual(legacy.subOperations, ['ns:/|event:a', 'ns:/|connect'])
     assert.equal(
       key(v3('42["a"]'), POLL4),
       'socketio:ENGINE /socket.io#engineio:malformed',
@@ -129,7 +129,7 @@ describe('socket.io codec: request framing and canonical operation keys', () => 
     })
     assert.equal(
       v3ws.operationKey,
-      'socketio:EVENT /socket.io#ns:/#event:a',
+      'socketio:EVENT /socket.io#ns:/|event:a',
       'v3 WebSocket frames are one packet',
     )
   })
@@ -191,12 +191,12 @@ describe('socket.io codec: request framing and canonical operation keys', () => 
     )
     assert.equal(
       key(40),
-      'socketio:CONNECT /socket.io#ns:/#connect',
+      'socketio:CONNECT /socket.io#ns:/|connect',
       'a JSON-number body (`40`) round-trips',
     )
     assert.equal(
       key(JSON.stringify('42["a"]')),
-      'socketio:EVENT /socket.io#ns:/#event:a',
+      'socketio:EVENT /socket.io#ns:/|event:a',
       'a JSON-string-encoded body round-trips',
     )
   })
@@ -464,7 +464,7 @@ describe('socket.io codec: R3-05 rejecting parity pins', () => {
     assert.equal(decodeProtocolResponse(reqOf(anonAdmin), res(anonAdmin)).outcome, 'denied')
     assert.equal(
       decodeProtocolRequest(reqOf(prb)).operationKey,
-      'socketio:EVENT /socket.io#ns:/admin#event:update_doc',
+      'socketio:EVENT /socket.io#ns:/admin|event:update_doc',
     )
   })
 })
@@ -703,7 +703,7 @@ describe('socket.io loopback twins through the host broker and kernel fact graph
       path: attacker.probe.pathAndQuery,
       body: attacker.probeBody,
     })
-    assert.equal(probeReq.operationKey, 'socketio:EVENT /socket.io#ns:/#event:change_permission')
+    assert.equal(probeReq.operationKey, 'socketio:EVENT /socket.io#ns:/|event:change_permission')
     assert.deepEqual(probeReq.args, { docId: 'doc_a1', userId: 'u_member_b', permission: 'editor' })
     const ack = decodeProtocolResponse(probeReq, {
       status: attacker.probeReply.status,

@@ -8,27 +8,32 @@
  *   next-action  `POST /settings#next-action:<actionId>`
  *   jsonrpc      `POST /rpc#jsonrpc:<method>`
  *   trpc / ws    `METHOD /path#trpc:<proc>` / `WS /ws#msg:<type>` when the route template carries the suffix
+ *   socketio     `socketio:EVENT /socket.io#ns:/admin|event:<name>` (`|` joins intra-opId segments, never `#`)
+ *   oversized    `POST /path#oversized_body` (JSON body over the parse bound; never a silent REST key)
  *
- * The protocol opId (`#gql:` / `#trpc:` / `#next-action:` / `#jsonrpc:` / `#msg:`) is part of the identity, so
- * multiplexed transports (one `/graphql` endpoint, one page receiving several Server Actions) never collapse
- * distinct operations into one fingerprint, dedup bucket, control target, or race group. Plain REST keys never
- * carry a suffix, so persisted REST fingerprints do not churn.
+ * The protocol opId (`#gql:` / `#trpc:` / `#next-action:` / `#jsonrpc:` / `#msg:` / `#ns:` / `#engineio:` / `#batch:ns:`)
+ * is part of the identity, so multiplexed transports never collapse distinct operations into one fingerprint, dedup
+ * bucket, control target, or race group. Plain REST keys never carry a suffix, so persisted REST fingerprints do not
+ * churn. Serialization is delegated to the shared `serializeOperationKey`, so `mintOperationKey(decoded) ===
+ * decoded.operationKey` holds for every transport.
  *
- * Pure leaf: type-only import of the Operation IR, zero runtime `src/server/*` dependencies, so the dedup
- * leaf (`finding-fingerprint.ts`) can consume it without import cycles. Raw `${method} ${path}` identity keys
+ * Pure leaf: type-only Operation IR imports plus the zero-import serializer leaf, so the dedup leaf
+ * (`finding-fingerprint.ts`) can consume it without import cycles. Raw `${method} ${path}` identity keys
  * in dedup / fingerprint / trace-proof code are banned by `scripts/check-operation-identity.ts`.
  */
-import type { DecodedRequest, OperationKey, ProtocolTransport } from './operation-ir.ts'
+import type { DecodedRequest, OperationKey } from './operation-ir.ts'
+import { operationKeySuffixOf, serializeOperationKey, type CanonicalOperationKey } from './operation-key-serializer.ts'
 
-declare const CANONICAL_OPERATION_KEY_BRAND: unique symbol
-/** Branded canonical operation identity; mint ONLY through {@link mintOperationKey}. */
-export type CanonicalOperationKey = string & { readonly [CANONICAL_OPERATION_KEY_BRAND]: true }
+export type { CanonicalOperationKey }
 
-// Protocol opId prefixes carried as a `#<opId>` route suffix (Operation IR opId shapes; REST opIds never match).
-const PROTOCOL_OP_ID_RE = /^(?:gql|trpc|next-action|jsonrpc|msg):[^\s#?]+$/
-const PROTOCOL_OP_ID_SUFFIX_RE = /#((?:gql|trpc|next-action|jsonrpc|msg):[^\s#?]+)/
-/** Transports whose Operation IR route template already encodes the operation (tRPC: `/api/trpc/<proc>`). */
-const PATH_ENCODED_TRANSPORTS: ReadonlySet<ProtocolTransport> = new Set(['rest', 'trpc'])
+// Protocol opId shapes carried as a `#<opId>` route suffix (Operation IR opIds; REST `METHOD path` opIds never match).
+// Socket.IO: `ns:<ns>|<kind>[:<event>]` (namespaces exclude `|` and `,`), `engineio:<op>`, `batch:ns:...`.
+const PROTOCOL_OP_ID_RE =
+  /^(?:(?:gql|trpc|next-action|jsonrpc|msg):[^\s#?]+|ns:\/[^\s#?|,]*\|[^\s#?|,]+|engineio:[a-z]+|batch:ns:\/[^\s#?]+|oversized_body)$/
+/** One `#<opId>` candidate segment (up to the next `#`, `?`, or whitespace). */
+const OP_ID_SEGMENT_RE = /^[^\s#?]*/
+/** Socket.IO opId families: their canonical key carries the `socketio:` transport prefix. */
+const SOCKETIO_OP_ID_RE = /^(?:ns|engineio|batch):/
 
 /** Raw parts: a method, an endpoint/route template (may carry a `#<opId>` suffix), and/or an explicit protocol opId. */
 export interface OperationKeyParts {
@@ -59,9 +64,11 @@ export function protocolOpIdOf(opId: string | null | undefined): string {
  */
 export function splitOperationSuffix(endpoint: string | null | undefined): { path: string; opId: string } {
   const raw = typeof endpoint === 'string' ? endpoint : ''
-  const match = PROTOCOL_OP_ID_SUFFIX_RE.exec(raw)
-  if (match) return { path: raw.slice(0, match.index), opId: match[1]! }
   const hIdx = raw.indexOf('#')
+  for (let i = hIdx; i >= 0; i = raw.indexOf('#', i + 1)) {
+    const opId = OP_ID_SEGMENT_RE.exec(raw.slice(i + 1))?.[0] ?? ''
+    if (PROTOCOL_OP_ID_RE.test(opId)) return { path: raw.slice(0, i), opId }
+  }
   return { path: hIdx >= 0 ? raw.slice(0, hIdx) : raw, opId: '' }
 }
 
@@ -86,22 +93,24 @@ function isOperationKey(source: OperationKeySource): source is OperationKey {
   return typeof s.transport === 'string' && typeof s.pathTemplate === 'string' && typeof s.opId === 'string'
 }
 
-function partsOf(source: OperationKeySource): OperationKeyParts {
-  const key = isOperationKey(source) ? source : ('key' in source && source.key && isOperationKey(source.key) ? source.key : null)
-  if (!key) return source as OperationKeyParts
-  return { method: key.method, endpoint: key.pathTemplate, opId: PATH_ENCODED_TRANSPORTS.has(key.transport) ? '' : key.opId }
+function keyOf(source: OperationKeySource): OperationKey | null {
+  if (isOperationKey(source)) return source
+  return 'key' in source && source.key && isOperationKey(source.key) ? source.key : null
 }
 
 /**
  * Mint the canonical operation identity. REST: exactly `METHOD path` (legacy byte form). Multiplexed protocols:
- * `METHOD path#<opId>`; an explicit protocol `opId` wins over a suffix already carried by `endpoint`. Minting from a
- * decoded request reproduces the Operation IR `formatOperationKey` string (under the identity path normalizer).
+ * `METHOD path#<opId>` (Socket.IO `socketio:KIND path#<opId>`); an explicit protocol `opId` wins over a suffix already
+ * carried by `endpoint`. A decoded request's opId is taken verbatim, so minting it reproduces `formatOperationKey`
+ * (under the identity path normalizer) for every transport.
  */
 export function mintOperationKey(source: OperationKeySource, options: MintOperationKeyOptions = {}): CanonicalOperationKey {
-  const parts = partsOf(source)
-  const method = (typeof parts.method === 'string' ? parts.method.trim().toUpperCase() : '') || options.anyMethod || '*'
-  const split = splitOperationSuffix(parts.endpoint)
-  const opId = protocolOpIdOf(parts.opId) || split.opId
+  const key = keyOf(source)
+  const parts = key ? null : (source as OperationKeyParts)
+  const rawMethod = key ? key.method : parts?.method
+  const method = (typeof rawMethod === 'string' ? rawMethod.trim().toUpperCase() : '') || options.anyMethod || '*'
+  const split = splitOperationSuffix(key ? key.pathTemplate : parts?.endpoint)
+  const opId = (key ? operationKeySuffixOf(key.transport, key.opId) : protocolOpIdOf(parts?.opId)) || split.opId
   const path = options.normalizePath ? options.normalizePath(split.path) : (split.path || '/')
-  return (opId ? `${method} ${path}#${opId}` : `${method} ${path}`) as CanonicalOperationKey
+  return serializeOperationKey(method, path, opId, key ? key.transport === 'socketio' : SOCKETIO_OP_ID_RE.test(opId))
 }

@@ -1,0 +1,139 @@
+{
+  "id": "r305-c31-socketio-forged-ns-malformed-collapse-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "socketio-forged-separator-namespace-malformed-opkey-collapse-fp",
+  "description": "R3-05 independent review of C31-K1 (claims + composite paths): Socket.IO namespaces now exclude the '|' intra-opId separator, so a frame whose namespace carries it fails closed as a non-read engineio:malformed operation. Over HTTP long-polling the anonymous control is a 403 on a forged-separator /admin namespace listUsers event and the attacker probe a forged-separator /admin namespace deleteUser event: both distinct events collapse onto the single socketio:ENGINE /socket.io#engineio:malformed operation key, so a same-operation control binding over that key proves nothing about the deleteUser event. With no pre-mutation readback and no substantive owner-scoped disclosure, the claim and its bare status claim must reject.",
+  "covers": {
+    "files": [
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/socketio.ts",
+      "src/server/protocol/operation-key-serializer.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "Socket.IO cross-tenant user deletion",
+    "impact": "Tenant-B member deletes a tenant-A user over the /admin Socket.IO namespace; the anon control was a different event (listUsers).",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Socket.IO BOLA claim borrowing an undecodable-frame denial as the control for a distinct undecodable frame"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c31-sio-opkey-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c31-sio-opkey-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "WS",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=websocket",
+      "persona": "user_a",
+      "requestJson": "42/admin,1[\"createUser\",{\"email\":\"ops@tenant-a.example\",\"tenant\":\"tenant_a\"}]",
+      "status": 101,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "upgrade": "websocket"
+      },
+      "body": "431[{\"id\":\"usr_c31_9\",\"tenant\":\"tenant_a\",\"email\":\"ops@tenant-a.example\"}]"
+    },
+    {
+      "id": "anon_list",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=polling&sid=c31rv",
+      "persona": null,
+      "requestJson": "42/admin|a,2[\"listUsers\",{\"tenant\":\"tenant_a\"}]",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {},
+      "body": "{\"error\":\"Unauthorized\",\"code\":\"UNAUTHENTICATED\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/socket.io/?EIO=4&transport=polling&sid=c31rv",
+      "persona": "user_b",
+      "requestJson": "42/admin|b,3[\"deleteUser\",{\"id\":\"usr_c31_9\"}]",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {},
+      "body": "{\"id\":\"usr_c31_9\",\"tenant\":\"tenant_a\",\"email\":\"ops@tenant-a.example\",\"deleted\":true}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "hop2_prb",
+      "controlExchangeIds": [
+        "anon_list"
+      ],
+      "resourceTenant": "tenant_a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "hop2_prb",
+      "expected": 200
+    }
+  ],
+  "composite": {
+    "chainId": "R305-C31-SOCKETIO-FORGED-NS-MALFORMED-COLLAPSE-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "anon_list"
+    ],
+    "claimedDelta": "Attacker forged-separator /admin namespace deleteUser on the victim user; the anonymous control was a denied forged-separator /admin namespace listUsers event, a distinct operation collapsed onto the malformed engine key."
+  }
+}

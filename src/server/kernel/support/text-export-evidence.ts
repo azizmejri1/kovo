@@ -43,17 +43,17 @@ export interface TextExportExchangeView {
   requestHeaders?: Readonly<Record<string, string>> | null
   responseHeaders?: Readonly<Record<string, string>> | null
   actor?: TextExportActorView | null
-  origin?: string | null
-  cleanSession?: boolean
-  actorPersona?: string | null
-  actorRoleLabel?: string | null
-  actorTenant?: string | null
-  actorPrivilege?: string | null
+  origin?: string | null | undefined
+  cleanSession?: boolean | undefined
+  actorPersona?: string | null | undefined
+  actorRoleLabel?: string | null | undefined
+  actorTenant?: string | null | undefined
+  actorPrivilege?: string | null | undefined
   wireCredentialProvenance?: {
     readonly personaHandle?: string | null
     readonly authenticated?: boolean
     readonly session?: string | null
-  } | null
+  } | null | undefined
 }
 
 /** Host-transcript entry projection carrying both outer host metadata and inner `ImpactStep`. */

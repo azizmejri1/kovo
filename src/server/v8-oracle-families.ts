@@ -19,7 +19,7 @@ type HRec = HostSignedRecord; type FamDec = V8OracleDecision; export interface H
   capabilityHandle?: string | null; artifactDigest?: string | null; derivedFromCapabilityId?: string | null; origin?: string }
 export interface V8OracleDecision extends ImpactAssessment { family: V8OracleFamily; primitive?: UniversalEvidencePrimitive; subRule?: string }
 interface WithVerifier { verifySignature?: SignatureVerifier } export interface OriginBearing {
-  readonly origin?: string | null; readonly pathAndQuery?: string | null; readonly route?: string | null
+  readonly origin?: string | null | undefined; readonly pathAndQuery?: string | null; readonly route?: string | null
   readonly step?: { readonly pathAndQuery?: string | null; readonly route?: string | null } | null }
 export type OriginParityRejection = 'control_origin_mismatch' | 'control_origin_asymmetric' | 'control_origin_unparseable' | 'control_origin_missing'
 export type OriginParityResult = | { readonly ok: true; readonly origin: string | null }
@@ -415,10 +415,10 @@ export interface AccessDifferentialInput extends WithVerifier {
   return isMaskedReadPayload(v.json, v.body) ? 'masked_read_without_protected_data' : null }
 const factOf = (c: HRec) => buildEvidenceFactGraph({ exchanges: [{ ...c, exchangeId: c.id, seq: 0, method: c.method ?? 'GET',
   responseBody: c.body, responseJson: c.json }] }).exchanges[0]
-/** BH4-07: HTTP, login-redirect or GraphQL/RPC typed auth denial. */
+/** BH4-07: HTTP, login-redirect or GraphQL/RPC typed denial. */
 export function authDeniedStatus(c: HRec): number | null { const s = c.status ?? 0; if (isDenied(s)) return s; const f = factOf(c)
   return f && (isAuthDenied(f) || (isRedirect(s) && f.semanticOutcome === 'denied')) ? 401 : null }
-/** R3-05: a typed (non-HTTP) denial binds the decoded op, not just `/graphql`. */
+/** R3-05: a typed non-HTTP denial binds the decoded op, not `/graphql`. */
 const opMismatch = (c: HRec, v: HRec): boolean => !isDenied(c.status) && factOf(c)?.opId !== factOf(v)?.opId
 export function evaluateAccessDifferential(input: AccessDifferentialInput): PrimDec { if (!input) return pDeny(P_ACCESS, 'missing_input')
   const lc = input.labels?.control ?? 'control', lv = input.labels?.variant ?? 'variant', lr = input.labels?.readback ?? 'readback'

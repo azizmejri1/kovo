@@ -57,8 +57,8 @@ const VOLATILE_HDRS: ReadonlySet<string> = new Set([
 const EMPTY_SET: ReadonlySet<string> = new Set()
 
 type Ctx = {
-  actor?: string | null; mint?: FactExchange; redeem1?: FactExchange
-  redeem2?: FactExchange; bogus?: FactExchange; liveRead?: FactExchange
+  actor?: string | null; mint?: FactExchange | undefined; redeem1?: FactExchange | undefined
+  redeem2?: FactExchange | undefined; bogus?: FactExchange | undefined; liveRead?: FactExchange | undefined
 }
 type ArtifactResponseIndex = {
   readonly truncated: boolean

@@ -355,8 +355,8 @@ export function specRequiresNonPublic(spec: OracleSpec): boolean {
 export function assessPublicness(args: {
   steps: readonly ImpactStep[]
   probe: ImpactStep
-  canaryMarkers?: ReadonlyArray<string | RegisteredCanaryMarker> | null
-  matchCanary?: (value: string, extra?: ReadonlyArray<string | RegisteredCanaryMarker> | null) => unknown
+  canaryMarkers?: ReadonlyArray<string | RegisteredCanaryMarker> | null | undefined
+  matchCanary?: ((value: string, extra?: ReadonlyArray<string | RegisteredCanaryMarker> | null) => unknown) | undefined
 }): PublicnessAssessment {
   const { steps, probe, canaryMarkers, matchCanary } = args
   const probeReq = decodeStepRequest(probe)
@@ -453,9 +453,9 @@ function resolvePureBoundedCap(
 export class PublicnessReplayBudgetLedger {
   private readonly runCounts = new Map<string, number>()
   private readonly routeCounts = new Map<string, number>()
-  private readonly env?: Readonly<Record<string, string | undefined>>
-  private readonly maxPerRunOverride?: number
-  private readonly maxPerRouteOverride?: number
+  private readonly env?: Readonly<Record<string, string | undefined>> | undefined
+  private readonly maxPerRunOverride?: number | undefined
+  private readonly maxPerRouteOverride?: number | undefined
 
   constructor(options: {
     maxPerRun?: number

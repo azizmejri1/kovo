@@ -145,7 +145,7 @@ export function structuralDiff(a: string, b: string, maxTokens = 32): Structural
 export function intersectStructuralDeltas(deltas: readonly (readonly string[])[]): string[] {
   if (deltas.length === 0) return []
   const [first, ...rest] = deltas
-  return first.filter(token => rest.every(other => other.includes(token)))
+  return first!.filter(token => rest.every(other => other.includes(token)))
 }
 
 export interface WorkerStructuralDiffResult {

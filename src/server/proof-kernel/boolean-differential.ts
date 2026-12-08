@@ -11,7 +11,7 @@ import type {
 export interface HostBooleanPairBinding { challengeId?: string; baseValue: string; trueValue: string; falseValue: string }
 export interface BooleanDifferentialArm {
   status: number | null; method?: string; origin?: string | null; persona?: string | null
-  authDigest?: string | null; pathAndQuery?: string; requestJson?: unknown; requestBody?: string
+  authDigest?: string | null; pathAndQuery?: string | undefined; requestJson?: unknown; requestBody?: string
   requestHeaders?: Record<string, string> | null; json?: unknown; body?: string
 }
 export interface BooleanDifferentialRound {
