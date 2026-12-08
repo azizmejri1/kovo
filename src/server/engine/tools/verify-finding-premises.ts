@@ -43,6 +43,7 @@ import type { DecodedRequest } from '../../protocol/operation-ir.ts'
 import { buildRecordedExchangesFromFactLog } from '../../verify/adjudicator/transcript-adjudicator.ts'
 import { decodeFact } from '../../verify/inline/choreograph-primitives.ts'
 import {
+  DYNAMIC_PREMISE_EVALUATED_COUNTER,
   resolveLiveDynamicRolePremise,
   type LiveDynamicDenialWitness,
 } from '../../verify/inline/live-dynamic-role-premises.ts'
@@ -50,9 +51,10 @@ import {
   attackerProbeOf,
   replayedProbeOperationKey,
 } from '../../verify/compiler/probe-operation-key.ts'
-import type {
-  RouterSiblingGuard,
-  VerifyTelemetryCounterEvent,
+import {
+  dynamicPremiseTierCounter,
+  type RouterSiblingGuard,
+  type VerifyTelemetryCounterEvent,
 } from '../../verify/compiler/trace-to-kernel.ts'
 import type { WitnessReplaySuccess } from '../../verify/compiler/trace-witness-plan.ts'
 import type { LiveRoleDenialLedger } from '../live-role-denial-ledger.ts'
@@ -464,6 +466,10 @@ function resolveDynamicLedgerFallback(
       tenant: probeInfo.tenant,
     })
     if (!dyn) continue
+    // C32-E6: run-trace parity with Plane-1 `onCounter` (each resolved round is one dynamic-premise kernel evaluation in
+    // `settleKernelVerdict`, whose per-evaluation events carry the same counter + tier on the verify event stream).
+    deps.count?.(DYNAMIC_PREMISE_EVALUATED_COUNTER)
+    deps.count?.(dynamicPremiseTierCounter(dyn.premise.kind))
     const minSeq = round.factLog.orderedExchanges()[0]?.seq ?? 1
     const step = minSeq >= 1 ? 0.1 : 1
     let nextSeq = minSeq - step * (dyn.injectedExchanges.length + 1)
