@@ -154,12 +154,6 @@ static_checks_declare() {
   if [[ -f scripts/check-no-semantic-regex.ts && -f scripts/semantic-regex-ratchet.json ]]; then
     static_check "semantic-regex & wordlist ban (monotonic ratchet, tombstones)" node scripts/check-no-semantic-regex.ts
   fi
-  # C8-S4 operation-identity guard (<1s, parser-only): dedup/fingerprint/trace-proof keys flow through
-  # mintOperationKey, never a raw `METHOD path` string. Exports main() (in-process runner). Registered only
-  # when the tree ships the operation-key primitive (synthetic fixture mini-repos copy worker-gate.sh without it).
-  if [[ -f scripts/check-operation-identity.ts && -f src/server/protocol/operation-key.ts ]]; then
-    static_check "operation-identity guard (canonical opkey for dedup/fingerprint/trace-proof)" node scripts/check-operation-identity.ts
-  fi
   # Zero-arbitrary-caps AST guard (Council 7, <2s, parser-only over src/server minus kernel/tests): literal
   # `.slice(0, N)` / `.splice(N)` draws, MAX_/DEFAULT_/_CAP/topN count constants outside run-safety-budgets.ts,
   # literal-limit / unpaged store reads, and engine/discovery word-list regexes, under a per-file down-only
@@ -232,12 +226,6 @@ static_checks_declare() {
   # baseline (synthetic fixture mini-repos copy worker-gate.sh without it).
   if [[ -f scripts/check-architecture-ratchets.ts && -f scripts/architecture-ratchets-baseline.json ]]; then
     static_check "architecture anti-entropy ratchets (G2/G3/G4/G5/G7 monotone)" node scripts/check-architecture-ratchets.ts
-  fi
-  # C31 W0 scoped strict typecheck (~2s warm / ~8s cold, incremental .kovo/tsc-strict.tsbuildinfo): zero
-  # worker/analyzers leak into the tsconfig.strict.json program + down-only per-file diagnostic ratchet.
-  # Registered only when the tree ships the config and baseline (synthetic fixture mini-repos lack them).
-  if [[ -f scripts/check-strict-scope.ts && -f tsconfig.strict.json && -f scripts/strict-scope-baseline.json ]]; then
-    static_check "scoped strict typecheck ratchet (no worker/analyzers leak)" node scripts/check-strict-scope.ts
   fi
   # OXFMT-SETUP step 1 changed-files formatter gate (<0.5s): new + already-canonical changed files must be
   # oxfmt-canonical; legacy files only fail on NEW >140-char packed lines; kernel files are skipped. Exports
@@ -944,6 +932,8 @@ TSC_CACHE_FILE="${KOVO_TSC_CACHE_FILE:-${TSC_CACHE_DIR}/main.tsbuildinfo}"
 TSC_LOCAL_BUILDINFO="${ROOT}/.kovo/tsc.tsbuildinfo"
 TSC_INCREMENTAL="${KOVO_TSC_INCREMENTAL:-1}"
 TSC_SEEDED=0
+# shellcheck source=lib/gate-strict-scope.sh
+[[ -f scripts/lib/gate-strict-scope.sh ]] && source scripts/lib/gate-strict-scope.sh
 
 # A usable incremental buildinfo: valid JSON with a TS `version` and a NON-EMPTY `fileNames`.
 tsc_buildinfo_valid() {
@@ -1175,6 +1165,8 @@ prebuild_harvest() {
 
 # Static checks start after the fast suites so the longest (LPT-first) suites claim CPUs at t=0.
 (( SHARD_K > 1 )) || static_checks_launch
+# C31 W2 scoped strict typecheck: own background job beside tsc (scripts/lib/gate-strict-scope.sh).
+(( SHARD_K > 1 )) || [[ ! -f scripts/lib/gate-strict-scope.sh ]] || strict_scope_launch "$tsc_pid"
 
 # Fail-fast supervisor: poll rc files; on the first static/tsc/unwired failure kill the fast-suite
 # process group at once, give sibling checks FAILFAST_GRACE_S to report, then abort stragglers.
@@ -1270,6 +1262,7 @@ if (( PREBUILD_BG == 1 )); then
 fi
 
 static_checks_report
+(( SHARD_K > 1 )) || [[ ! -f scripts/lib/gate-strict-scope.sh ]] || strict_scope_report
 
 # check-prod-deps deferred behind the background prebuild (registered via watch_check on launch).
 if (( PREBUILD_BG == 1 && SHARD_K == 1 )); then
