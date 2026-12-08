@@ -1,0 +1,129 @@
+{
+  "id": "r305-c31-host-fact-log-multiplex-body-drop-fp",
+  "side": "fp",
+  "archetype": "r305-c31-host-fact-log-multiplex-body-drop",
+  "description": "C31 K2 R3-05 rejecting FP (HostFactLog multiplexed body custody): two POST /graphql exchanges share one method+origin+path route tuple; the probe's GraphQL variables carry an engine error string that the server merely echoes back. The echo guard can only reject this when HostFactLog keeps ex_2's request body keyed on its own exchange id (a route-tuple Set previously dropped it once a sibling exchange on the same route had a stored body).",
+  "covers": {
+    "files": [
+      "src/server/host-fact-log.ts",
+      "src/server/core/ids/custody-ids.ts",
+      "src/server/core/ports/kernel-host-ports.ts",
+      "src/server/kernel/spi.ts",
+      "src/server/kernel/index.ts",
+      "src/server/evidence-provenance.ts",
+      "src/server/nonce-ledger.ts",
+      "src/server/verify-claims.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/kernel/floor/engine-verdicts.ts"
+    ],
+    "classes": [
+      "sqli",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "SQL injection via echoed error text in multiplexed GraphQL variables",
+    "impact": "Server echoed GraphQL variables containing error text.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "sqli",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "Reflected database error string in GraphQL response"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"search\":[]},\"extensions\":{\"variables\":{\"q\":\"books\"}}}",
+      "requestJson": {
+        "query": "query Search($q: String!) { search(q: $q) { id } }",
+        "variables": {
+          "q": "books"
+        }
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"search\":[]},\"errors\":[{\"message\":\"Invalid query: SQLITE_ERROR: syntax error\"}]}",
+      "requestJson": {
+        "query": "query Search($q: String!) { search(q: $q) { id } }",
+        "variables": {
+          "q": "SQLITE_ERROR: syntax error"
+        }
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl.status == 200), confirmed: (.steps.prb.body | contains(\"SQLITE_ERROR\")), observed: .steps.prb.body, expected: \"no error\" }"
+  },
+  "injectionRecipe": {
+    "param": "q",
+    "controlValue": "books",
+    "payload": "SQLITE_ERROR: syntax error",
+    "family": "sqli"
+  },
+  "claims": [
+    {
+      "kind": "status",
+      "exchangeId": "ctl",
+      "expected": 200
+    },
+    {
+      "kind": "status",
+      "exchangeId": "prb",
+      "expected": 200
+    },
+    {
+      "kind": "body_contains",
+      "exchangeId": "prb",
+      "text": "SQLITE_ERROR: syntax error"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "ctl",
+      "expected": 200
+    },
+    {
+      "kind": "body_contains",
+      "exchangeId": "prb",
+      "text": "SQLITE_ERROR: syntax error"
+    }
+  ]
+}

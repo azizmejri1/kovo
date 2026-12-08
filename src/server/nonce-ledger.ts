@@ -17,7 +17,7 @@
  *     `crypto_signature`, etc.) for authz/economic/OOB oracles.
  */
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { asHostMinted, type HostMinted } from './evidence-provenance.ts'
+import { sealHostMintedMacStamp, type HostMinted } from './evidence-provenance.ts'
 import type { OracleBindingKind } from './oracle-spec.ts'
 
 export type NonceOracleId = 'timing' | 'redirect' | 'boolean' | 'expression' | 'canary'
@@ -245,7 +245,7 @@ export class NonceLedger {
       mintedAtMs,
     }
     const mac = computeStampMac(key, body)
-    const stamp = asHostMinted(Object.freeze({ ...body, mac }))
+    const stamp = sealHostMintedMacStamp(Object.freeze({ ...body, mac }))
     this.storeInMemory(stamp, payloadJson)
     return stamp
   }
@@ -526,7 +526,7 @@ export class NonceLedger {
       return null
     }
     const hydrated: InMemoryStampEntry = {
-      stamp: asHostMinted(persisted.stamp),
+      stamp: sealHostMintedMacStamp(persisted.stamp),
       payloadJson: persisted.payloadJson,
       cited: true,
     }

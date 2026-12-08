@@ -1,0 +1,154 @@
+{
+  "id": "r305-c31-review-graphql-batch-third-sibling-echo-fp",
+  "side": "fp",
+  "archetype": "r305-c31-host-fact-log-multiplex-body-drop",
+  "description": "C31 K2 independent R3-05 review (claude-opus-5-5) rejecting FP near-miss: three POST /graphql exchanges share one method+origin+path route tuple (control, a benign sibling probe, then the reflecting probe). Only the THIRD exchange's own GraphQL variables carry a database-error marker that the server merely echoes inside errors[].message; the benign sibling's body must never stand in for it and the reflecting probe's body must stay keyed on its own exchange id so the echo guard rejects. Pins exchange-id body custody regardless of sibling position (no route-tuple or ordinal attribution).",
+  "covers": {
+    "files": [
+      "src/server/host-fact-log.ts",
+      "src/server/core/ids/custody-ids.ts",
+      "src/server/core/ports/kernel-host-ports.ts",
+      "src/server/kernel/spi.ts",
+      "src/server/kernel/index.ts",
+      "src/server/evidence-provenance.ts",
+      "src/server/nonce-ledger.ts",
+      "src/server/verify-claims.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/kernel/floor/engine-verdicts.ts"
+    ],
+    "classes": [
+      "sqli",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "SQL injection via echoed error text in a batched GraphQL sibling",
+    "impact": "Server echoed GraphQL variables containing error text.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "sqli",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "Reflected database error string in third GraphQL exchange"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"search\":[]}}",
+      "requestJson": {
+        "query": "query Search($q: String!) { search(q: $q) { id } }",
+        "variables": {
+          "q": "books"
+        }
+      }
+    },
+    {
+      "id": "prb_sib",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"search\":[{\"id\":\"b-1\"}]}}",
+      "requestJson": {
+        "query": "query Search($q: String!) { search(q: $q) { id } }",
+        "variables": {
+          "q": "novels"
+        }
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"search\":[]},\"errors\":[{\"message\":\"Invalid search term: ORA-00933: SQL command not properly ended\"}]}",
+      "requestJson": {
+        "query": "query Search($q: String!) { search(q: $q) { id } }",
+        "variables": {
+          "q": "ORA-00933: SQL command not properly ended"
+        }
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl.status == 200), confirmed: (.steps.prb.body | contains(\"ORA-00933\")), observed: .steps.prb.body, expected: \"no error\" }"
+  },
+  "injectionRecipe": {
+    "param": "q",
+    "controlValue": "books",
+    "payload": "ORA-00933: SQL command not properly ended",
+    "family": "sqli"
+  },
+  "claims": [
+    {
+      "kind": "status",
+      "exchangeId": "ctl",
+      "expected": 200
+    },
+    {
+      "kind": "status",
+      "exchangeId": "prb_sib",
+      "expected": 200
+    },
+    {
+      "kind": "status",
+      "exchangeId": "prb",
+      "expected": 200
+    },
+    {
+      "kind": "body_contains",
+      "exchangeId": "prb",
+      "text": "ORA-00933: SQL command not properly ended"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "ctl",
+      "expected": 200
+    },
+    {
+      "kind": "body_contains",
+      "exchangeId": "prb",
+      "text": "ORA-00933: SQL command not properly ended"
+    }
+  ]
+}

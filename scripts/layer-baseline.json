@@ -1,11 +1,9 @@
 {
   "version": 1,
   "generator": "node scripts/check-layer-boundaries.ts --write-baseline",
-  "summary": {"forbiddenEdges":7,"layerCycles":2,"cycleEdges":2},
+  "summary": {"forbiddenEdges":5,"layerCycles":2,"cycleEdges":2},
   "forbiddenEdges": [
     {"from":"src/server/execution.ts","to":"src/server/app-runtime.ts","kind":"value","fromLayer":"orchestration","toLayer":"app"},
-    {"from":"src/server/host-fact-log.ts","to":"src/server/boundary/egress/sanitizer.ts","kind":"typeOnly","fromLayer":"kernel","toLayer":"boundary"},
-    {"from":"src/server/host-fact-log.ts","to":"src/server/boundary/transport/broker.ts","kind":"typeOnly","fromLayer":"kernel","toLayer":"boundary"},
     {"from":"src/server/parser-worker-entry.ts","to":"worker/analyzers.ts","kind":"value","fromLayer":"runtime","toLayer":"worker"},
     {"from":"src/server/retest-health.ts","to":"src/server/verify/floor/floor-recipes.ts","kind":"typeOnly","fromLayer":"kernel","toLayer":"verify"},
     {"from":"src/server/verify-fix-predicate.ts","to":"src/server/boundary/transport/broker.ts","kind":"typeOnly","fromLayer":"kernel","toLayer":"boundary"},

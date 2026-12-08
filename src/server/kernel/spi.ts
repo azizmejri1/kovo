@@ -2,16 +2,17 @@
  * Confirmation-kernel SPI (Wave 4 W4-B1; locked decisions D1=A, D6=B).
  *
  * Pure, synchronous contracts between the R3-05 verdict core and the host. This is a LEAF module:
- * it imports nothing, performs no I/O, reads no clock / randomness / environment, and declares no
+ * it imports only zero-runtime brand types, performs no I/O, reads no clock / randomness / environment, and declares no
  * async function. The only asynchronous surface is the narrow `ObservationPort` interface (D6=B),
  * which async prove/replay runners receive by injection to COLLECT observations; verdicts are then
  * pure synchronous functions of those immutable observations.
  */
+import type { KernelConfirmedVerdict } from '../../shared/brands.ts'
 
 /** SPI contract revision; bumped on any breaking change to the shapes below. */
 export const KERNEL_SPI_VERSION = 'w4b1.1' as const
 
-/* ───────────────────────────── Deterministic environment ───────────────────────────── */
+/* --- Deterministic environment --- */
 
 /** Explicit, host-supplied clock. The kernel never reads wall time itself. */
 export interface KernelClock {
@@ -95,7 +96,7 @@ export function createKernelEnv(input: KernelEnvInput = {}): Readonly<KernelEnv>
   })
 }
 
-/* ───────────────────────────── D6=B ObservationPort ───────────────────────────── */
+/* --- D6=B ObservationPort --- */
 
 export type ObservationChannel = 'http' | 'replay' | 'oob' | 'browser' | 'script'
 
@@ -150,7 +151,7 @@ export interface ObservationPort {
   readonly channels?: readonly ObservationChannel[]
 }
 
-/* ───────────────────────────── Pure verdict contracts ───────────────────────────── */
+/* --- Pure verdict contracts --- */
 
 /** Canonical pure synchronous verdict shape. */
 export interface Verdict {
@@ -182,7 +183,21 @@ export function assertSynchronousVerdict<T>(value: T, label: string): T {
   return value
 }
 
-/* ───────────────────────────── Kernel facade ───────────────────────────── */
+/**
+ * Mint the frozen `KernelConfirmedVerdict` witness for a verdict the kernel evaluated synchronously to
+ * `confirmed: true`. Rejects thenables (D6=B) and anything not strictly `confirmed === true`; the witness is a
+ * frozen shallow envelope, so no caller can flip it after minting. Kernel-only (`scripts/brand-registry.json`).
+ */
+export function mintKernelConfirmedVerdict<T extends Verdict>(verdict: T): KernelConfirmedVerdict<T> {
+  const checked = assertSynchronousVerdict(verdict, 'mintKernelConfirmedVerdict')
+  if (checked === null || typeof checked !== 'object' || checked.confirmed !== true) {
+    throw new TypeError('mintKernelConfirmedVerdict: only a confirmed kernel verdict can be witnessed (fail-closed).')
+  }
+  const envelope: Readonly<T> = Object.freeze({ ...checked })
+  return envelope as KernelConfirmedVerdict<T>
+}
+
+/* --- Kernel facade --- */
 
 /** Any pure synchronous kernel function (parameter types are bound by the concrete facade). */
 export type PureKernelFn = (...args: never[]) => unknown

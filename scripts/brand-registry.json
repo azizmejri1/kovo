@@ -23,6 +23,14 @@
     },
     "ScopedArtifactPath": {
       "ownerFile": "src/server/core/fs/scoped-path.ts"
+    },
+    "ExchangeId": {
+      "ownerFile": "src/server/core/ids/custody-ids.ts"
+    },
+    "KernelConfirmedVerdict": {
+      "ownerFile": "src/server/kernel/spi.ts",
+      "minter": "mintKernelConfirmedVerdict",
+      "allowedCallersManifest": "scripts/kernel-manifest.json"
     }
   }
 }

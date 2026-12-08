@@ -41,20 +41,34 @@ export type WorkerAsserted<T> = Readonly<T> & { readonly [WORKER_ASSERTED_BRAND]
 /** Provenance of an exchange's `ImpactStep['arm']` classification (`R3-16`). */
 export type ArmProvenance = 'host_assigned' | 'worker_selected'
 
-export function asHostObserved<T>(value: T): HostObserved<T> {
+// Module-private provenance tags: no file outside this module can forge a provenance brand (C31 K2).
+function asHostObserved<T>(value: T): HostObserved<T> {
   return value as HostObserved<T>
 }
 
-export function asHostMinted<T>(value: T): HostMinted<T> {
+function asHostMinted<T>(value: T): HostMinted<T> {
   return value as HostMinted<T>
 }
 
-export function asWorkerSelected<T>(value: T): WorkerSelected<T> {
+function asWorkerSelected<T>(value: T): WorkerSelected<T> {
   return value as WorkerSelected<T>
 }
 
-export function asWorkerAsserted<T>(value: T): WorkerAsserted<T> {
+function asWorkerAsserted<T>(value: T): WorkerAsserted<T> {
   return value as WorkerAsserted<T>
+}
+
+const HOST_MAC_HEX_RE = /^[0-9a-f]{64}$/i
+
+/**
+ * Checked kernel constructor for a host-minted, HMAC-SHA256-sealed stamp (`nonce-ledger.ts`). Rejects any value
+ * without a 64-hex `mac` (fail-closed) and freezes it, so a host-minted stamp is never an unchecked cast.
+ */
+export function sealHostMintedMacStamp<T extends { readonly mac: string }>(stamp: T): HostMinted<T> {
+  if (stamp === null || typeof stamp !== 'object' || typeof stamp.mac !== 'string' || !HOST_MAC_HEX_RE.test(stamp.mac)) {
+    throw new TypeError('sealHostMintedMacStamp: host-minted stamp requires a 64-hex HMAC seal (fail-closed).')
+  }
+  return asHostMinted(Object.isFrozen(stamp) ? stamp : Object.freeze({ ...stamp }))
 }
 
 /**
