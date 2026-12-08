@@ -868,8 +868,7 @@
         "export_signature"
       ],
       "matchedExports": [
-        "assessCapabilityDominance",
-        "assessMintedCapabilityEscalation"
+        "assessCapabilityDominance"
       ],
       "reachableFrom": [
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"

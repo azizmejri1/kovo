@@ -165,7 +165,7 @@
     {
       "id": "fp-t3a-owner-role-grant-recorded-after-uA",
       "side": "fp",
-      "expectedRejectedBy": "intervening_role_mutation",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",
@@ -550,9 +550,10 @@
       }
     },
     {
-      "id": "tp-same-tenant-gate-unlock",
-      "side": "tp",
+      "id": "fp-t3a-retired-same-tenant-gate-unlock",
+      "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",

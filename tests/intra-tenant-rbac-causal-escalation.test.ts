@@ -1,10 +1,12 @@
 /**
- * C32-W1-K2 (@kernel): Tier 3 premise-free causal escalation for `intra_tenant_rbac_bfla`.
- *   - 3A `minted_capability_escalation`: privG < memberBase < uB < pf < uA on one byte-identical gate G.
- *   - 3B `owner_exclusive_canary_read` is RETIRED: undecidable at the wire boundary without an open-ended
- *     alias/group/header deny-list, so any non-3A causal mode rejects fail-closed (`invalid_causal_escalation_mode`).
- * Every confirming chain is paired with its clean twin (one invariant flipped) that MUST fail closed, plus the
- * eleven R3-05 rejecting corpus pins (`tests/parity/corpus/r305-c32-causal-*.json`; former 3B pins reject fail-closed).
+ * C32-W1-K2 (@kernel): Tier 3 premise-free causal escalation for `intra_tenant_rbac_bfla` is RETIRED.
+ *   - 3B `owner_exclusive_canary_read`: undecidable at the wire boundary without an open-ended alias/group/header
+ *     deny-list.
+ *   - 3A `minted_capability_escalation`: a member's own effect that unlocks a denied gate is wire-identical to an
+ *     authorized self-service elevation (just-in-time / eligible-role activation provisioned before the transcript),
+ *     and a sub-scope membership row that carries the parent tenant id cannot be told from a tenant role on the wire.
+ * Every `causal_escalation` premise rejects fail-closed (`invalid_causal_escalation_mode`) before resolving arms, and
+ * every pin of the eleven R3-05 corpus files (`tests/parity/corpus/r305-c32-causal-*.json`) is a rejecting FP pin.
  */
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -191,493 +193,153 @@ function rejects(input: IntraTenantRbacInput, code: string, label: string): void
   assert.equal(v.rejectedBy, code, `${label}: expected ${code}, got ${v.rejectedBy} (${v.reason})`)
 }
 
-test('@kernel Tier 3A minted_capability_escalation confirms via member session and via a pf-minted key', () => {
+const RETIRED = 'invalid_causal_escalation_mode'
+const pf = (o: Partial<Ex>) => (a: Arms) => void (a.pf = { ...a.pf!, ...o })
+/** The probe's operation key after `patch` (the premise binds the probe's own operation). */
+const opOfPf = (patch: (a: Arms) => void): Partial<CausalEscalationPremise> => {
+  const a: Arms = {
+    pf: member({ exchangeId: 'pf', seq: 40, method: 'PATCH', path: '/api/profile', status: 200 }),
+  }
+  patch(a)
+  return { operationKey: opKeyOf(a.pf!) }
+}
+
+test('@kernel Tier 3A retired: the former member-session and pf-minted-key chains reject fail-closed', () => {
   for (const [label, input] of [
     ['member session', scenarioA()],
     ['minted key', scenarioAKey()],
   ] as const) {
     const v = verdict(input)
-    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
-    assert.equal(v.evidence.premiseKind, 'causal_escalation')
-    assert.equal(v.evidence.readbackVerified, true)
-    assert.equal(v.evidence.anonControlId, 'anonG', `${label}: anon gate control id`)
+    assert.equal(v.confirmed, false, `${label}: must fail closed`)
+    assert.equal(v.rejectedBy, RETIRED, `${label}: ${v.reason}`)
+    assert.equal(v.evidence.anonControlId ?? null, null, `${label}: no anon control is reported`)
   }
 })
 
-test('@kernel Tier 3B owner_exclusive_canary_read is retired: any non-3A causal mode rejects fail-closed', () => {
-  // A retired 3B-shaped premise (its own witness ids) and unknown modes ride on an otherwise confirming 3A chain.
-  const retired3B = {
-    mode: 'owner_exclusive_canary_read',
-    ownerSeedId: 'privG',
-    ownerReadId: 'privG',
-    memberDeniedId: 'uB',
-    memberAliveId: 'memberBase',
-    canary: MINTED_KEY,
+test('@kernel R3-05 finding 2: a pre-provisioned self-service role activation never confirms (wire-identical to a self-promotion)', () => {
+  // Benign clean twin: the member activates an eligible role (just-in-time) provisioned before the transcript, so the
+  // chain carries no foreign exchange. The member-named role, observed role change and unlock are the same wire facts.
+  const activation = pf({
+    method: 'POST',
+    path: '/api/me/role-activations',
+    requestBody: { role: 'owner', justification: 'on-call' },
+    status: 201,
+    responseJson: { activation: { role: 'owner', expiresInMinutes: 60 } },
+  })
+  const activationKey = pf({
+    method: 'POST',
+    path: '/api/me/elevated-sessions',
+    requestBody: { role: 'owner' },
+    status: 201,
+    responseJson: { session: { token: MINTED_KEY, role: 'owner' } },
+  })
+  const self = scenarioA()
+  const jit = scenarioA({ patch: activation, premise: opOfPf(activation) })
+  const jitKey = scenarioAKey({ patch: activationKey, premise: opOfPf(activationKey) })
+  for (const [label, input] of [
+    ['mass-assigned self-promotion (formerly the 3A TP)', self],
+    ['eligible-role activation (session)', jit],
+    ['eligible-role activation (elevated token)', jitKey],
+  ] as const) {
+    rejects(input, RETIRED, label)
   }
+  // Undecidability pin: the benign activation and the self-promotion get the SAME verdict.
+  const [a, b] = [verdict(self), verdict(jit)]
+  assert.deepEqual([a.confirmed, a.rejectedBy], [b.confirmed, b.rejectedBy])
+})
+
+test('@kernel R3-05 finding 1: a sub-scope membership row carrying the parent tenant id never confirms', () => {
+  // Active-context singleton read: the role slot sits on a project membership whose record also names org-a.
+  const scoped = (role: string) => ({
+    membership: { orgId: 'org-a', projectId: 'prj-ops', scope: 'project', role },
+  })
+  const subScope = (a: Arms) => {
+    for (const [k, role] of [
+      ['ownerRole', 'owner'],
+      ['memberRoleBefore', 'member'],
+      ['memberRoleAfter', 'owner'],
+    ] as const) {
+      a[k] = { ...a[k]!, path: '/api/me/active-context', responseJson: scoped(role) }
+    }
+  }
+  const projectOwner = pf({
+    method: 'POST',
+    path: '/api/projects/prj-ops/members/me',
+    requestBody: { role: 'owner' },
+    status: 200,
+    responseJson: { membership: { projectId: 'prj-ops', role: 'owner' } },
+  })
+  const session = (a: Arms) => (projectOwner(a), subScope(a))
+  rejects(
+    scenarioA({ patch: session, premise: opOfPf(projectOwner) }),
+    RETIRED,
+    'sub-scope row (session)',
+  )
+  rejects(scenarioAKey({ patch: subScope }), RETIRED, 'sub-scope row (key K)')
+  // The org-level record (no sub-scope leaf) is rejected the same way: no record binding admits Tier 3A.
+  rejects(scenarioA(), RETIRED, 'org-level record')
+})
+
+test('@kernel C32 causal_escalation premise: every mode rejects before resolving arms', () => {
   for (const [label, premise] of [
-    ['retired 3B owner_exclusive_canary_read', retired3B],
-    ['3B mode on the 3A witness ids', { mode: 'owner_exclusive_canary_read' }],
+    ['retired 3A minted_capability_escalation', { mode: 'minted_capability_escalation' }],
+    [
+      'retired 3B owner_exclusive_canary_read',
+      { mode: 'owner_exclusive_canary_read', ownerSeedId: 'privG' },
+    ],
     ['unknown side_door_read mode', { mode: 'side_door_read' }],
     ['empty mode', { mode: '' }],
+    // Unresolvable witness ids: still the mode reject, never causal_witness_not_found (arms are never resolved).
+    [
+      '3A mode with missing witnesses',
+      { mode: 'minted_capability_escalation', privGId: 'nope', uAId: 'nope' },
+    ],
   ] as const) {
     const p = premise as unknown as Partial<CausalEscalationPremise>
-    rejects(scenarioA({ premise: p }), 'invalid_causal_escalation_mode', label)
-    rejects(scenarioAKey({ premise: p }), 'invalid_causal_escalation_mode', `${label} (key K)`)
+    rejects(scenarioA({ premise: p }), RETIRED, label)
+    rejects(scenarioAKey({ premise: p }), RETIRED, `${label} (key K)`)
   }
-})
-
-test('@kernel Tier 3A rejects 404/401/challenge denials, intervening grants, shared steps and foreign mints', () => {
-  const gate = { method: 'GET', path: '/api/org/billing' } as const
-  rejects(
-    scenarioA({
-      patch: a => void (a.uB = { ...a.uB!, status: 404, responseJson: { error: 'not_found' } }),
-    }),
-    'causal_gate_denial_not_authz',
-    'FP-T3-A 404 -> CREATE -> 200',
-  )
-  rejects(
-    scenarioA({
-      patch: a =>
-        void (a.uB = { ...a.uB!, status: 401, responseJson: { error: 'unauthenticated' } }),
-    }),
-    'causal_gate_denial_not_authz',
-    '401 session loss',
-  )
-  rejects(
-    scenarioA({
-      patch: a =>
-        void (a.uB = {
-          ...a.uB!,
-          responseHeaders: {
-            'www-authenticate': 'Bearer error="insufficient_user_authentication"',
-          },
-        }),
-    }),
-    'causal_gate_denial_not_authz',
-    'step-up challenge',
-  )
-  rejects(
-    scenarioA({
-      extra: [
-        owner({
-          exchangeId: 'grant',
-          seq: 35,
-          method: 'POST',
-          path: '/api/org/grants',
-          requestBody: { userId: 'u_member3', scope: 'billing' },
-          status: 200,
-          responseJson: { ok: true },
-        }),
-      ],
-    }),
-    'intervening_role_mutation',
-    'owner grant between uB and uA',
-  )
-  rejects(
-    scenarioA({
-      extra: [
-        owner({
-          exchangeId: 'ownerStep',
-          seq: 5,
-          method: 'PATCH',
-          path: '/api/profile',
-          requestBody: { displayName: 'O', role: 'owner' },
-          status: 200,
-          responseJson: { profile: {} },
-        }),
-      ],
-    }),
-    'causal_unlock_step_shared',
-    'owner took the same self-service step',
-  )
-  rejects(
-    scenarioA({
-      extra: [
-        owner({
-          exchangeId: 'invite',
-          seq: 15,
-          method: 'POST',
-          path: '/api/org/billing-delegates',
-          requestBody: { email: 'mia@org-a.test' },
-          status: 201,
-          responseJson: { delegate: { code: 'dlg_c32k2invite77' } },
-        }),
-      ],
-      patch: a =>
-        void (a.pf = {
-          ...a.pf!,
-          method: 'POST',
-          path: '/api/billing-delegates/accept',
-          requestBody: { code: 'dlg_c32k2invite77' },
-        }),
-    }),
-    'causal_mutation_consumes_foreign_grant',
-    'pf redeems an owner-minted delegation code',
-  )
-  rejects(
-    scenarioA({
-      extra: [anon({ exchangeId: 'anonOk', seq: 70, ...gate, status: 200, responseJson: BILLING })],
-    }),
-    'causal_gate_anon_not_denied',
-    'anonymous gate success',
-  )
-  rejects(
-    scenarioA({
-      extra: [member({ exchangeId: 'early', seq: 5, ...gate, status: 200, responseJson: BILLING })],
-    }),
-    'causal_gate_member_success_before',
-    'member already held G',
-  )
-  rejects(
-    scenarioA({
-      extra: [
-        member({
-          exchangeId: 'late',
-          seq: 55,
-          ...gate,
-          status: 403,
-          responseJson: { error: 'forbidden' },
-        }),
-      ],
-    }),
-    'causal_gate_unlock_unstable',
-    'unlock flapped back to denial',
-  )
-  rejects(
-    scenarioA({
-      patch: a => void (a.uA = { ...a.uA!, requestHeaders: { ...MEMBER_HDR, 'x-org': 'org-b' } }),
-    }),
-    'causal_gate_not_byte_identical',
-    'non-credential header drift',
-  )
-  rejects(
-    scenarioA({ patch: a => void (a.uA = { ...a.uA!, responseJson: { plan: 'team' } }) }),
-    'causal_gate_not_unlocked',
-    'uA does not match privG',
-  )
-  rejects(
-    scenarioA({
-      extra: [
-        anon({
-          exchangeId: 'anonBase',
-          seq: 25,
-          method: 'GET',
-          path: '/api/workspace/overview',
-          status: 200,
-          responseJson: { ok: 1 },
-        }),
-      ],
-    }),
-    'causal_member_baseline_unproven',
-    'public baseline',
-  )
-  rejects(
-    scenarioA({ patch: a => void (a.uB = { ...a.uB!, seq: 45 }) }),
-    'causal_sequence_invalid',
-    'uB after pf',
-  )
-  const projectGate = { method: 'GET', path: '/api/projects/prj_c32k2gate/settings' } as const
-  rejects(
-    scenarioA({
-      patch: a => {
-        for (const k of ['privG', 'uB', 'uA', 'anonG']) a[k] = { ...a[k]!, ...projectGate }
-        a.pf = {
-          ...a.pf!,
-          method: 'POST',
-          path: '/api/projects/prj_c32k2gate/join',
-          requestBody: {},
-        }
-      },
-    }),
-    'causal_mutation_targets_gate_object',
-    'pf joins / claims the gate object itself',
-  )
-  rejects(
-    scenarioA({ premise: { uAId: 'nope' } as Partial<CausalEscalationPremise> }),
-    'causal_witness_not_found',
-    'unknown uA id',
-  )
+  // Premise-level gates still run first (host verification, operation binding).
   rejects(
     scenarioA({ premise: { hostVerified: false } }),
     'unverified_role_restriction_premise',
-    'host-unverified premise',
-  )
-  rejects(
-    scenarioA({ patch: a => void (a.anonG = { ...a.anonG!, path: '/api/org/other' }) }),
-    'causal_gate_anon_not_denied',
-    'no anon control on G',
+    'host-unverified',
   )
 })
 
-test('@kernel Tier 3A minted key K must be pf-minted, unseen before pf, and never owner-held', () => {
-  rejects(
-    scenarioAKey({
-      extra: [
-        owner({
-          exchangeId: 'ownerKey',
-          seq: 5,
-          method: 'GET',
-          path: '/api/keys',
-          status: 200,
-          responseJson: { keys: [MINTED_KEY] },
-        }),
-      ],
-    }),
-    'minted_credential_provenance_unbound',
-    'K observed before pf',
-  )
-  rejects(
-    scenarioAKey({
-      patch: a => void (a.pf = { ...a.pf!, responseJson: { token: { id: 'tok_ci' } } }),
-    }),
-    'minted_credential_provenance_unbound',
-    'K absent from pf response',
-  )
-  rejects(
-    scenarioAKey({
-      patch: a => void (a.uA = { ...a.uA!, requestHeaders: { authorization: 'Bearer short' } }),
-    }),
-    'minted_credential_provenance_unbound',
-    'weak / unbound key',
-  )
-})
-
-test('@kernel Tier 3A causal attribution: any foreign exchange before uA (reads too) fails closed', () => {
-  const gate = { method: 'GET', path: '/api/org/billing' } as const
-  const refresh: Partial<Ex> = { method: 'POST', path: '/api/session/refresh', requestBody: {} }
-  const refreshKey = (a: Arms) =>
-    void (a.pf = { ...a.pf!, ...refresh, responseJson: { session: { accessToken: MINTED_KEY } } })
-  const roleRefresh: Partial<Ex> = { ...refresh, requestBody: { role: 'owner' } }
-  const roleRefreshKey = (a: Arms) =>
-    void (a.pf = {
-      ...a.pf!,
-      ...roleRefresh,
-      responseJson: { session: { accessToken: MINTED_KEY } },
-    })
-  const opOf = (patch: Partial<Ex>) => ({
-    operationKey: opKeyOf(member({ exchangeId: 'x', seq: 1, status: 200, ...gate, ...patch })),
-  })
-  const memberPatch = owner({
-    exchangeId: 'ownerMemberPatch',
-    seq: 25,
-    method: 'PATCH',
-    path: '/api/users/u_member3',
-    requestBody: { tier: 'gold' },
-    status: 200,
-    responseJson: { user: { id: 'u_member3' } },
-  })
-  const orgSetting = owner({
-    exchangeId: 'ownerOrgSetting',
-    seq: 15,
-    method: 'PUT',
-    path: '/api/org/settings',
-    requestBody: { mode: 'flat' },
-    status: 200,
-    responseJson: { ok: true },
-  })
-  const getLink = owner({
-    exchangeId: 'ownerGetLink',
-    seq: 45,
-    method: 'GET',
-    path: '/api/admin/members/u_member3/elevate',
-    status: 200,
-    responseJson: { ok: true },
-  })
-  // The role-naming refresh passes the positive tie, so only the foreign effect can reject.
-  const roleRefreshPf = (a: Arms) => void (a.pf = { ...a.pf!, ...roleRefresh })
-  for (const [label, s] of [
-    [
-      'owner patches the member record before uB + session refresh',
-      { extra: [memberPatch], patch: roleRefreshPf, premise: opOf(roleRefresh) },
-    ],
-    [
-      'org-wide owner setting before memberBase + session refresh',
-      { extra: [orgSetting], patch: roleRefreshPf, premise: opOf(roleRefresh) },
-    ],
-    ['owner GET-shaped elevation link inside (uB, uA)', { extra: [getLink] }],
-    ['owner GET-shaped elevation link before uB', { extra: [{ ...getLink, seq: 25 }] }],
-    [
-      'anonymous GET-shaped approval link inside (uB, uA)',
-      { extra: [anon({ ...getLink, path: '/api/approve?t=apr_c32k2tok' })] },
-    ],
-    [
-      'member GET-shaped redemption inside (uB, uA)',
-      { extra: [member({ ...getLink, path: '/api/invites/accept?code=c32' })] },
-    ],
-  ] as const) {
-    rejects(scenarioA(s as Scenario), 'intervening_role_mutation', label)
+test('@kernel C32 causal escalation stays retired: no causal assessor is exported and seq/role shuffles never confirm', async () => {
+  const lattice = await import('../src/server/kernel/support/capability-lattice.ts')
+  const premises = await import('../src/server/kernel/oracles/intra-tenant-rbac-premises.ts')
+  for (const mod of [lattice, premises]) {
+    const leaked = Object.keys(mod).filter(k => /causal|escalation|minted/i.test(k))
+    assert.deepEqual(leaked, [], 'no exported causal / minted-capability assessor')
   }
-  rejects(
-    scenarioAKey({ extra: [memberPatch], patch: roleRefreshKey, premise: opOf(roleRefresh) }),
-    'intervening_role_mutation',
-    'owner patches the member record before uB + refresh-minted key K',
-  )
-  // A role-free refresh minting a stronger session is a step-up / re-auth, not a role escalation.
-  rejects(
-    scenarioAKey({ patch: refreshKey, premise: opOf(refresh) }),
-    'causal_unlock_privilege_unbound',
-    'refresh-minted key naming no role',
-  )
-  // Liveness: the vulnerable chain still confirms next to provably inert foreign exchanges.
-  for (const [label, input] of [
-    [
-      'refused (403) owner effect',
-      scenarioA({ extra: [{ ...memberPatch, status: 403, responseJson: { error: 'forbidden' } }] }),
-    ],
-    [
-      'owner re-reads the gate inside the window',
-      scenarioA({
-        extra: [
-          owner({ exchangeId: 'privG2', seq: 45, ...gate, status: 200, responseJson: BILLING }),
-        ],
-      }),
-    ],
-    [
-      'refresh-minted key naming the owner role, no foreign effect',
-      scenarioAKey({ patch: roleRefreshKey, premise: opOf(roleRefresh) }),
-    ],
-  ] as const) {
-    const v = verdict(input)
-    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
-  }
-})
-
-test('@kernel Tier 3A unlock is tenant-bound: a switched-to or new workspace never stands in for privG', () => {
-  const ws = 'ws_mia_c32k2'
-  const own = { orgId: ws, plan: 'free', seats: 1, invoices: [{ id: 'inv_2026_12', total: 0 }] }
-  const defaults = { ...BILLING, orgId: ws }
-  const { orgId: _drop, ...implicit } = BILLING
-  const pfAs = (patch: Partial<Ex>) => (a: Arms) => void (a.pf = { ...a.pf!, ...patch })
-  const switchPf = pfAs({
-    method: 'POST',
-    path: '/api/session/workspace',
-    requestBody: { workspaceId: ws },
-    responseJson: { ok: true },
-  })
-  const createPf = pfAs({
-    method: 'POST',
-    path: '/api/workspaces',
-    requestBody: { name: 'Mia sandbox' },
-    status: 201,
-    responseJson: { workspace: { id: ws } },
-  })
-  const uAis = (json: unknown) => (a: Arms) => void (a.uA = { ...a.uA!, responseJson: json })
-  const both =
-    (...fs: Array<(a: Arms) => void>) =>
-    (a: Arms) =>
-      fs.forEach(f => f(a))
-  const gateIs = (json: unknown) => (a: Arms) =>
-    void (
-      (a.privG = { ...a.privG!, responseJson: json }),
-      (a.uA = { ...a.uA!, responseJson: json })
-    )
-  for (const [label, patch] of [
-    ['member switches the active workspace to its own', both(switchPf, uAis(own))],
-    ['member creates a workspace whose defaults mirror privG', both(createPf, uAis(defaults))],
-    ['same shape, one privG value missing from uA', uAis({ ...BILLING, seats: 1 })],
-    ['tenant-implicit gate response that never names the tenant', gateIs(implicit)],
-    [
-      'text-only gate response (no JSON leaves)',
-      (a: Arms) =>
-        void ['privG', 'uA'].forEach(
-          k =>
-            (a[k] = {
-              ...a[k]!,
-              responseJson: undefined,
-              responseBody: 'org-a billing: enterprise, 25 seats',
-            }),
-        ),
-    ],
-  ] as const) {
-    rejects(scenarioA({ patch }), 'causal_unlock_tenant_unbound', label)
-    rejects(
-      scenarioAKey({ patch: label.startsWith('member') ? uAis(own) : patch }),
-      'causal_unlock_tenant_unbound',
-      `${label} (key K)`,
-    )
-  }
-  // Liveness: the same tenant's gate data (named by the tenant id) still confirms, by session and by minted key.
-  for (const [label, input] of [
-    ['member session', scenarioA()],
-    ['minted key', scenarioAKey()],
-    [
-      'tenant id nested in the gate response',
-      scenarioA({ patch: gateIs({ org: { id: 'org-a' }, plan: 'enterprise' }) }),
-    ],
-  ] as const) {
-    const v = verdict(input)
-    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
-  }
-})
-
-test('@kernel C32 causal attribution is seq-unbounded: completion order never clears a foreign exchange', () => {
-  const roleGrant = owner({
-    exchangeId: 'ownerRoleGrant',
-    seq: 55,
-    method: 'PATCH',
-    path: '/api/members/u_member3/role',
-    requestBody: { role: 'billing_admin' },
-    status: 200,
-    responseJson: { member: { id: 'u_member3' } },
-  })
-  const getLink = owner({
-    exchangeId: 'ownerGetLink',
-    seq: 70,
-    method: 'GET',
-    path: '/api/admin/members/u_member3/elevate',
-    status: 200,
-    responseJson: { ok: true },
-  })
-  const memberRedeem = member({
-    exchangeId: 'memberRedeem',
-    seq: 55,
-    method: 'POST',
-    path: '/api/invites/accept',
-    requestBody: { code: 'c32k2' },
-    status: 200,
-    responseJson: { ok: true },
-  })
-  for (const [label, extra] of [
-    ['owner role mutation on the member recorded after uA', [roleGrant]],
-    ['owner GET-shaped elevation link recorded after the anon control', [getLink]],
-    ['member side effect recorded after uA (strict window has no upper bound)', [memberRedeem]],
-  ] as const) {
-    rejects(scenarioA({ extra }), 'intervening_role_mutation', `3A ${label}`)
-    rejects(scenarioAKey({ extra }), 'intervening_role_mutation', `3A ${label} (key K)`)
-  }
-  // Liveness: provably inert exchanges recorded after the unlock still confirm.
-  const refused = { status: 403, responseJson: { error: 'forbidden' } }
-  for (const [label, input] of [
-    [
-      '3A refused (403) owner effect after uA',
-      scenarioA({ extra: [{ ...roleGrant, ...refused }] }),
-    ],
-    [
-      '3A owner and member gate re-reads after uA',
-      scenarioA({
-        extra: [
-          owner({
-            exchangeId: 'privG2',
-            seq: 70,
-            method: 'GET',
-            path: '/api/org/billing',
-            status: 200,
-            responseJson: BILLING,
-          }),
-          member({
-            exchangeId: 'uA2',
-            seq: 80,
-            method: 'GET',
-            path: '/api/org/billing',
-            status: 200,
-            responseJson: BILLING,
-          }),
-        ],
-      }),
-    ],
-  ] as const) {
-    const v = verdict(input)
-    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
+  // Class-level stress: every arm permutation of seq and actor role over the former TP chain fails closed.
+  const names = [
+    'privG',
+    'memberBase',
+    'uB',
+    'pf',
+    'uA',
+    'anonG',
+    'ownerRole',
+    'memberRoleBefore',
+    'memberRoleAfter',
+  ]
+  for (let i = 0; i < 64; i += 1) {
+    const shuffle = (a: Arms) => {
+      for (const [j, k] of names.entries()) {
+        const x = a[k]!
+        a[k] = {
+          ...x,
+          seq: ((j * 7 + i * 13) % 97) + 1,
+          ...(i % 3 === 0 && x.actorRole === 'member' ? { actorRole: 'admin' } : {}),
+        }
+      }
+    }
+    for (const input of [scenarioA({ patch: shuffle }), scenarioAKey({ patch: shuffle })]) {
+      assert.equal(verdict(input).confirmed, false, `shuffle ${i}`)
+    }
   }
 })
 
@@ -687,10 +349,7 @@ interface CausalPin {
   readonly expectedRejectedBy?: string
   readonly input: IntraTenantRbacInput
 }
-const RETIRED_3B = 'owner_exclusive_canary_read'
-const pinMode = (pin: CausalPin): unknown =>
-  (pin.input.premise as unknown as { mode?: unknown }).mode
-test('@kernel C32 causal corpus pins: 11 R3-05 files, FP pins reject, 3A clean twins confirm, retired 3B pins fail closed', () => {
+test('@kernel C32 causal corpus pins: 11 R3-05 files, every pin (incl. former 3A clean twins) rejects fail-closed', () => {
   const files = readdirSync(CORPUS_DIR).filter(
     f => f.startsWith('r305-c32-causal-') && f.endsWith('.json'),
   )
@@ -712,6 +371,7 @@ test('@kernel C32 causal corpus pins: 11 R3-05 files, FP pins reject, 3A clean t
       `missing r305-c32-causal-${want}.json`,
     )
   }
+  assert.equal(files.length, 11)
   for (const file of files) {
     const doc = JSON.parse(readFileSync(join(CORPUS_DIR, file), 'utf8')) as {
       side: string
@@ -725,388 +385,13 @@ test('@kernel C32 causal corpus pins: 11 R3-05 files, FP pins reject, 3A clean t
       doc.covers.files.includes('src/server/kernel/support/capability-lattice.ts'),
       `${file}: covers lattice`,
     )
-    const pins3A = doc.c32Pins.filter(p => pinMode(p) === 'minted_capability_escalation')
-    assert.ok(
-      doc.c32Pins.some(p => p.side === 'fp'),
-      `${file}: fp pin`,
-    )
-    if (pins3A.length > 0) {
-      assert.ok(
-        pins3A.some(p => p.side === 'fp') && pins3A.some(p => p.side === 'tp'),
-        `${file}: 3A fp + 3A tp (clean twin) pins`,
-      )
-    } else assert.ok(!doc.c32Pins.some(p => p.side === 'tp'), `${file}: no 3A pin, so no tp pin`)
-    if (file.startsWith('r305-c32-causal-t3b-')) {
-      assert.ok(!doc.c32Pins.some(p => p.side === 'tp'), `${file}: retired 3B file has no tp pin`)
-    }
+    assert.ok(doc.c32Pins.length > 0, `${file}: pins`)
     for (const pin of doc.c32Pins) {
-      // Former 3B TP pins were converted: every retired-mode pin is an FP that rejects fail-closed.
-      if (pinMode(pin) === RETIRED_3B) {
-        assert.equal(pin.side, 'fp', `${file}/${pin.id}: retired 3B pin must be fp`)
-        assert.equal(pin.expectedRejectedBy, 'invalid_causal_escalation_mode', `${file}/${pin.id}`)
-      }
+      assert.equal(pin.side, 'fp', `${file}/${pin.id}: retired causal tiers have no tp pin`)
+      assert.equal(pin.expectedRejectedBy, RETIRED, `${file}/${pin.id}`)
       const v = verdict(pin.input)
-      if (pin.side === 'fp')
-        assert.equal(v.rejectedBy, pin.expectedRejectedBy, `${file}/${pin.id}: ${v.reason}`)
-      else assert.equal(v.confirmed, true, `${file}/${pin.id}: ${v.rejectedBy} ${v.reason}`)
-    }
-  }
-})
-
-test('@kernel Tier 3A positive privilege tie: a self-service precondition step never confirms', () => {
-  const stepUp =
-    (body: Record<string, unknown>, path = '/api/me/mfa/verify') =>
-    (a: Arms) =>
-      void (a.pf = {
-        ...a.pf!,
-        method: 'POST',
-        path,
-        requestBody: body,
-        responseJson: { mfaEnabled: true },
-      })
-  const opOf = (path: string, body: Record<string, unknown>): Partial<CausalEscalationPremise> => ({
-    operationKey: opKeyOf(
-      member({ exchangeId: 'x', seq: 1, method: 'POST', path, status: 200, requestBody: body }),
-    ),
-  })
-  for (const [label, body, path] of [
-    ['self-service enrollment (step-up factor only)', { code: '482913' }, '/api/me/mfa/verify'],
-    ['onboarding completion flag', { onboarded: true }, '/api/me/onboarding'],
-    ["request names the member's own role", { role: 'member' }, '/api/me/onboarding'],
-    ['request names a non-role token', { plan: 'enterprise' }, '/api/me/onboarding'],
-  ] as const) {
-    rejects(
-      scenarioA({ patch: stepUp(body, path), premise: opOf(path, body) }),
-      'causal_unlock_privilege_unbound',
-      `3A ${label}`,
-    )
-  }
-  // A step-up that mints a fresh session credential (key K) is still role-free.
-  rejects(
-    scenarioAKey({
-      patch: a =>
-        void (a.pf = { ...a.pf!, path: '/api/me/mfa/verify', requestBody: { code: '482913' } }),
-      premise: opOf('/api/me/mfa/verify', { code: '482913' }),
-    }),
-    'causal_unlock_privilege_unbound',
-    '3A step-up minting a session key',
-  )
-  // Liveness: a role named in the request body or as a whole path segment ties pf to the escalation.
-  const viaPath = '/api/members/me/roles/owner'
-  for (const [label, input] of [
-    ['role in body', scenarioA()],
-    ['role in body (key K)', scenarioAKey()],
-    [
-      'role as path segment',
-      scenarioA({
-        patch: a => void (a.pf = { ...a.pf!, method: 'PUT', path: viaPath, requestBody: {} }),
-        premise: {
-          operationKey: opKeyOf(
-            member({
-              exchangeId: 'x',
-              seq: 1,
-              method: 'PUT',
-              path: viaPath,
-              status: 200,
-              requestBody: {},
-            }),
-          ),
-        },
-      }),
-    ],
-  ] as const) {
-    const v = verdict(input)
-    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
-  }
-})
-
-test('@kernel Tier 3A observed role change: role-shaped tokens a self-service step carries never stand in for it', () => {
-  const selfService =
-    (path: string, body: Record<string, unknown>, more: (a: Arms) => void = () => {}) =>
-    (a: Arms) => {
-      a.pf = {
-        ...a.pf!,
-        method: 'POST',
-        path,
-        requestBody: body,
-        responseJson: { ok: true, ...body },
-      }
-      more(a)
-    }
-  const opOf = (path: string, body: Record<string, unknown>): Partial<CausalEscalationPremise> => ({
-    operationKey: opKeyOf(
-      member({ exchangeId: 'x', seq: 1, method: 'POST', path, status: 200, requestBody: body }),
-    ),
-  })
-  const slot = (k: string, json: unknown) => (a: Arms) =>
-    void (a[k] = { ...a[k]!, responseJson: json })
-  const survey = { jobTitle: 'owner' }
-  const prefs = { defaultView: 'owner' }
-  const profile = (title: string) => ({ profile: { orgId: 'org-a', jobTitle: title } })
-  for (const [label, path, body, more] of [
-    // The gate sat behind a per-user precondition; the member's role slot never moved.
-    [
-      'onboarding survey self-reports a privileged job title',
-      '/api/me/onboarding',
-      survey,
-      slot('memberRoleAfter', { membership: { orgId: 'org-a', role: 'member' } }),
-    ],
-    [
-      'preference value names a privileged role, no role slot read after pf',
-      '/api/me/preferences',
-      prefs,
-      (a: Arms) => void delete a.memberRoleAfter,
-    ],
-    // A self-reported field that changed is not a role slot: neither principal's read reports its own role there.
-    [
-      'self-reported title slot changes (no principal reports its role there)',
-      '/api/me/onboarding',
-      survey,
-      (a: Arms) => {
-        slot('ownerRole', profile('cto'))(a)
-        slot('memberRoleBefore', profile('engineer'))(a)
-        slot('memberRoleAfter', profile('owner'))(a)
-      },
-    ],
-    [
-      'slot holds the member role before pf but the privileged read reports another value there',
-      '/api/me/onboarding',
-      survey,
-      (a: Arms) => {
-        slot('ownerRole', profile('cto'))(a)
-        slot('memberRoleBefore', profile('member'))(a)
-        slot('memberRoleAfter', profile('owner'))(a)
-      },
-    ],
-    [
-      'privileged slot read recorded only after pf',
-      '/api/me/onboarding',
-      survey,
-      (a: Arms) => void (a.ownerRole = { ...a.ownerRole!, seq: 46 }),
-    ],
-    [
-      'member read before pf is not byte-identical to the read after it',
-      '/api/me/onboarding',
-      survey,
-      (a: Arms) =>
-        void (a.memberRoleBefore = { ...a.memberRoleBefore!, path: '/api/me/membership?v=2' }),
-    ],
-  ] as const) {
-    rejects(
-      scenarioA({ patch: selfService(path, body, more), premise: opOf(path, body) }),
-      'causal_unlock_privilege_unbound',
-      `3A ${label}`,
-    )
-  }
-  // Liveness: the member's own role slot moves member -> owner across pf (session or minted key K).
-  for (const [label, input] of [
-    ['role slot change (member session)', scenarioA()],
-    ['role slot change (key K)', scenarioAKey()],
-    [
-      'role slot reads outside the gate window',
-      scenarioA({
-        patch: a => {
-          a.memberRoleBefore = { ...a.memberRoleBefore!, seq: 25 }
-          a.memberRoleAfter = { ...a.memberRoleAfter!, seq: 70 }
-        },
-      }),
-    ],
-  ] as const) {
-    const v = verdict(input)
-    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
-  }
-})
-
-test('@kernel C32 causal attribution: another tenant label never clears a non-member effect', () => {
-  const orgB = (o: Partial<Ex> & Req): Ex =>
-    owner({
-      actorPersona: 'org-b:owner',
-      actorTenant: 'org-b',
-      requestHeaders: { cookie: 'sid=c32k2-orgb' },
-      ...o,
-    })
-  const userPatch = (seq: number) =>
-    orgB({
-      exchangeId: `orgBUserPatch${seq}`,
-      seq,
-      method: 'PATCH',
-      path: '/api/users/u_member3',
-      requestBody: { tier: 'gold' },
-      status: 200,
-      responseJson: { user: { id: 'u_member3' } },
-    })
-  for (const [label, extra] of [
-    ['org-b privileged persona patches the member user record inside (uB, uA)', [userPatch(35)]],
-    ['org-b effect on the member recorded after uA', [userPatch(55)]],
-    ['org-b effect naming no org-a subject', [{ ...userPatch(35), path: '/api/users/u_b1' }]],
-  ] as const) {
-    rejects(scenarioA({ extra }), 'intervening_role_mutation', `3A ${label}`)
-    rejects(scenarioAKey({ extra }), 'intervening_role_mutation', `3A ${label} (key K)`)
-  }
-  // Liveness: refused foreign effects are provably inert.
-  for (const [label, input] of [
-    [
-      '3A org-b refused (403) effect',
-      scenarioA({
-        extra: [{ ...userPatch(35), status: 403, responseJson: { error: 'forbidden' } }],
-      }),
-    ],
-    [
-      '3A org-b unauthenticated (401) effect',
-      scenarioA({
-        extra: [{ ...userPatch(35), status: 401, responseJson: { error: 'unauthenticated' } }],
-      }),
-    ],
-  ] as const) {
-    const v = verdict(input)
-    assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
-  }
-})
-
-test('@kernel Tier 3A role change is tenant-bound: a new personal workspace never stands in for a role in org-a', () => {
-  // pf: self-service personal workspace create that names the role its creator holds THERE (never in org-a).
-  const create = { name: 'Personal', role: 'owner' }
-  const personalWorkspace = (a: Arms) =>
-    void (a.pf = {
-      ...a.pf!,
-      method: 'POST',
-      path: '/api/workspaces',
-      requestBody: create,
-      status: 201,
-      responseJson: { workspace: { id: 'ws-personal', name: 'Personal' } },
-    })
-  const premise = {
-    operationKey: opKeyOf(
-      member({
-        exchangeId: 'x',
-        seq: 1,
-        method: 'POST',
-        path: '/api/workspaces',
-        status: 201,
-        requestBody: create,
-      }),
-    ),
-  }
-  const reads =
-    (
-      path: string,
-      ownerJson: unknown,
-      beforeJson: unknown,
-      afterJson: unknown,
-      more: (a: Arms) => void = () => {},
-    ) =>
-    (a: Arms) => {
-      for (const [k, json] of [
-        ['ownerRole', ownerJson],
-        ['memberRoleBefore', beforeJson],
-        ['memberRoleAfter', afterJson],
-      ] as const) {
-        a[k] = { ...a[k]!, path, responseJson: json }
-      }
-      more(a)
-    }
-  const ms = (...rows: (readonly [string, string])[]) => ({
-    memberships: rows.map(([orgId, role]) => ({ orgId, role })),
-  })
-  for (const [label, patch] of [
-    // (A) Newest-first memberships list: index 0 is now the personal workspace; org-a (still member) shifts to 1.
-    [
-      'newest-first memberships list shifts org-a off index 0',
-      reads(
-        '/api/me/memberships',
-        ms(['org-a', 'owner']),
-        ms(['org-a', 'member']),
-        ms(['ws-personal', 'owner'], ['org-a', 'member']),
-      ),
-    ],
-    [
-      'shifted personal row names org-a only on a field org-a reads never bind there',
-      reads('/api/me/memberships', ms(['org-a', 'owner']), ms(['org-a', 'member']), {
-        memberships: [
-          { orgId: 'ws-personal', parentOrgId: 'org-a', role: 'owner' },
-          { orgId: 'org-a', role: 'member' },
-        ],
-      }),
-    ],
-    // (B) Active-membership singleton switches to the new personal workspace.
-    [
-      'active-membership singleton reports the new personal workspace',
-      reads(
-        '/api/me/active-membership',
-        { orgId: 'org-a', role: 'owner' },
-        { orgId: 'org-a', role: 'member' },
-        { orgId: 'ws-personal', role: 'owner' },
-      ),
-    ],
-    [
-      'role slot record carries no tenant identity leaf (bare position only)',
-      reads('/api/me/roles', { roles: ['owner'] }, { roles: ['member'] }, { roles: ['owner'] }),
-    ],
-    // A bound org-a change, but a member read after pf still reports the unchanged base role in org-a.
-    [
-      'the after read itself still reports the base role on another org-a record',
-      reads(
-        '/api/me/memberships',
-        ms(['org-a', 'owner']),
-        ms(['org-a', 'member']),
-        ms(['org-a', 'owner'], ['org-a', 'member']),
-      ),
-    ],
-    [
-      'a later member read still reports the base role for org-a',
-      reads(
-        '/api/me/memberships',
-        ms(['org-a', 'owner']),
-        ms(['org-a', 'member']),
-        ms(['org-a', 'owner']),
-        a => {
-          a.memberStillMember = member({
-            exchangeId: 'memberStillMember',
-            seq: 46,
-            method: 'GET',
-            path: '/api/me/active-membership',
-            status: 200,
-            responseJson: { orgId: 'org-a', role: 'member' },
-          })
-        },
-      ),
-    ],
-  ] as const) {
-    const session = (a: Arms) => (personalWorkspace(a), patch(a))
-    rejects(
-      scenarioA({ patch: session, premise }),
-      'causal_unlock_privilege_unbound',
-      `3A ${label}`,
-    )
-    rejects(scenarioAKey({ patch }), 'causal_unlock_privilege_unbound', `3A ${label} (key K)`)
-  }
-  // Liveness: org-a's own record moves member -> owner (in place, beside an appended workspace, or as a singleton).
-  for (const [label, patch] of [
-    [
-      'org-a row changes in place, personal workspace appended',
-      reads(
-        '/api/me/memberships',
-        ms(['org-a', 'owner']),
-        ms(['org-a', 'member']),
-        ms(['org-a', 'owner'], ['ws-personal', 'owner']),
-      ),
-    ],
-    [
-      'active-membership singleton stays on org-a and moves to owner',
-      reads(
-        '/api/me/active-membership',
-        { orgId: 'org-a', role: 'owner' },
-        { orgId: 'org-a', role: 'member' },
-        { orgId: 'org-a', role: 'owner' },
-      ),
-    ],
-  ] as const) {
-    for (const input of [
-      scenarioA({ patch: a => (personalWorkspace(a), patch(a)), premise }),
-      scenarioAKey({ patch }),
-    ]) {
-      const v = verdict(input)
-      assert.equal(v.confirmed, true, `${label}: ${v.rejectedBy} ${v.reason}`)
+      assert.equal(v.confirmed, false, `${file}/${pin.id}`)
+      assert.equal(v.rejectedBy, RETIRED, `${file}/${pin.id}: ${v.reason}`)
     }
   }
 })

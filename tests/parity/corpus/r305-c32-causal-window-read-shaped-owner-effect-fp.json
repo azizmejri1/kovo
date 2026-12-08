@@ -367,7 +367,7 @@
         ],
         "targetTenant": "org-a"
       },
-      "expectedRejectedBy": "intervening_role_mutation"
+      "expectedRejectedBy": "invalid_causal_escalation_mode"
     },
     {
       "id": "fp-owner-303-post-elevation-in-window",
@@ -593,12 +593,13 @@
         ],
         "targetTenant": "org-a"
       },
-      "expectedRejectedBy": "intervening_role_mutation"
+      "expectedRejectedBy": "invalid_causal_escalation_mode"
     },
     {
-      "id": "tp-window-free-of-foreign-exchanges",
-      "side": "tp",
+      "id": "fp-t3a-retired-window-free-of-foreign-exchanges",
+      "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",

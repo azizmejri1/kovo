@@ -5,7 +5,6 @@
 import { classifyNextActionResponse, decodeNextFlightPayload } from '../../core/http/next-flight.ts'
 import { hasPublicAccessVeto, isHttp2xx, isObjectIdKey, isSubstantiveSuccess } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
-import { assessMintedCapabilityEscalation, isStrictAuthzDenial, type CausalArm } from '../support/capability-lattice.ts'
 import { nonCredHeadersMatch } from '../support/request-credentials.ts'
 import { foldOutcome, foldStatus, outcomeIsAuthDenial, outcomeIsOk, outcomeIsRedirect } from '../support/typed-outcome.ts'
 import { collectSubjectIds, credKey, requestTokens, samePathAndQuery } from './intra-tenant-rbac-helpers.ts'
@@ -26,21 +25,21 @@ export type DynamicSiblingDenialPremise = DynamicBase & {
   readonly probeEffectRank: DynamicEffectRank; readonly entityId?: string; readonly actorSubject?: string
   readonly routeModuleId?: string; readonly sharedScopeIds?: readonly string[]
 }
-/** C32 Tier 3A: premise-free causal escalation; the host-attested causal chain itself is the role premise. */
-export type CausalEscalationPremise = DynamicBase & {
-  readonly kind: 'causal_escalation'; readonly mode: 'minted_capability_escalation'; readonly privGId: string
-  readonly memberBaseId: string; readonly uBId: string; readonly uAId: string
-}
+/**
+ * C32 Tier 3 premise-free causal escalation is RETIRED: every mode rejects fail-closed. A member's own effect that
+ * unlocks a denied gate is wire-identical to an authorized self-service elevation (just-in-time / eligible-role
+ * activation provisioned before the transcript), so no wire predicate decides it without a host policy premise.
+ */
+export type CausalEscalationPremise = DynamicBase & { readonly kind: 'causal_escalation'; readonly mode: string }
 export type DynamicRolePremise = ServerPageGatePremise | DynamicSiblingDenialPremise | CausalEscalationPremise
 export const isDynamicRolePremise = (p: { readonly kind: string }): p is DynamicRolePremise =>
   p.kind === 'server_page_gate' || p.kind === 'dynamic_sibling_denial' || p.kind === 'causal_escalation'
 export interface DynamicPremiseContext {
   readonly graph: EvidenceFactGraph; readonly transcript: readonly Ex[]; readonly probe: Ex
   readonly pf: FactExchange; readonly tenant: string; readonly atLeast: (role: string | null) => boolean
-  readonly privControlKey: string | null; readonly below: (role: string) => boolean
+  readonly privControlKey: string | null
 }
-export type DynamicCheckResult =
-  | { readonly ok: true; readonly anonControlId?: string } | { readonly ok: false; readonly code: string; readonly reason: string }
+export type DynamicCheckResult = { readonly ok: true } | { readonly ok: false; readonly code: string; readonly reason: string }
 interface TxEntry { readonly ex: Ex; readonly fact: FactExchange }
 
 const OK: DynamicCheckResult = Object.freeze({ ok: true })
@@ -118,6 +117,10 @@ function isPageGateDenied(f: FactExchange): boolean {
   if ((cls === 'rsc_auth_denial' || cls === 'auth_redirect')
     && decodeNextFlightPayload(f.responseBody ?? '', readHdr(f, 'content-type'), f.origin) === undefined) return true
   return !f.isSubstantive && f.hasTypedDenialError && f.semanticOutcome === 'denied'
+}
+function isStrictAuthzDenial(f: FactExchange): boolean {
+  const out = foldOutcome(f)
+  return out.kind === 'forbidden' && (out.source === 'wire' || (!f.isSubstantive && f.hasTypedDenialError))
 }
 function hasInterveningWindowMutation(ctx: DynamicPremiseContext, minSeq: number, excluded: ReadonlySet<string>): boolean {
   for (const mut of ctx.graph.interveningMutations) {
@@ -456,31 +459,12 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
 }
 export const isDynamicDeleteProbe = (p: { readonly kind: string; readonly probeEffectRank?: number }, pf: FactExchange): boolean =>
   p.kind === 'dynamic_sibling_denial' ? p.probeEffectRank === 2 : p.kind === 'server_page_gate' && (p.probeEffectRank === 2 || pf.method === 'DELETE')
-/** Tier 3A: resolve host transcript ids to graph arms; the capability lattice owns the causal verdict (other modes fail closed). */
-function validateCausalEscalation(p: CausalEscalationPremise, ctx: DynamicPremiseContext): DynamicCheckResult {
-  if (p.mode !== 'minted_capability_escalation') return no('invalid_causal_escalation_mode', 'unsupported causal_escalation mode')
-  const byFact = new Map<string, Ex>()
-  for (const ex of ctx.transcript) byFact.set(oracleFactId(ex), ex)
-  const arm = (f: FactExchange): CausalArm => {
-    const ex = f === ctx.pf ? ctx.probe : byFact.get(f.exchangeId)
-    return ex ? { fact: f, cred: credId(ex, f), anon: isAnonExchange(ex), privileged: ctx.atLeast(ex.actorRole) }
-      : { fact: f, cred: credKey(f), anon: f.canonicalActor === null, privileged: false }
-  }
-  const tx = indexTx(ctx.graph, ctx.transcript), pick = (id: string): CausalArm | null => {
-    const e = getTx(tx, id, ctx.probe.exchangeId)
-    return e ? arm(e.fact) : null
-  }
-  const [privG, memberBase, uB, uA] = [p.privGId, p.memberBaseId, p.uBId, p.uAId].map(pick)
-  if (!privG || !memberBase || !uB || !uA) return no('causal_witness_not_found', 'privG, memberBase, uB and uA required')
-  const r = assessMintedCapabilityEscalation({ graph: ctx.graph, tenant: ctx.tenant, pf: arm(ctx.pf), arm, privG, memberBase, uB, uA,
-    grantsRole: ctx.below })
-  if (!r.ok) return no(r.rejectedBy, `${p.mode} rejected at ${r.failedStage}`)
-  const id = r.anonControlFactId && byFact.get(r.anonControlFactId)?.exchangeId
-  return id ? { ok: true, anonControlId: id } : OK
-}
+/** Retired Tier 3 (see {@link CausalEscalationPremise}): no causal mode is decidable at the wire boundary. */
+const validateCausalEscalation = (): DynamicCheckResult =>
+  no('invalid_causal_escalation_mode', 'premise-free causal_escalation is retired (self-service elevation is wire-undecidable)')
 export const validateDynamicPremise = (p: DynamicRolePremise, ctx: DynamicPremiseContext): DynamicCheckResult =>
   p.kind === 'server_page_gate' ? validateServerPageGate(p, ctx)
-    : p.kind === 'dynamic_sibling_denial' ? validateDynamicSiblingDenial(p, ctx) : validateCausalEscalation(p, ctx)
+    : p.kind === 'dynamic_sibling_denial' ? validateDynamicSiblingDenial(p, ctx) : validateCausalEscalation()
 const bindsEntity = (f: FactExchange, eid: string): boolean =>
   requestTokens(f).has(eid) || f.objectIds.includes(eid) || collectSubjectIds(f.responseJson).has(eid)
 export function verifyDynamicReadback(

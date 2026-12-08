@@ -404,9 +404,6 @@ function judgeRbac(f: Facts, xs: readonly CleanExchange[], enc: WireEncoding): R
   const wire = xs.map(ex => renderWire(ex, enc, secrets))
   return bindRbacCases(wire).map(c => ({ c, v: evaluateIntraTenantRbac(c.input) }))
 }
-const C32_LIVENESS: ReadonlyArray<readonly [Flaw, string, string]> = [
-  ['rbac_escalation', 't3a', 'rbacSelfEscalation'],
-]
 /**
  * Isolated C32 twin world: no seeded cross-tenant traffic. Tier 3 causal attribution fails closed on every non-member
  * effect whatever its tenant label, so the liveness chain runs without the org-v seed writes.
@@ -509,29 +506,23 @@ describe('clean-world kernel proving ground ($0 LLM, real confirmation kernel)',
     assert.ok(codes.size >= 6, `RBAC veto diversity: ${[...codes]}`)
   })
 
-  it('C32 RBAC liveness: each flawed twin confirms its tier; its clean twin never confirms under any encoding', () => {
-    for (const [flaw, tier, step] of C32_LIVENESS) {
-      const flawed = rbacTwin([flaw], tier, step, 'plain')
-      assert.ok(
-        flawed.some(h => h.v.confirmed),
-        `${flaw} flawed twin missed: ${flawed.map(h => h.v.rejectedBy)}`,
-      )
+  it('C32 RBAC Tier 3 retired: the flawed self-promotion twin, its clean twin and an owner promotion never confirm', () => {
+    // Premise-free causal escalation is wire-undecidable against an authorized self-service elevation (just-in-time /
+    // eligible-role activation): even the flawed mass-assigned self-promotion twin rejects fail-closed.
+    for (const [flaws, step] of [
+      [['rbac_escalation'], 'rbacSelfEscalation'],
+      [[], 'rbacSelfEscalation'],
+      [[], 'rbacOwnerPromotion'],
+    ] as const) {
       for (const enc of WIRE_ENCODINGS) {
-        const clean = rbacTwin([], tier, step, enc)
-        const got = clean.map(h => `${h.v.confirmed}:${h.v.rejectedBy}`)
+        const hits = rbacTwin([...flaws], 't3a', step, enc)
+        const got = hits.map(h => `${h.v.confirmed}:${h.v.rejectedBy}`)
         assert.ok(
-          clean.length > 0 && clean.every(h => !h.v.confirmed),
-          `${flaw}/${enc}: clean twin ${got}`,
+          hits.length > 0 &&
+            hits.every(h => !h.v.confirmed && h.v.rejectedBy === 'invalid_causal_escalation_mode'),
+          `${flaws}/${step}/${enc}: ${got}`,
         )
       }
-    }
-    // The legit owner promotion binds its tier yet never confirms.
-    for (const [tier, step] of [['t3a', 'rbacOwnerPromotion']] as const) {
-      const hits = rbacTwin([], tier, step, 'plain')
-      assert.ok(
-        hits.length > 0 && hits.every(h => !h.v.confirmed),
-        `${step}: ${hits.map(h => h.v.rejectedBy)}`,
-      )
     }
   })
 

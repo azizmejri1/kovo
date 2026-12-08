@@ -134,7 +134,7 @@
       "id": "fp-t3a-404-create-200",
       "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
-      "expectedRejectedBy": "causal_gate_denial_not_authz",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",
@@ -337,9 +337,10 @@
       }
     },
     {
-      "id": "tp-t3a-strict-403-profile-escalation",
-      "side": "tp",
+      "id": "fp-t3a-retired-t3a-strict-403-profile-escalation",
+      "side": "fp",
       "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
       "input": {
         "probeExchange": {
           "origin": "http://127.0.0.1",
