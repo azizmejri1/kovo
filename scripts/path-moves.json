@@ -496,7 +496,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "97cbd56747ec6895ecd457c1206777a1cb697e985e7c4b4d2565a5159a415e5f"
+      "astFingerprint": "bed093cf523e4abf32c59eacd7e5a8fa7a22a75f09cc354b7edaf923e38f2a66"
     },
     {
       "from": "src/server/verify-support.ts",
