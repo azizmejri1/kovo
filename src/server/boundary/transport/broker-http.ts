@@ -109,6 +109,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     localLab: boolean
     personaHandle: string | undefined
     resolvedPersonaHeaders: Record<string, string> | undefined
+    personaServedGeneration: number | undefined
     syntheticAuthHeader?: { name: string; value: string }
     cleanHeaders: Record<string, string>
     ephemeralObservedAuth: boolean
@@ -141,8 +142,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
       runId: req.runId,
     }
 
-    // Pre-flight static admission when persona or cache-buster checks must fail before consuming
-    // single-use Tier-3 approval grants.
+    // Pre-flight static admission: persona / cache-buster checks fail before consuming Tier-3 grants.
     let decision = options.preAdmitted
     if (
       !decision &&
@@ -182,6 +182,11 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     const resolvedPersonaHeaders =
       personaHandle && !syntheticAuth
         ? this.resolvePersonaHeadersForRequest(req, grant, initialOrigin, personaHandle)
+        : undefined
+    // Request-time credential generation of the headers above: the re-auth dedup baseline on a 401.
+    const personaServedGeneration =
+      personaHandle && resolvedPersonaHeaders
+        ? grant.personas?.get(personaHandle)?.session?.generation
         : undefined
 
     const cleanHeaders = {
@@ -244,6 +249,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
       localLab,
       personaHandle,
       resolvedPersonaHeaders,
+      personaServedGeneration,
       cleanHeaders,
       ephemeralObservedAuth,
       preparedBody,
@@ -385,19 +391,19 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
   protected refreshPersonaHeadersForRetry(params: {
     req: BrokerHttpRequest
     grant: Grant
-    initialOrigin: string
+    prepared: { initialOrigin: string; personaServedGeneration: number | undefined }
     urlOrigin: string
     personaHandle: string
     isolatedKey: string | null
     jar: SessionJar | undefined
     callerSignal: AbortSignal | undefined
   }) {
-    const { req, grant, initialOrigin, urlOrigin, personaHandle, isolatedKey, jar } = params
+    const { req, grant, prepared, urlOrigin, personaHandle, isolatedKey, jar } = params
     const reauthRunId = req.runId ?? grant.scopePolicy?.runId ?? undefined
     return refreshBrokerPersonaHeadersForRetry({
       runId: this.resolveScopeRunKey(req, grant),
       ...(reauthRunId !== undefined ? { reauthRunId } : {}),
-      initialOrigin,
+      initialOrigin: prepared.initialOrigin,
       urlOrigin,
       personaHandle,
       isolatedKey,
@@ -407,10 +413,11 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
         : {}),
       ...(this.reauthHandler !== undefined ? { reauthHandler: this.reauthHandler } : {}),
       callerSignal: params.callerSignal,
-      observedGeneration: grant.personas?.get(personaHandle)?.session?.generation,
+      // Send-time generation, never a post-response live read (a sibling refresh may have bumped it).
+      observedGeneration: prepared.personaServedGeneration,
       rebuildSharedHeaders: () => {
         const p = grant.personas?.get(personaHandle)
-        return p ? buildPersonaHeader(p, initialOrigin) : null
+        return p ? buildPersonaHeader(p, prepared.initialOrigin) : null
       },
       clearJarCookies: rebuilt => this.clearRefreshedJarCookies(jar, rebuilt),
     })
@@ -763,10 +770,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
     }
   }
 
-  /**
-   * R2-08: Emit a structured degradation event when a mutating floor-recipe state restore fails
-   * or is denied. Best-effort telemetry: never throws.
-   */
+  /** R2-08: degradation event when a mutating floor-recipe state restore fails or is denied (never throws). */
   emitRestoreDegradationEvent(input: {
     runId?: string
     grant?: Pick<Grant, 'scopePolicy' | 'storage'>
