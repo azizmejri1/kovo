@@ -53,6 +53,7 @@ import {
   type SwarmWorkerSpec,
   type SwarmWorkerTurnRequest,
 } from '../src/server/engine/swarm-worker.ts'
+import { emitRecipe } from './helpers/cam-recipe-draft.ts'
 
 const A = 'https://a.test'
 
@@ -348,15 +349,8 @@ describe('Gate-A blueprint admission', () => {
 
   it('end to end: a launched Code Auditor blueprint on an unread sink never consumes a hunter slot', async () => {
     const routes = [route('GET', '/api/reports/:id'), route('POST', '/api/export')]
-    const emit = (vulnClass: string, method: string, endpoint: string, sinkFile: string) => ({
-      tool: 'emit_blueprint',
-      callId: `e_${vulnClass}`,
-      vulnClass,
-      method,
-      endpoint,
-      sinkFile,
-      oracleId: 'tenancy_canary',
-    })
+    const emit = (vulnClass: string, method: string, endpoint: string, sinkFile: string) =>
+      emitRecipe({ vulnClass, method, endpoint, sinkFile }, `e_${vulnClass}`)
     const auditor: CodeAuditorTurnDriver = async req =>
       req.turn === 1
         ? {
@@ -378,10 +372,25 @@ describe('Gate-A blueprint admission', () => {
       blackboard,
       driver: async req => {
         const kickoff = String(req.messages[0]?.content ?? '')
-        if (req.turn === 1 && kickoff.includes('Exploit Blueprint')) hunts.push(req.workerId)
-        return { actions: [{ tool: 'complete', callId: `k_${req.workerId}`, reason: 'done' }] }
+        if (req.turn === 1 && kickoff.includes('Exploit Blueprint')) {
+          hunts.push(req.workerId)
+          // The live proof is rejected with a refuted-class kernel code: genuine target-denial evidence.
+          return { actions: [{ tool: 'verify_finding', callId: 'v1', scriptRunId: 'sr_1' }] }
+        }
+        return {
+          actions: [{ tool: 'complete', callId: `k_${req.workerId}_${req.turn}`, reason: 'done' }],
+        }
       },
-      executeTool: async () => '{"ok":true,"lines":[]}',
+      executeTool: async (_w, action) =>
+        action.tool === 'verify_finding'
+          ? JSON.stringify({
+              ok: true,
+              tool: 'verify_finding',
+              verified: false,
+              confirmed: false,
+              failureCode: 'control_not_denied',
+            })
+          : '{"ok":true,"lines":[]}',
       transcript: memorySink(),
       codeAuditor: { driver: auditor },
       hunterPoolMin: 1,
@@ -397,7 +406,7 @@ describe('Gate-A blueprint admission', () => {
     assert.equal(hunts.length, 1, 'only the read-anchored blueprint reached a hunter')
     assert.equal(result.blueprintVerification.launched, 1)
     assert.equal(result.blueprintVerification.queued, 0)
-    // The hunter completed without a kernel confirmation: its verdict damps the root cause on the board ledger.
+    // The hunter's verify_finding was refuted by the kernel: its verdict damps the root cause on the board ledger.
     assert.deepEqual(
       blackboard.blueprintGate.refutedPatterns().map(p => [p.sinkFile, p.vulnClass, p.reason]),
       [['src/reports.ts', 'sqli', 'live_refuted']],

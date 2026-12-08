@@ -11,6 +11,10 @@
 import { CODE_AUDITOR_POOL_BOUNDS } from '../core/budgets/run-safety-budgets-swarm.ts'
 import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import type { RouteGuardIRRecord } from '../discovery/route-ir/types.ts'
+import {
+  NON_AUTHZ_PROVE_SDK_METHODS,
+  UNIVERSAL_PROVE_SDK_METHODS,
+} from '../verify/script/plain-reproducer-shim.ts'
 import type { AppKnowledgeEntry } from './app-knowledge-index.ts'
 import {
   CODE_AUDITOR_MISSION_SYSTEM_PREFIX,
@@ -19,6 +23,17 @@ import {
 } from './code-auditor-lenses.ts'
 import type { GuardContract, RefutedBlueprintPattern } from './swarm-blueprint-gate.ts'
 import { isMutatingOperationVerb } from './swarm-route-shape.ts'
+
+/**
+ * Staged `ctx.prove.*` SDK methods a blueprint may name as its verification path (AuthZ universal + non-AuthZ). Lives
+ * beside the mission planner (a leaf of the CAM import graph) so the recipe contract and the emit tool share it
+ * without an import cycle; `code-auditor-emit.ts` re-exports it.
+ */
+export const BLUEPRINT_PROOF_PATHS: readonly string[] = Object.freeze([
+  ...UNIVERSAL_PROVE_SDK_METHODS,
+  ...NON_AUTHZ_PROVE_SDK_METHODS,
+])
+export const proofRef = (method: string): string => `ctx.prove.${method}`
 
 export type CodeAuditorMissionTier = 'A' | 'B' | 'C' | 'D'
 export type CamTransport = 'rest' | 'next-action' | 'trpc' | 'graphql' | 'socketio'
@@ -32,6 +47,8 @@ export interface CodeAuditorMissionTarget {
   readonly pathTemplate?: string
   readonly transport?: CamTransport
   readonly mutating?: boolean
+  /** The route IR dispatches this operation to a separate handler (controller / resolver method, DI-wired). */
+  readonly delegated?: true
   readonly note?: string
 }
 
@@ -303,6 +320,7 @@ function planTierC(surface: CamStaticSurface, size: number): CodeAuditorMission[
       pathTemplate: r.pathTemplate,
       transport: transportOf(r.protocol),
       mutating: isMutatingOperationVerb(r.method),
+      ...(r.handler ? { delegated: true as const } : {}),
     }
     byPackage.set(pkg, [...(byPackage.get(pkg) ?? []), { target, segs }])
   }
@@ -361,6 +379,17 @@ const targetLine = (t: CodeAuditorMissionTarget): string =>
     .filter(Boolean)
     .join(' ')
 
+/** Stateful byte-budget admitter: each line that fits (UTF-8 bytes + newline) consumes `budget`; others are rejected. */
+export function kickoffBudgetFitter(budget: number): (line: string) => boolean {
+  let room = budget
+  return line => {
+    const size = Buffer.byteLength(line, 'utf8') + 1
+    if (size > room) return false
+    room -= size
+    return true
+  }
+}
+
 /** Render one mission's kickoff (`<= CODE_AUDITOR_POOL_BOUNDS.kickoffBytes`), citing only contracts / refutations touching its files. */
 export function renderMissionKickoff(
   mission: CodeAuditorMission,
@@ -385,13 +414,9 @@ export function renderMissionKickoff(
     ...refuted.map(p => `- ${p.vulnClass} @ ${at(p.sinkFile)}${p.reason ? `: ${p.reason}` : ''}`),
   ]
   // Reserve room for the omission notice so a trimmed kickoff always says so.
-  let room = CODE_AUDITOR_POOL_BOUNDS.kickoffBytes - KICKOFF_NOTICE_RESERVE_BYTES
-  const kept = lines.filter(line => {
-    const size = Buffer.byteLength(line, 'utf8') + 1
-    if (size > room) return false
-    room -= size
-    return true
-  })
+  const kept = lines.filter(
+    kickoffBudgetFitter(CODE_AUDITOR_POOL_BOUNDS.kickoffBytes - KICKOFF_NOTICE_RESERVE_BYTES),
+  )
   const omitted = lines.length - kept.length
   const tail = omitted > 0 ? `\n(${omitted} line(s) omitted for the kickoff budget)` : ''
   const kickoff = `${kept.join('\n')}${tail}`

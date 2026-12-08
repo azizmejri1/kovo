@@ -10,7 +10,8 @@
  *
  * Escalation (`codeAuditorLaneFor`): `all` sends every mission + the Gate-B skeptic to the frontier backend;
  * `selective` sends only Tier-A trust-boundary missions, Tier-D variant sweeps and the Gate-B skeptic there (Tier B/C
- * broad missions stay on the primary Flash driver).
+ * broad missions stay on the primary Flash driver). A `cli_bridge` backend escalates missions only: its Gate-B
+ * skeptic always rides the fast in-process API port (a short tool-less verdict never pays a cold CLI spawn).
  *
  * Fail-safe: a bridge `fallback` / `error` (safety stop, rate limit, timeout, busy, unavailable) or a frontier driver
  * error emits `swarm.code_auditor.backend_fallback` (`{ missionId, backend, provider: 'custom', reason }`: zero
@@ -22,7 +23,6 @@
  * The run's config rides a run-id registry (`armRunCodeAuditorBackend`, armed by the CLI and disarmed when the run's
  * turn source settles), so no engine dependency grows a new optional field.
  */
-import { CODE_AUDITOR_SKEPTIC_BOUNDS } from '../core/budgets/run-safety-budgets-swarm.ts'
 import { runtimeConfigEnv } from '../core/config/index.ts'
 import {
   createCliBridgeClient,
@@ -154,7 +154,44 @@ export interface CodeAuditorBackendRuntime {
 }
 
 export const CODE_AUDITOR_BACKEND_FALLBACK = 'swarm.code_auditor.backend_fallback'
+export const CODE_AUDITOR_RECIPES_CANONICALIZED = 'swarm.code_auditor.recipes_canonicalized'
+export const CODE_AUDITOR_BRIDGE_REPAIR_EXECUTED = 'swarm.code_auditor.bridge_repair_executed'
 const REASON_RE = /^[a-z0-9_.:-]{1,64}$/i
+const reasonOf = (reason: string): string => (REASON_RE.test(reason) ? reason : 'unknown')
+
+/**
+ * Secret-free bridge funnel telemetry of one served mission (host error codes, counts and CLI usage only):
+ * `recipes_canonicalized` on every served mission, `bridge_repair_executed` when the repair session ran.
+ */
+function emitBridgeFunnel(
+  onEvent: BackendEventSink,
+  missionId: string,
+  out: BridgeMissionOutcome,
+): void {
+  if (!out.ok) return
+  const { funnel } = out
+  const usage = out.usage ? { usage: out.usage } : {}
+  const rejectedByReason = Object.fromEntries(
+    Object.entries(funnel.rejectedByReason).map(([code, n]) => [reasonOf(code), n]),
+  )
+  onEvent(CODE_AUDITOR_RECIPES_CANONICALIZED, {
+    missionId,
+    canonicalized: funnel.recipesCanonicalized,
+    blueprintsOffered: funnel.blueprintsOffered,
+    blueprintsEmitted: funnel.blueprintsEmitted,
+    rejectedByReason,
+    ...usage,
+  })
+  if (!funnel.repair) return
+  onEvent(CODE_AUDITOR_BRIDGE_REPAIR_EXECUTED, {
+    missionId,
+    requested: funnel.repair.requested,
+    repaired: funnel.repair.repaired,
+    status: funnel.repair.status,
+    ...(funnel.repair.reason ? { reason: reasonOf(funnel.repair.reason) } : {}),
+    rejectedByReason,
+  })
+}
 
 /** A Gate-B skeptic port over a tool-less one-shot turn (a fresh session per call). */
 function turnDriverSkeptic(oneShot: CodeAuditorTurnDriver, label: string): SkepticLlmPort {
@@ -233,7 +270,7 @@ export function buildCodeAuditorBackendPorts(input: {
       backend: config.kind,
       provider: 'custom',
       ...cliProvider,
-      reason: REASON_RE.test(reason) ? reason : 'unknown',
+      reason: reasonOf(reason),
     })
   input.onEvent('swarm.code_auditor.backend_bound', {
     backend: config.kind,
@@ -245,8 +282,8 @@ export function buildCodeAuditorBackendPorts(input: {
   const primaryRole = config.kind === 'profile' ? 'tactical' : 'reasoning'
   const driver = driverFor(primaryRole, toolNames)
   const primarySkeptic = turnDriverSkeptic(driverFor(primaryRole, []), skepticLabel)
-  const escalateSkeptic = laneFor('skeptic') === 'frontier'
   if (config.kind === 'profile') {
+    const escalateSkeptic = laneFor('skeptic') === 'frontier'
     const frontierSkeptic = turnDriverSkeptic(
       driverFor('reasoning', []),
       `${skepticLabel}-frontier`,
@@ -273,33 +310,19 @@ export function buildCodeAuditorBackendPorts(input: {
     addr: config.bridgeAddr,
     ...(config.tokenFile ? { tokenFile: config.tokenFile } : {}),
   })
-  let skepticSeq = 0
-  const bridgeSkeptic = async (
-    req: Parameters<SkepticLlmPort['complete']>[0],
-  ): Promise<string | { reason: string }> => {
-    const res = await client.runReadOnlyAgent(
-      {
-        taskId: `${skepticLabel}-${++skepticSeq}`,
-        provider: config.provider,
-        ...(config.model ? { model: config.model } : {}),
-        systemPrompt: req.system,
-        userPrompt: req.user,
-        maxTurns: 1,
-        timeoutMs: CODE_AUDITOR_SKEPTIC_BOUNDS.timeoutMs,
-      },
-      req.signal,
-    )
-    return res.status === 'ok' ? res.outputText : { reason: res.reason }
-  }
+  const runMission = bridgeMissionRunner(client, config, input.repoDir)
+  // The Gate-B skeptic is a short tool-less verdict: it always rides the in-process API port (never a cold CLI spawn).
   return {
     driver,
-    skeptic: escalateSkeptic
-      ? escalatedSkeptic(bridgeSkeptic, primarySkeptic, fallback)
-      : primarySkeptic,
+    skeptic: primarySkeptic,
     backend: {
       kind: 'cli_bridge',
       laneFor,
-      runBridgeMission: bridgeMissionRunner(client, config, input.repoDir),
+      runBridgeMission: async mission => {
+        const out = await runMission(mission)
+        emitBridgeFunnel(input.onEvent, mission.mission.id, out)
+        return out
+      },
       fallback,
     },
   }

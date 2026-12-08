@@ -6,10 +6,9 @@
  *     page routes and `'use server'` actions (file-level and inline; bound to pages later, never `/_next/action`),
  *   - Express / Fastify / Hono units, routes, `use` / `route` / `register` mounts and hooks (linked cross-file by
  *     `linkHttpMounts`),
- *   - NestJS `@Controller` + verb decorators + `@UseGuards`, and `@Resolver` GraphQL root fields,
+ *   - NestJS controllers / resolver classes, GraphQL resolver maps and Pothos root fields (`ts-nest-graphql.ts`),
  *   - tRPC v10/v11 procedure builders (`.use()` chains), routers (`router` / `createTRPCRouter` / nested objects)
- *     and `mergeRouters`,
- *   - GraphQL resolver maps (`{ Query: {...}, Mutation: {...} }`) and Pothos root fields.
+ *     and `mergeRouters`.
  * Guard chains are identifiers as written; nothing is classified by vocabulary.
  */
 import ts from 'typescript'
@@ -17,6 +16,7 @@ import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
 import { ROUTE_IR_GUARD_LABEL_BUDGETS } from '../../core/budgets/run-safety-budgets-sink-scan.ts'
 import type { GuardSite, HttpFileFacts, HttpFramework, HttpRouteFact, HttpUnitFact, HttpUseFact, MountArg, PathPiece } from './import-graph.ts'
 import { joinRoutePath } from './import-graph.ts'
+import { GQL_ROOTS, gqlObject, nestClass, pothosCall, propName } from './ts-nest-graphql.ts'
 import type { RouteIRFramework, RouteIRParamLocation, RouteIRParamSlot, RouteIRProtocol } from './types.ts'
 
 export interface LocalRecord {
@@ -55,20 +55,11 @@ const HTTP_VERBS: ReadonlyMap<string, string> = new Map([['get', 'GET'], ['post'
 /** Members a unit construction chain may link through (`new Hono().basePath(p).use(mw).route(p, sub).post(...)`). */
 const CHAIN_LINKS = (member: string): boolean => HTTP_VERBS.has(member) || member === 'use' || member === 'route' || member === 'basePath'
 const EXPORT_VERBS: ReadonlySet<string> = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
-const NEST_VERBS: ReadonlyMap<string, string> = new Map([['Get', 'GET'], ['Post', 'POST'], ['Put', 'PUT'], ['Patch', 'PATCH'], ['Delete', 'DELETE'], ['Head', 'HEAD'], ['Options', 'OPTIONS'], ['All', 'ALL']])
-const GQL_ROOTS: ReadonlyMap<string, OpType> = new Map([['Query', 'QUERY'], ['Mutation', 'MUTATION'], ['Subscription', 'SUBSCRIPTION']])
 const TRPC_OPS: ReadonlyMap<string, OpType> = new Map([['query', 'QUERY'], ['mutation', 'MUTATION'], ['subscription', 'SUBSCRIPTION']])
 const TRPC_BUILDERS: ReadonlySet<string> = new Set(['use', 'input', 'output', 'meta', 'concat', 'unstable_concat'])
 const TRPC_ROUTER_FNS: ReadonlySet<string> = new Set(['router', 'createTRPCRouter', 'createRouter'])
 const FASTIFY_HOOK_KEYS: ReadonlySet<string> = new Set(['onRequest', 'preParsing', 'preValidation', 'preHandler'])
-const POTHOS_SINGLE: ReadonlyMap<string, OpType> = new Map([['queryField', 'QUERY'], ['mutationField', 'MUTATION'], ['subscriptionField', 'SUBSCRIPTION']])
-const POTHOS_MULTI: ReadonlyMap<string, OpType> = new Map([['queryFields', 'QUERY'], ['mutationFields', 'MUTATION'], ['subscriptionFields', 'SUBSCRIPTION']])
-const POTHOS_TYPE: ReadonlyMap<string, OpType> = new Map([['queryType', 'QUERY'], ['mutationType', 'MUTATION'], ['subscriptionType', 'SUBSCRIPTION']])
 const INPUT_CONTAINERS: ReadonlyMap<string, RouteIRParamLocation> = new Map([['body', 'body'], ['query', 'query'], ['params', 'path']])
-/** NestJS input decorators (`@Args` = GraphQL arguments, carried in the request body). */
-const NEST_PARAM_DECORATORS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
-  ['Param', 'path'], ['Query', 'query'], ['Body', 'body'], ['Args', 'body'],
-])
 const LABEL_MAX_CHARS = ROUTE_IR_GUARD_LABEL_BUDGETS.maxChars // clips are counted per file (`FileFacts.guardLabelClips`)
 /** Hono request validator / body targets (`c.req.valid('form')`) -> slot location. */
 const VALID_TARGETS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
@@ -82,8 +73,6 @@ type FnLike = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction 
 
 const isFnLike = (n: ts.Node | undefined): n is FnLike =>
   !!n && (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n))
-const propName = (n: ts.PropertyName | undefined): string | null =>
-  !n ? null : ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNumericLiteral(n) || ts.isPrivateIdentifier(n) ? n.text : null
 const calleeName = (call: ts.CallExpression): string | null =>
   ts.isIdentifier(call.expression) ? call.expression.text : ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text : null
 
@@ -114,20 +103,6 @@ export function isPassthroughMiddlewareFn(fn: ts.FunctionLikeDeclaration): boole
   else if (!isNext(fn.body)) visit(fn.body, false)
   else calls = true
   return calls && !denies
-}
-
-function asObject(e: ts.Node | undefined): ts.ObjectLiteralExpression | null {
-  let cur = e
-  while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression
-  return cur && ts.isObjectLiteralExpression(cur) ? cur : null
-}
-
-/** Object literal returned by `t => ({ ... })` / `function (t) { return { ... } }`. */
-function returnedObject(fn: ts.Node | undefined): ts.ObjectLiteralExpression | null {
-  if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) return null
-  if (!ts.isBlock(fn.body)) return asObject(fn.body)
-  const ret = fn.body.statements.find(ts.isReturnStatement)
-  return asObject(ret?.expression)
 }
 
 class FileWalker {
@@ -499,106 +474,6 @@ class FileWalker {
   }
 
   // -------------------------------------------------------------------------------------------
-  // GraphQL (resolver maps + Pothos) and NestJS
-  // -------------------------------------------------------------------------------------------
-
-  gql(op: OpType, field: string, at: ts.Node, guards: readonly string[], fn?: ts.Node): void {
-    this.facts.local.push({ framework: 'graphql', protocol: 'graphql', method: op, path: `#gql:${field}`, line: this.line(at), guardChain: guards, slots: this.slots(fn), proven: true })
-  }
-
-  /** Wrapper calls around a resolver (`requireX(resolver)`) and Pothos `authScopes` options, as written. */
-  fieldGuards(v: ts.Node | undefined): string[] {
-    const out: string[] = []
-    let cur = v
-    while (cur && ts.isCallExpression(cur) && ts.isIdentifier(cur.expression) && cur.arguments.length > 0) { out.push(cur.expression.text); cur = cur.arguments[cur.arguments.length - 1] }
-    const scan = (n: ts.Node): void => {
-      if (ts.isPropertyAssignment(n) && propName(n.name) === 'authScopes') out.push('authScopes')
-      else ts.forEachChild(n, scan)
-    }
-    if (v) scan(v)
-    return out
-  }
-
-  gqlObject(op: OpType, obj: ts.ObjectLiteralExpression): void {
-    for (const p of obj.properties) {
-      const key = propName(p.name)
-      if (!key || ts.isSpreadAssignment(p)) continue
-      const v = ts.isPropertyAssignment(p) ? p.initializer : undefined
-      this.gql(op, key, p, this.fieldGuards(v), ts.isMethodDeclaration(p) ? p : v)
-    }
-  }
-
-  pothosCall(call: ts.CallExpression, name: string): void {
-    const single = POTHOS_SINGLE.get(name)
-    const a0 = call.arguments[0]
-    if (single && a0 && ts.isStringLiteralLike(a0)) { this.gql(single, a0.text, call, this.fieldGuards(call.arguments[1]), call.arguments[1]); return }
-    const multi = POTHOS_MULTI.get(name)
-    const typed = POTHOS_TYPE.get(name)
-    const fieldsFn = multi ? a0 : typed && a0 && ts.isObjectLiteralExpression(a0)
-      ? a0.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && propName(p.name) === 'fields')?.initializer : undefined
-    const obj = returnedObject(fieldsFn)
-    if (obj) this.gqlObject((multi ?? typed)!, obj)
-  }
-
-  decorators(n: ts.Node): Array<{ name: string; args: readonly ts.Expression[] }> {
-    if (!ts.canHaveDecorators(n)) return []
-    return (ts.getDecorators(n) ?? []).flatMap((d): Array<{ name: string; args: readonly ts.Expression[] }> => {
-      const e = d.expression
-      if (ts.isCallExpression(e) && ts.isIdentifier(e.expression)) return [{ name: e.expression.text, args: e.arguments }]
-      return ts.isIdentifier(e) ? [{ name: e.text, args: [] }] : []
-    })
-  }
-
-  nestPrefix(arg: ts.Expression | undefined): PathPiece {
-    if (arg && ts.isObjectLiteralExpression(arg)) {
-      const p = arg.properties.find((x): x is ts.PropertyAssignment => ts.isPropertyAssignment(x) && propName(x.name) === 'path')
-      return p ? this.path(p.initializer) ?? { text: '/:param', proven: false } : { text: '', proven: true }
-    }
-    return arg ? this.path(this.flatten([arg])[0]) ?? { text: '/:param', proven: false } : { text: '', proven: true }
-  }
-
-  nestParamSlots(m: ts.MethodDeclaration): RouteIRParamSlot[] {
-    return m.parameters.flatMap(p => this.decorators(p).flatMap(d => {
-      const loc = NEST_PARAM_DECORATORS.get(d.name)
-      const a = d.args[0]
-      return loc && a && ts.isStringLiteralLike(a) ? [{ name: a.text, location: loc }] : []
-    }))
-  }
-
-  nestClass(node: ts.ClassDeclaration): void {
-    const decs = this.decorators(node)
-    const ctl = decs.find(d => d.name === 'Controller')
-    const isResolver = decs.some(d => d.name === 'Resolver')
-    if (!ctl && !isResolver) return
-    const useGuards = (ds: typeof decs): string[] =>
-      ds.filter(d => d.name === 'UseGuards').flatMap(d => d.args.map(a => this.label(a, true)))
-    const classGuards = useGuards(decs)
-    const prefix = ctl ? this.nestPrefix(ctl.args[0]) : { text: '', proven: true }
-    for (const m of node.members) {
-      if (!ts.isMethodDeclaration(m)) continue
-      const mdecs = this.decorators(m)
-      const guards = [...classGuards, ...useGuards(mdecs)]
-      const methodName = propName(m.name) ?? 'anonymous'
-      for (const d of mdecs) {
-        const verb = ctl ? NEST_VERBS.get(d.name) : undefined
-        const op = isResolver ? GQL_ROOTS.get(d.name) : undefined
-        if (verb) {
-          const sub = d.args[0] ? this.path(d.args[0]) ?? { text: '/:param', proven: false } : { text: '', proven: true }
-          this.facts.local.push({
-            framework: 'nestjs', protocol: 'http', method: verb, path: joinRoutePath(prefix.text, sub.text), line: this.line(m),
-            guardChain: guards, slots: this.nestParamSlots(m), proven: prefix.proven && sub.proven,
-          })
-        } else if (op) {
-          const opts = d.args.find(ts.isObjectLiteralExpression)
-          const named = opts?.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && propName(p.name) === 'name')
-          const field = named && ts.isStringLiteralLike(named.initializer) ? named.initializer.text : methodName
-          this.facts.local.push({ framework: 'nestjs', protocol: 'graphql', method: op, path: `#gql:${field}`, line: this.line(m), guardChain: guards, slots: this.nestParamSlots(m), proven: true })
-        }
-      }
-    }
-  }
-
-  // -------------------------------------------------------------------------------------------
   // Walk
   // -------------------------------------------------------------------------------------------
 
@@ -622,7 +497,7 @@ class FileWalker {
         this.facts.nestGlobalPrefix = call.arguments[0].text
         return
       }
-      this.pothosCall(call, name)
+      pothosCall(this, call, name)
     } else if (ts.isIdentifier(call.expression)) {
       for (const a of call.arguments) if (ts.isIdentifier(a)) this.pluginCalls.push({ callee: name, arg: a.text, key: this.unitKey(a.text), pos: call.getStart(this.sf) })
     }
@@ -634,11 +509,11 @@ class FileWalker {
       if (unit) this.units.push({ key: n.name.text, ...unit })
       this.trpcDecl(n.name.text, n.initializer, this.line(n))
     } else if (ts.isCallExpression(n)) this.visitCall(n)
-    else if (ts.isClassDeclaration(n)) this.nestClass(n)
+    else if (ts.isClassDeclaration(n)) nestClass(this, n)
     else if (ts.isObjectLiteralExpression(n)) {
       for (const p of n.properties) {
         const op = ts.isPropertyAssignment(p) ? GQL_ROOTS.get(propName(p.name) ?? '') : undefined
-        if (op && ts.isPropertyAssignment(p) && ts.isObjectLiteralExpression(p.initializer)) this.gqlObject(op, p.initializer)
+        if (op && ts.isPropertyAssignment(p) && ts.isObjectLiteralExpression(p.initializer)) gqlObject(this, op, p.initializer)
       }
     }
     if (isFnLike(n)) {

@@ -4,7 +4,7 @@
  * Class-level scheduling guards (hermetic fake drivers, fake board clock, < 5s):
  *   - bounded-parallel Autorize lanes keep deterministic INPUT-order output under jittered completion and never exceed
  *     their lane count (polite width on any external origin);
- *   - a large repo shards the Code Auditor into 2..4 domain workers that share ONE deduplicated audited-file ledger;
+ *   - a large repo runs ONE Code Auditor (CAM) mission run: no domain shards, no shard directive, no duplicate audit;
  *   - turn heartbeats keep a deep unit's claim past the 5m lease (no theft) while a silent holder lapses and is recovered;
  *   - 86 `autorize/*` units cannot starve `blueprint` / `proto` units (impact-first: `hyp/*` units lead, CRUD tracks fair-share the rest);
  *   - Pass-2 frontier refresh mints units for newly observed live modules and retries unconfirmed leads once;
@@ -31,10 +31,6 @@ import {
   type SwarmWorkUnit,
 } from '../src/server/engine/swarm-blackboard.ts'
 import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
-import {
-  dedupedAuditorExecutor,
-  planAuditorShards,
-} from '../src/server/engine/swarm-coordinator-helpers.ts'
 import {
   interleaveFairShare,
   publishPreSwarmUnits,
@@ -132,61 +128,8 @@ describe('bounded-parallel Autorize lanes', () => {
   })
 })
 
-describe('domain-sharded Code Auditors', () => {
-  it('partitions a large repo into 2..4 disjoint domain shards and keeps small repos on one auditor', () => {
-    const dirs = ['billing', 'accounts', 'reports', 'files']
-    const large = Array.from({ length: 640 }, (_, i) => ({
-      file: `srv/api/${dirs[i % 4]}/h${i}.ts`,
-    }))
-    const shards = planAuditorShards(large)
-    assert.equal(shards.length, 4)
-    const domains = shards.flatMap(s => s.domains)
-    assert.deepEqual([...domains].sort(), [...dirs].sort())
-    assert.equal(new Set(domains).size, domains.length, 'every domain lands in exactly one shard')
-    assert.equal(planAuditorShards(large.slice(0, 40)).length, 1)
-  })
-
-  it('a single-directory repo stays on one auditor even with >= 80 operations (live route groups are no source)', () => {
-    const files = ['svc-a.ts', 'svc-b.ts', 'svc-c.ts']
-    const entries = Array.from({ length: 120 }, (_, i) => ({
-      method: 'GET',
-      pathTemplate: `/g${i % 6}/op${i}`,
-      ...(i % 2 ? { file: files[i % 3] } : {}),
-    }))
-    assert.equal(planAuditorShards(entries).length, 1)
-  })
-
-  it('dedupes a peer-audited out-of-domain read but serves own-domain reads', async () => {
-    const board = new SwarmBlackboard()
-    const files = Array.from({ length: 600 }, (_, i) => ({
-      file: `srv/${i % 2 ? 'alpha' : 'beta'}/f${i}.ts`,
-    }))
-    const [s0, s1] = planAuditorShards(files)
-    assert.ok(s0 && s1)
-    let baseCalls = 0
-    const deduped: string[] = []
-    const exec = (shard: typeof s0) =>
-      dedupedAuditorExecutor({
-        base: async () => {
-          baseCalls += 1
-          return '{"ok":true}'
-        },
-        ledger: board,
-        readTool: 'read_source',
-        ownsFile: f => shard.domains.some(d => f.startsWith(`srv/${d}/`)),
-        onDeduped: f => void deduped.push(f),
-      })
-    const ownOf = (shard: typeof s0) => `srv/${shard.domains[0]}/f-own.ts`
-    await exec(s0)('code_auditor-1', { tool: 'read_source', path: ownOf(s0) })
-    const peerRead = await exec(s1)('code_auditor-2', { tool: 'read_source', path: ownOf(s0) })
-    assert.match(String(peerRead), /"deduped":true/)
-    await exec(s0)('code_auditor-1', { tool: 'read_source', path: ownOf(s0) })
-    await exec(s1)('code_auditor-2', { tool: 'read_source', path: ownOf(s1) })
-    assert.equal(baseCalls, 3)
-    assert.deepEqual(deduped, [ownOf(s0)])
-  })
-
-  it("a large surface's shard launches join ONE CAM mission run (no duplicate audit, no shard directive)", async () => {
+describe('one Code Auditor (CAM) per run', () => {
+  it('a large surface launches ONE CAM mission run (no shards, no duplicate audit, no shard directive)', async () => {
     const groups = ['alpha', 'beta', 'gamma', 'delta']
     const routes = Array.from({ length: 320 }, (_, i) => route('GET', `/${groups[i % 4]}/op${i}`))
     const events: { kind: string; detail: Record<string, unknown> }[] = []
@@ -221,8 +164,8 @@ describe('domain-sharded Code Auditors', () => {
       }),
       4_000,
     )
-    assert.equal(events.filter(e => e.kind === 'swarm.code_auditor.started').length, 4)
-    assert.equal(events.filter(e => e.kind === 'swarm.code_auditor.cam_joined').length, 3)
+    assert.equal(events.filter(e => e.kind === 'swarm.code_auditor.started').length, 1)
+    assert.equal(events.filter(e => e.kind === 'swarm.code_auditor.cam_joined').length, 0)
     assert.equal(events.filter(e => e.kind === 'swarm.code_auditor.missions_planned').length, 1)
     assert.equal(systems.length, 1, 'one sweep mission audits the surface once')
     assert.ok(!systems.some(s => s.includes('Domain shard')))

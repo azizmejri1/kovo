@@ -58,16 +58,7 @@ export function buildProviderSpawnSpec(input) {
   let args
   let stdin = userPrompt
   if (provider === 'claude') {
-    args = [
-      '-p',
-      '--restricted',
-      '--tools',
-      CLAUDE_READ_ONLY_TOOLS,
-      '--permission-mode',
-      'plan',
-      '--output-format',
-      'json',
-    ]
+    args = ['-p', '--restricted', '--tools', CLAUDE_READ_ONLY_TOOLS, '--output-format', 'json']
     args.push(
       '--strict-mcp-config',
       '--mcp-config',

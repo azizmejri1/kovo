@@ -44,6 +44,7 @@ import {
   PARALLEL_SAFE_READ_TOOLS,
   runTurnActionsOrdered,
 } from '../src/server/engine/tools/registry.ts'
+import { emitRecipe } from './helpers/cam-recipe-draft.ts'
 
 const ORIGIN = 'https://app.test'
 const REPO = mkdtempSync(join(tmpdir(), 'kovo-cam-cutover-'))
@@ -236,23 +237,27 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
       knowledgeOf(true),
       req => {
         const mission = missionOf(req)
-        const bp = (sinkFile: string, extra: Record<string, unknown> = {}): SwarmWorkerAction => ({
-          tool: 'emit_blueprint',
-          callId: `bp_${req.turn}`,
-          vulnClass: 'idor',
-          method: 'GET',
-          endpoint: '/api/orders/:id',
-          sinkFile,
-          sinkLine: 5,
-          ...extra,
-        })
+        // A missing-authentication lead: its clean twin is an auth middleware, the invariant Gate B must cite.
+        const bp = (sinkFile: string, traceChain?: readonly string[]): SwarmWorkerAction =>
+          emitRecipe(
+            {
+              vulnClass: 'missing_authentication',
+              method: 'GET',
+              endpoint: '/api/orders/:id',
+              sinkFile,
+              sinkLine: 5,
+              oracle: 'missing_authentication',
+              attackerRole: 'anonymous',
+              guardGapKind: 'missing_authentication',
+              dominatingPredicateKind: 'auth_middleware',
+              ...(traceChain ? { traceChain } : {}),
+            },
+            `bp_${req.turn}`,
+          )
         if (mission.startsWith('A/')) {
           if (req.turn === 1) return [bp('src/mw/auth.ts')]
           if (req.turn === 2)
-            return [
-              read('src/mw/auth.ts'),
-              bp('src/mw/auth.ts', { traceChain: ['src/mw/auth.ts:2'] }),
-            ]
+            return [read('src/mw/auth.ts'), bp('src/mw/auth.ts', ['src/mw/auth.ts:2'])]
           return [done]
         }
         if (mission.startsWith('C/') && req.turn === 1)
@@ -265,7 +270,12 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
           complete: async q => {
             skepticCalls.push(q.user)
             return {
-              text: '{"decision":"refute","counterLine":"src/mw/auth.ts:3","reason":"session check dominates"}',
+              text: JSON.stringify({
+                decision: 'refute',
+                counterLine: 'src/mw/auth.ts:3',
+                predicateKind: 'auth_middleware',
+                reason: 'session check dominates',
+              }),
             }
           },
         },
@@ -287,10 +297,17 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
   })
 
   it("Gate A bounds sinkLine by the line count the auditor's own read_source reported", async () => {
-    const emit = (sinkLine: number): SwarmWorkerAction => ({
-      ...{ tool: 'emit_blueprint', callId: `bp_${sinkLine}`, vulnClass: 'idor', method: 'GET' },
-      ...{ endpoint: `/api/orders/${sinkLine}`, sinkFile: 'src/routes/orders.ts', sinkLine },
-    })
+    const emit = (sinkLine: number): SwarmWorkerAction =>
+      emitRecipe(
+        {
+          vulnClass: 'idor',
+          method: 'GET',
+          endpoint: `/api/orders/${sinkLine}`,
+          sinkFile: 'src/routes/orders.ts',
+          sinkLine,
+        },
+        `bp_${sinkLine}`,
+      )
     const run = await runCam(
       knowledgeOf(false),
       req => (req.turn === 1 ? [read('src/routes/orders.ts'), emit(40), emit(5)] : [done]),
@@ -315,17 +332,19 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
         req.turn === 1
           ? [
               read('src/settings/actions.ts'),
-              {
-                tool: 'emit_blueprint',
-                callId: 'bp',
-                vulnClass: 'bfla',
-                method: 'POST',
-                endpoint: '/settings',
-                sinkFile: 'src/settings/actions.ts',
-                sinkLine: 2,
-                exportName: 'saveSettings',
-                page: '/settings',
-              },
+              // A source-only export name on its page endpoint: the host pairs it on demand.
+              emitRecipe(
+                {
+                  vulnClass: 'bfla',
+                  method: 'POST',
+                  endpoint: '/settings',
+                  sinkFile: 'src/settings/actions.ts',
+                  sinkLine: 2,
+                  transport: 'next_action',
+                  operation: 'saveSettings',
+                },
+                'bp',
+              ),
             ]
           : [done],
       {
@@ -348,7 +367,8 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
       `${ORIGIN}/_next/static/chunks/app/settings/page-1.js`,
     ])
     assert.equal(run.units.length, 1)
-    assert.ok(run.units[0]!.brief?.includes(`header Next-Action: ${id}`))
+    assert.equal(run.units[0]!.recipe?.wireTarget.operation, id, 'the recipe carries the paired id')
+    assert.ok(run.units[0]!.brief?.includes(`op ${id}`))
     assert.ok(
       run.events.some(
         e => e.kind === 'swarm.code_auditor.next_action_paired' && e.detail.paired === true,
@@ -358,16 +378,17 @@ describe('CAM blueprint admission (Gate A, Gate B, on-demand pairing)', () => {
 })
 
 describe('CAM Tier-D variant sweeps', () => {
-  const emitOrderBlueprint: SwarmWorkerAction = {
-    tool: 'emit_blueprint',
-    callId: 'bp',
-    vulnClass: 'idor',
-    method: 'GET',
-    endpoint: '/api/orders/:id',
-    sinkFile: 'src/routes/orders.ts',
-    sinkLine: 5,
-    helperSymbol: 'loadOrder',
-  }
+  const emitOrderBlueprint: SwarmWorkerAction = emitRecipe(
+    {
+      vulnClass: 'idor',
+      method: 'GET',
+      endpoint: '/api/orders/:id',
+      sinkFile: 'src/routes/orders.ts',
+      sinkLine: 5,
+      handlerSymbol: 'loadOrder',
+    },
+    'bp',
+  )
   const orderFinding = {
     findingId: 'f1',
     origin: ORIGIN,

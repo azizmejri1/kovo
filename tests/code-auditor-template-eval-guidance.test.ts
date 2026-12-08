@@ -30,6 +30,7 @@ import {
   NON_AUTHZ_PROVE_SDK_METHODS,
   UNIVERSAL_PROVE_SDK_METHODS,
 } from '../src/server/verify/script/plain-reproducer-shim.ts'
+import { emitRecipe } from './helpers/cam-recipe-draft.ts'
 
 const STAGED_PROVE_METHODS = new Set<string>([
   ...UNIVERSAL_PROVE_SDK_METHODS,
@@ -76,10 +77,12 @@ async function runAuditor(firstTurn: readonly SwarmWorkerAction[]): Promise<Audi
   return { system: requests[0]!.system, results, units }
 }
 
-/** Oracle ids the guidance names after "oracleId" (e.g. `oracleId ssti (code_eval for ...)`). */
+/** Oracle ids the guidance names after "defect.oracle" (e.g. `defect.oracle ssti (code_eval for ...)`). */
 function namedOracleIds(text: string): string[] {
   const ids = new Set<string>()
-  for (const m of text.matchAll(/oracleId ([a-z_]+) \(([a-z_]+) for expression languages\)/g)) {
+  for (const m of text.matchAll(
+    /defect\.oracle ([a-z_]+) \(([a-z_]+) for expression languages\)/g,
+  )) {
     ids.add(m[1]!)
     ids.add(m[2]!)
   }
@@ -93,10 +96,10 @@ describe('code auditor template / expression evaluation guidance', () => {
     for (const engine of ['Velocity', 'FreeMarker', 'Jinja', 'Thymeleaf', 'SpEL', 'OGNL'])
       assert.ok(system.includes(engine), `template engine ${engine} missing from guidance`)
     assert.match(system, /unauthenticated GET \/ POST/)
-    assert.match(system, /requestShape naming the parameter/)
-    assert.match(system, /sinkFile \+ sinkLine/)
+    assert.match(system, /requestTemplate carrying the parameter/)
+    assert.match(system, /guardAnchor\.sinkFile \+ sinkLine/)
     assert.match(system, /bounded arithmetic canary evaluation/)
-    assert.match(system, /proofPath ctx\.prove\.injection/)
+    assert.match(system, /proveMethod ctx\.prove\.injection/)
 
     const oracles = namedOracleIds(system)
     assert.ok(oracles.length >= 2, `expected template + expression oracle ids, got ${oracles}`)
@@ -108,20 +111,26 @@ describe('code auditor template / expression evaluation guidance', () => {
 
   it('every emit_blueprint field the prompt lists is a schema property', async () => {
     const { system } = await runAuditor([])
-    const listed = /call emit_blueprint \{([^}]+)\}/.exec(system)?.[1]
+    const listed = /emit_blueprint \{([^}]+)\} \(([^)]+)\)/.exec(system)
     assert.ok(listed, 'prompt lists the emit_blueprint fields')
-    const props = Object.keys(
-      (EMIT_BLUEPRINT_TOOL.parameters as { properties: Record<string, unknown> }).properties,
-    )
-    for (const field of listed.split(',').map(f => f.trim()))
-      assert.ok(props.includes(field), `prompt field ${field} missing from emit_blueprint schema`)
+    type Node = { properties?: Record<string, Node> }
+    const props = (EMIT_BLUEPRINT_TOOL.parameters as Node).properties ?? {}
+    for (const field of listed[1]!.split(',').map(f => f.trim()))
+      assert.ok(field in props, `prompt field ${field} missing from emit_blueprint schema`)
+    // Nested `key: a, b` groups name only properties of that sub-schema (prompt <-> schema zero drift).
+    for (const group of listed[2]!.split(';')) {
+      const [key, fields] = group.split(':').map(s => s.trim())
+      const sub = props[key!]?.properties ?? {}
+      for (const field of fields!.split(',').map(f => f.trim()))
+        assert.ok(field in sub, `prompt field ${key}.${field} missing from emit_blueprint schema`)
+    }
   })
 
   it('the emit_blueprint description names the compute_expr oracle and proof path', () => {
     const d = EMIT_BLUEPRINT_TOOL.description
     assert.match(d, /Template \/ expression evaluation/)
     assert.match(d, /compute_expr/)
-    assert.match(d, /proofPath ctx\.prove\.injection/)
+    assert.match(d, /proveMethod ctx\.prove\.injection/)
     const oracles = namedOracleIds(d)
     assert.ok(oracles.length >= 2)
     for (const id of oracles) assert.equal(NON_AUTHZ_ORACLE_FAMILY[id], 'compute_expr')
@@ -131,18 +140,18 @@ describe('code auditor template / expression evaluation guidance', () => {
     const run = await runAuditor([
       // Gate A read anchor: a blueprint cites a sink file the auditor read this run.
       { tool: 'read_source', callId: 'r1', path: 'src/render/SearchHandler.java' },
-      {
-        tool: 'emit_blueprint',
+      emitRecipe({
         vulnClass: 'ssti',
         method: 'GET',
         endpoint: '/render/search',
         sinkFile: 'src/render/SearchHandler.java',
         sinkLine: 42,
-        requestShape: 'query parameter text reaches the template renderer unescaped',
-        oracleId: 'ssti',
-        proofPath: 'ctx.prove.injection',
-        rationale: 'query text is evaluated as template source',
-      },
+        oracle: 'ssti',
+        proveMethod: 'ctx.prove.injection',
+        attackerRole: 'anonymous',
+        guardGapKind: 'unsanitized_sink',
+        dominatingPredicateKind: 'output_encoding',
+      }),
     ])
     assert.ok(
       run.results.some(r => r.includes('"enqueued":true')),
@@ -150,7 +159,7 @@ describe('code auditor template / expression evaluation guidance', () => {
     )
     assert.equal(run.units.length, 1)
     const brief = run.units[0]!.brief ?? ''
-    assert.match(brief, /Suggested oracle: ssti via ctx\.prove\.injection/)
+    assert.match(brief, /oracle ssti via mode_d_prove \(prove\.injection\)/)
     assert.match(brief, /GET \/render\/search/)
     assert.match(brief, /src\/render\/SearchHandler\.java:42/)
   })

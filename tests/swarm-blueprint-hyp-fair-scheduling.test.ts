@@ -19,8 +19,28 @@ import {
   SwarmCoordinator,
   type SwarmTranscriptSink,
 } from '../src/server/engine/swarm-coordinator.ts'
-import type { SwarmWorkerTurnDriver } from '../src/server/engine/swarm-worker.ts'
-import { BlueprintUnitQueue } from '../src/server/engine/swarm-wind-down.ts'
+import {
+  buildSwarmHunterPrompt,
+  runSwarmWorkerLoop,
+  swarmUnitFocus,
+  type SwarmWorkerHost,
+  type SwarmWorkerSummary,
+  type SwarmWorkerTurnDriver,
+} from '../src/server/engine/swarm-worker.ts'
+import {
+  BlueprintUnitQueue,
+  blueprintVerificationOutcome,
+} from '../src/server/engine/swarm-wind-down.ts'
+import {
+  BLUEPRINT_HUNTER_REPAIR_EVENT,
+  BLUEPRINT_OUTCOME_SETTLED_EVENT,
+  BLUEPRINT_REPAIR_TURN_CEILING,
+  hunterRefutationEvidence,
+  turn0RefutationEvidence,
+  type BlueprintRefutationEvidence,
+  type BlueprintTurn0Diagnostic,
+} from '../src/server/engine/swarm-blueprint-settlement.ts'
+import { tallyBridgeEmits } from '../src/server/engine/code-auditor-worker.ts'
 import {
   admitNextSwarmWorker,
   createSwarmAdmissionState,
@@ -495,5 +515,226 @@ describe('SwarmCoordinator 2-lane fair-share admission', () => {
     )
     assert.ok(!launched.some(m => m.startsWith('hyp/')), 'no quarantined hyp/* launched')
     for (const m of bpModules) assert.ok(launched.includes(m), `blueprint launched: ${m}`)
+  })
+})
+
+describe('bp/* blueprint settlement: only genuine target denials refute (no Gate-A self-poisoning)', () => {
+  const settled = (
+    stopReason: SwarmWorkerSummary['stopReason'],
+    blueprintRefutation?: BlueprintRefutationEvidence,
+  ) =>
+    blueprintVerificationOutcome({
+      stopReason,
+      confirmedFindings: 0,
+      ...(blueprintRefutation ? { blueprintRefutation } : {}),
+    })
+
+  it('stalled / max_turns / self-complete hunters without denial evidence settle inconclusive', () => {
+    for (const stop of ['complete', 'stalled', 'max_turns', 'wind_down', 'aborted'] as const)
+      assert.equal(settled(stop), 'inconclusive', stop)
+    const denial = { source: 'hunter', kind: 'kernel_refuted', code: 'control_not_denied' } as const
+    assert.equal(settled('stalled', denial), 'refuted')
+    assert.equal(
+      blueprintVerificationOutcome({
+        stopReason: 'max_turns',
+        confirmedFindings: 1,
+        blueprintRefutation: denial,
+      }),
+      'confirmed',
+      'a kernel confirmation always wins',
+    )
+  })
+
+  it('Turn-0 receipts: 401 / 403 / GraphQL FORBIDDEN / refuted codes deny; ceremony errors do not', () => {
+    const diag = (over: Partial<BlueprintTurn0Diagnostic>): BlueprintTurn0Diagnostic => ({
+      failedStage: 'probe',
+      reasonCode: 'request_shape_invalid',
+      ...over,
+    })
+    assert.deepEqual(turn0RefutationEvidence(diag({ probeStatus: 403 })), {
+      source: 'turn0',
+      kind: 'http_denial',
+      code: 'http_403',
+    })
+    assert.equal(turn0RefutationEvidence(diag({ probeStatus: 401 }))?.kind, 'http_denial')
+    assert.equal(
+      turn0RefutationEvidence(diag({ probeStatus: 200, graphqlErrorCode: 'FORBIDDEN' }))?.kind,
+      'graphql_forbidden',
+    )
+    assert.equal(
+      turn0RefutationEvidence(diag({ reasonCode: 'control_not_denied' }))?.kind,
+      'kernel_refuted',
+    )
+    for (const unexercised of [
+      diag({ reasonCode: 'claims_missing' }),
+      diag({ probeStatus: 400 }),
+      diag({ failedStage: 'prereq', reasonCode: 'preflight_no_victim_setup' }),
+    ])
+      assert.equal(turn0RefutationEvidence(unexercised), null, JSON.stringify(unexercised))
+    assert.equal(turn0RefutationEvidence(undefined), null)
+  })
+
+  it('hunter verify_finding: only refuted-class codes count, never ceremony / non-verify results', () => {
+    const rejected = (failureCode: string) =>
+      JSON.stringify({ ok: true, verified: false, confirmed: false, failureCode })
+    assert.equal(
+      hunterRefutationEvidence('verify_finding', rejected('control_not_denied'))?.code,
+      'control_not_denied',
+    )
+    for (const code of ['claims_missing', 'preflight_no_victim_setup', 'kernel_rejected'])
+      assert.equal(hunterRefutationEvidence('verify_finding', rejected(code)), null, code)
+    assert.equal(hunterRefutationEvidence('http_send', rejected('control_not_denied')), null)
+    assert.equal(
+      hunterRefutationEvidence('verify_finding', JSON.stringify({ verified: true })),
+      null,
+    )
+    assert.equal(hunterRefutationEvidence('verify_finding', 'not json'), null)
+  })
+})
+
+describe('bp/* hunter kickoff: route-module focus leads + Turn-0 repair handoff', () => {
+  const knowledge = () =>
+    buildAppKnowledgeIndex({ routes: [route(A, 'POST', '/api/trpc/team.delete')] })
+  const host = (events: Array<[string, Readonly<Record<string, unknown>>]>): SwarmWorkerHost => ({
+    blackboard: new SwarmBlackboard(),
+    knowledge: knowledge(),
+    routeCatalog: '(none)',
+    onSeamEvent: (kind, detail) => void events.push([kind, detail]),
+    spawnWorker: () => ({ accepted: false, reason: 'disabled' }),
+    isOriginQuarantined: () => false,
+    turnBudgetExhausted: () => false,
+  })
+  const RECEIPT: BlueprintTurn0Diagnostic = {
+    failedStage: 'probe',
+    reasonCode: 'claims_missing',
+    probeStatus: 400,
+    method: 'post',
+    pathTemplate: '/api/trpc/team.delete',
+  }
+  const bpUnitOf = (turn0Diagnostic?: BlueprintTurn0Diagnostic) => ({
+    origin: A,
+    module: 'bp/1/bfla',
+    claimKey: swarmClaimKey(A, 'bp/1/bfla'),
+    routeModule: 'api/trpc/team',
+    ...(turn0Diagnostic ? { turn0Diagnostic } : {}),
+  })
+
+  it('a bp/* hunter gets the role premises / paired actions of its endpoint route module', () => {
+    const unit = bpUnitOf()
+    const prompt = buildSwarmHunterPrompt(
+      {
+        workerId: 'h1',
+        role: 'hunter',
+        brief: '',
+        focus: swarmUnitFocus(unit, unit.claimKey),
+        maxTurns: 10,
+      },
+      knowledge(),
+    )
+    const kickoff = String(prompt.kickoff.content)
+    assert.match(kickoff, /High-signal leads in api\/trpc\/team/)
+    assert.match(kickoff, /tRPC mutation team\.delete/)
+    assert.doesNotMatch(kickoff, /Turn-0 recipe receipt/, 'no receipt => no repair block')
+  })
+
+  it('a Turn-0 receipt leads the repair hunter, caps it at 8 turns, and a stall settles inconclusive', async () => {
+    const unit = bpUnitOf(RECEIPT)
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const kickoffs: string[] = []
+    const summary = await runSwarmWorkerLoop({
+      spec: {
+        workerId: 'h_repair',
+        role: 'hunter',
+        brief: '',
+        focus: swarmUnitFocus(unit, unit.claimKey),
+        maxTurns: 40,
+      },
+      host: host(events),
+      onTurn: () => undefined,
+      driver: async req => {
+        if (req.turn === 1) kickoffs.push(String(req.messages[0]?.content))
+        return {
+          actions: [{ tool: 'read_source', callId: `r${req.turn}`, path: `src/f${req.turn}.ts` }],
+        }
+      },
+      executeTool: async () => JSON.stringify({ ok: true, lines: [] }),
+    })
+    assert.match(kickoffs[0]!, /Turn-0 recipe receipt/)
+    assert.match(kickoffs[0]!, /stage probe failed with claims_missing; probe HTTP 400/)
+    assert.equal(summary.stopReason, 'max_turns')
+    assert.equal(summary.turnsUsed, BLUEPRINT_REPAIR_TURN_CEILING)
+    assert.equal(summary.blueprintRefutation, undefined)
+    const launched = events.find(([k]) => k === BLUEPRINT_HUNTER_REPAIR_EVENT)?.[1]
+    assert.equal(launched?.repairTurns, BLUEPRINT_REPAIR_TURN_CEILING)
+    assert.equal(launched?.reasonCode, 'claims_missing')
+    const outcome = events.filter(([k]) => k === BLUEPRINT_OUTCOME_SETTLED_EVENT)
+    assert.equal(outcome.length, 1)
+    assert.equal(outcome[0]![1].outcome, 'inconclusive')
+  })
+
+  it('a hunter verify rejected with a refuted-class code settles refuted', async () => {
+    const unit = bpUnitOf()
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const summary = await runSwarmWorkerLoop({
+      spec: {
+        workerId: 'h_refute',
+        role: 'hunter',
+        brief: '',
+        focus: swarmUnitFocus(unit, unit.claimKey),
+        maxTurns: 3,
+      },
+      host: host(events),
+      onTurn: () => undefined,
+      driver: async req => ({
+        actions: [
+          req.turn === 1
+            ? { tool: 'verify_finding', callId: 'v1', scriptRunId: 'sr_1' }
+            : { tool: 'complete', callId: `c${req.turn}`, reason: 'done' },
+        ],
+      }),
+      executeTool: async () =>
+        JSON.stringify({
+          ok: true,
+          tool: 'verify_finding',
+          verified: false,
+          confirmed: false,
+          failureCode: 'control_not_denied',
+        }),
+    })
+    assert.deepEqual(summary.blueprintRefutation, {
+      source: 'hunter',
+      kind: 'kernel_refuted',
+      code: 'control_not_denied',
+    })
+    assert.equal(blueprintVerificationOutcome(summary), 'refuted')
+    const settledEvent = events.find(([k]) => k === BLUEPRINT_OUTCOME_SETTLED_EVENT)?.[1]
+    assert.equal(settledEvent?.outcome, 'refuted')
+    assert.equal(settledEvent?.refutationSource, 'hunter')
+  })
+})
+
+describe('Code Auditor bridge mission admission tally', () => {
+  it('counts every offered blueprint as emitted or under its refusal code (pre-Gate-A cap included)', () => {
+    const emit = { tool: 'emit_blueprint' }
+    const tally = tallyBridgeEmits(
+      [{ tool: 'read_source', path: 'a.ts' }, emit, emit, emit, emit],
+      [
+        '{"ok":true}',
+        JSON.stringify({ ok: true, enqueued: true }),
+        JSON.stringify({ ok: false, error: 'UNREAD_SINK_FILE' }),
+        JSON.stringify({ ok: true, enqueued: false, reason: 'duplicate' }),
+      ],
+      2,
+    )
+    assert.deepEqual(tally, {
+      blueprintsOffered: 6,
+      blueprintsEmitted: 1,
+      rejectedByReason: {
+        bridge_mission_cap: 2,
+        UNREAD_SINK_FILE: 1,
+        duplicate: 1,
+        not_enqueued: 1,
+      },
+    })
   })
 })

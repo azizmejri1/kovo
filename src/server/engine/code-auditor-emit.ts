@@ -1,30 +1,33 @@
 /**
  * C30 CAM blueprint emission: the `emit_blueprint` schema and its single admission path for every Code Auditor mission
- * worker. One candidate walks, in order:
- *   1. field validation + entrypoint binding (`actionId` must be a paired live Next-Action id; a source-only
- *      `'use server'` export named by `exportName` + `page` is paired on demand by `pairNextActionOnDemand`);
+ * worker. Since C34 the tool's arguments ARE one `kovo.cam.recipe/v1` draft (`CAM_RECIPE_JSON_SCHEMA`). One candidate
+ * walks, in order:
+ *   1. `canonicalizeRecipeDraft` (fail-closed: a refused draft emits `swarm.code_auditor.recipe_rejected_pre_gate`)
+ *      + entrypoint binding (a `next_action` recipe's `wireTarget.operation` must be a paired live Next-Action id, or a
+ *      source-only `'use server'` export on the `endpoint` page paired on demand by `pairNextActionOnDemand`);
  *   2. Gate A (`admitBlueprintGateA`: read anchor, dead module, root-cause saturation, refuted-pattern damper);
- *   3. Gate B (`runFlashSkeptic`) on high-value (Tier A / D mission) or borderline (cites a guard chain) candidates;
- *   4. enqueue on the `SwarmBlackboard` as a `bp/*` unit a live hunter proves or refutes with `verify_finding`.
+ *   3. Gate B (`runFlashSkeptic`, bound to the recipe's guard gap + clean-twin invariant) on high-value (Tier A / D
+ *      mission) or borderline (cites a guard chain) candidates;
+ *   4. enqueue on the `SwarmBlackboard` as a `bp/*` unit carrying the full typed recipe; a live hunter proves or
+ *      refutes it with `verify_finding`.
  * Blueprints are leads, never findings: the kernel still settles every verdict.
  */
 import type { Tool } from '@earendil-works/pi-ai'
-import { arr, num, obj, opt, str as strSchema } from '@earendil-works/pi-schema'
 import {
   AUTH_TAKEOVER_ORACLE,
   AUTH_TAKEOVER_PROOF_PATH,
   AUTH_TAKEOVER_WIRE_RULES,
 } from '../verify/compiler/auth-takeover-hints.ts'
-import { isMissingAuthClass } from '../verify/compiler/missing-auth-hints.ts'
 import { NON_AUTHZ_ORACLE_FAMILY } from '../verify/compiler/non-authz-trace-verify.ts'
-import {
-  NON_AUTHZ_PROVE_SDK_METHODS,
-  UNIVERSAL_PROVE_SDK_METHODS,
-} from '../verify/script/plain-reproducer-shim.ts'
 import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import { pseudoModuleEndpointHint } from './blueprint-endpoint-guard.ts'
 import type { CodeAuditorMissionTier } from './code-auditor-missions.ts'
-import { posixRepoPath } from './code-auditor-missions.ts'
+import { BLUEPRINT_PROOF_PATHS, posixRepoPath, proofRef } from './code-auditor-missions.ts'
+import {
+  CAM_RECIPE_JSON_SCHEMA,
+  canonicalizeRecipeDraft,
+  type CamVerificationRecipeV1,
+} from './code-auditor-recipe.ts'
 import {
   runFlashSkeptic,
   type SkepticLlmPort,
@@ -35,7 +38,11 @@ import {
   type OnDemandFetchText,
   type PairChunkCache,
 } from './next-action-on-demand.ts'
-import { routeModuleOf, type SwarmBlackboard } from './swarm-blackboard.ts'
+import {
+  routeModuleOf,
+  type SwarmBlackboard,
+  type SwarmExploitBlueprint,
+} from './swarm-blackboard.ts'
 import { admitBlueprintGateA, type BlueprintGateLedger } from './swarm-blueprint-gate.ts'
 import {
   LIVE_ACTION_PREMISE_REBOUND_EVENT,
@@ -43,6 +50,9 @@ import {
 } from './tools/verify-finding-premises.ts'
 import { swarmModuleIsDead } from './swarm-unit-planning.ts'
 import type { SwarmWorkerAction } from './swarm-worker.ts'
+
+// Re-exported from the import-graph leaf (`code-auditor-recipe.ts` reads them through this module).
+export { BLUEPRINT_PROOF_PATHS, proofRef }
 
 /**
  * Bind an auditor-facing oracle id to the runtime oracle table: it must route to the host `compute_expr` custody family
@@ -56,13 +66,6 @@ function computeExprOracle(id: string): string {
 export const TEMPLATE_EVAL_ORACLE = computeExprOracle('ssti')
 export const EXPRESSION_EVAL_ORACLE = computeExprOracle('code_eval')
 
-/** Staged `ctx.prove.*` SDK methods a blueprint may name as its verification path (AuthZ universal + non-AuthZ). */
-export const BLUEPRINT_PROOF_PATHS: readonly string[] = Object.freeze([
-  ...UNIVERSAL_PROVE_SDK_METHODS,
-  ...NON_AUTHZ_PROVE_SDK_METHODS,
-])
-export const proofRef = (method: string): string => `ctx.prove.${method}`
-
 /**
  * Track 3 auth-state-machine lane of the auditor rules: an account-takeover / session-fixation / invite / reset
  * transition becomes an `auth_state_machine` blueprint proven by `ctx.prove.authTakeover` (high_impact coverage).
@@ -70,46 +73,31 @@ export const proofRef = (method: string): string => `ctx.prove.${method}`
 export const AUTH_STATE_MACHINE_LANE =
   'Track 3 (auth state machine / account takeover): when an invite accept, password reset, email change, session ' +
   'or token exchange, role promotion or impersonation handler trusts a caller-supplied flag, id or token to move the ' +
-  `caller into a privileged state, emit_blueprint with vulnClass and oracleId ${AUTH_TAKEOVER_ORACLE}, the exact ` +
-  'method and transition route, requestShape naming the flawed parameter and a read the caller is denied before the ' +
-  `transition, sinkFile + sinkLine at the state write, and proofPath ${AUTH_TAKEOVER_PROOF_PATH} (${AUTH_TAKEOVER_WIRE_RULES})\n`
+  `caller into a privileged state, emit_blueprint with vulnClass and defect.oracle ${AUTH_TAKEOVER_ORACLE}, the ` +
+  'exact method and transition route, requestTemplate carrying the flawed parameter, a readbackStep the caller is ' +
+  'denied before the transition, guardAnchor.sinkFile + sinkLine at the state write, and proveMethod ' +
+  `${AUTH_TAKEOVER_PROOF_PATH} (${AUTH_TAKEOVER_WIRE_RULES})\n`
 
 export const EMIT_BLUEPRINT_TOOL = {
   name: 'emit_blueprint' as const,
   description:
-    'Code Auditor only: stream one Exploit Blueprint (a source-traced sink reachable from a live entrypoint) onto the ' +
-    'shared SwarmBlackboard. A live hunter claims it immediately and proves or refutes it with verify_finding; keep ' +
-    'auditing and emit the next one. Highest-risk first. Deduped by (method, endpoint, vulnClass, sinkFile); sinkFile ' +
-    'must be a file you read. actionId must be a paired Next-Action id; for a source-only Server Action pass ' +
-    'exportName + page instead (the host pairs its live id). operation names a tRPC procedure or GraphQL field; ' +
-    'proofPath names the ctx.prove.* method that verifies it. traceChain / guardChain cite "file:line" hops you read ' +
-    '(entry -> sink; the checks you judged ineffective); helperSymbol names the vulnerable helper the sink sits in. ' +
-    'Template / expression evaluation (user input reaching a template renderer, macro or expression evaluator): ' +
-    `vulnClass and oracleId ${TEMPLATE_EVAL_ORACLE} (${EXPRESSION_EVAL_ORACLE} for expression languages), proofPath ` +
-    'ctx.prove.injection (host compute_expr bounded arithmetic canary evaluation), requestShape naming the exact ' +
-    'parameter and where it travels.',
-  parameters: obj({
-    vulnClass: strSchema(),
-    method: strSchema(),
-    endpoint: strSchema(),
-    sinkFile: strSchema(),
-    sinkLine: opt(num()),
-    origin: opt(strSchema()),
-    authGap: opt(strSchema()),
-    actionId: opt(strSchema()),
-    exportName: opt(strSchema()),
-    page: opt(strSchema()),
-    operation: opt(strSchema()),
-    requestShape: opt(strSchema()),
-    proofPath: opt(strSchema()),
-    oracleId: opt(strSchema()),
-    traceChain: opt(arr(strSchema())),
-    guardChain: opt(arr(strSchema())),
-    helperSymbol: opt(strSchema()),
-    guardFile: opt(strSchema()),
-    evidenceKind: opt(strSchema()),
-    rationale: opt(strSchema()),
-  }),
+    'Code Auditor only: stream one Exploit Blueprint as a kovo.cam.recipe/v1 verification recipe (a source-traced ' +
+    'sink reachable from a live entrypoint) onto the shared SwarmBlackboard. A live hunter claims it immediately and ' +
+    'proves or refutes it with verify_finding; keep auditing and emit the next one. Highest-risk first. Deduped by ' +
+    '(method, endpoint, vulnClass, sinkFile); guardAnchor.sinkFile must be a file you read. wireTarget: transport + ' +
+    'real HTTP verb + origin-relative endpoint; operation names the GraphQL field, the tRPC procedure, or for a ' +
+    'next_action Server Action the paired Next-Action id (a source-only export name on its page endpoint is paired by ' +
+    'the host). defect.proveMethod names the ctx.prove.* method that verifies it. guardAnchor.traceChain / guardChain ' +
+    'cite "file:line" hops you read (entry -> sink; the checks you judged ineffective); handlerSymbol names the ' +
+    'vulnerable handler / helper the sink sits in. cleanTwinFalsifier names the dominating predicate that would clear ' +
+    'the lead. Template / expression evaluation (user input reaching a template renderer, macro or expression ' +
+    `evaluator): vulnClass and defect.oracle ${TEMPLATE_EVAL_ORACLE} (${EXPRESSION_EVAL_ORACLE} for expression ` +
+    `languages), proveMethod ${proofRef('injection')} (host compute_expr bounded arithmetic canary evaluation), ` +
+    'requestTemplate carrying the exact parameter where it travels.',
+  // Lazy: the recipe schema is bound at first use rather than at module evaluation.
+  get parameters(): typeof CAM_RECIPE_JSON_SCHEMA {
+    return CAM_RECIPE_JSON_SCHEMA
+  },
 } satisfies Tool
 
 /** Run-scoped admission ports shared by every mission worker (`code-auditor-cam.ts` builds them once per run). */
@@ -160,26 +148,6 @@ export const ok = (data: Record<string, unknown>): string => JSON.stringify({ ok
 export const fail = (error: string, detail: string): string =>
   JSON.stringify({ ok: false, error, detail })
 
-/** Default suggestion for a paired Server Action AuthZ blueprint with no proofPath (host 2x witness replay). */
-const SERVER_ACTION_WITNESS_SUGGESTION =
-  'tenancy_canary / intra_tenant_rbac_bfla witness replay via run_sandbox_script ctx.nextAction + ' +
-  'verify_finding({ scriptRunId })'
-
-/**
- * Fold an endpoint's raw `?k=v` query (never silently dropped) into the blueprint request shape as `query <raw>`,
- * unless the shape already carries it. The endpoint itself stays normalized without the query.
- */
-export function foldEndpointQuery(
-  rawEndpoint: string | undefined,
-  requestShape: string | undefined,
-): { readonly endpoint: string | undefined; readonly requestShape: string | undefined } {
-  const q = rawEndpoint?.indexOf('?') ?? -1
-  const endpoint = q >= 0 ? rawEndpoint!.slice(0, q) : rawEndpoint
-  const rawQuery = q >= 0 ? rawEndpoint!.slice(q + 1).trim() : ''
-  if (!rawQuery || requestShape?.includes(rawQuery)) return { endpoint, requestShape }
-  return { endpoint, requestShape: [requestShape, `query ${rawQuery}`].filter(Boolean).join('; ') }
-}
-
 /** `file:line` citations of a chain argument (malformed hops dropped). */
 function locationsOf(raw: unknown): SkepticLocation[] {
   if (!Array.isArray(raw)) return []
@@ -210,34 +178,37 @@ function rebindPaired(
   return actionId ? { actionId } : {}
 }
 
+/** A live Next-Action id is a hex build hash (structural shape; an export name never matches it). */
+const NEXT_ACTION_ID_RE = /^[0-9a-f]{40,}$/i
+
 /**
- * Bind the entrypoint: `actionId` must be a paired live Next-Action id (exact case restored from the surface); a
- * source-only export (`exportName` + `page`) is paired on demand (one page GET + chunk lookup). Unpairable exports
- * stay source-only leads (the hunter's brief names the export).
+ * Bind a `next_action` recipe's entrypoint: `wireTarget.operation` is either a paired live Next-Action id (exact case
+ * restored from the surface) or a source-only export on the `endpoint` page, paired on demand (one page GET + chunk
+ * lookup). An unknown id fails closed; an unpairable export stays a source-only lead (the recipe names the export).
  */
 async function resolveActionId(
   host: BlueprintEmitHost,
   admission: BlueprintAdmission,
-  action: SwarmWorkerAction,
+  recipe: CamVerificationRecipeV1,
   origin: string,
 ): Promise<{ readonly actionId?: string } | { readonly error: string }> {
-  const rawId = text(action.actionId)?.toLowerCase()
+  const op = recipe.wireTarget.operation
+  if (recipe.wireTarget.transport !== 'next_action' || !op) return {}
   const actions = host.knowledge.surface.serverActions
-  if (rawId) {
-    const paired = actions.find(a => a.actionId && a.actionId.toLowerCase() === rawId)
-    if (paired) return rebindPaired(host, admission, paired)
+  const paired = actions.find(a => a.actionId && a.actionId.toLowerCase() === op.toLowerCase())
+  if (paired) return rebindPaired(host, admission, paired)
+  if (NEXT_ACTION_ID_RE.test(op))
     return {
       error: fail(
         'UNKNOWN_ACTION_ID',
-        'actionId must be a paired Next-Action id; for a source-only export pass exportName + page instead',
+        'wireTarget.operation must be a paired Next-Action id, or the source-only export name on its page endpoint',
       ),
     }
-  }
-  const exportName = text(action.exportName)
-  const page = text(action.page)
-  if (!exportName || !page || !admission.fetchText) return {}
+  const exportName = op
+  const page = recipe.wireTarget.endpoint
   const known = actions.find(a => a.actionId && a.exportName === exportName && a.page === page)
   if (known) return rebindPaired(host, admission, known)
+  if (!admission.fetchText) return {}
   const res = await pairNextActionOnDemand(
     { origin, page, exportName },
     {
@@ -263,43 +234,16 @@ async function resolveActionId(
     : {}
 }
 
-/** Request shape + oracle text of a blueprint (`proofPath` must be a staged `ctx.prove.*` method). */
-function shapeOf(
-  action: SwarmWorkerAction,
-  vulnClass: string,
-  actionId: string | undefined,
-): { readonly requestShape?: string; readonly oracleId?: string } | { readonly error: string } {
-  const rawProof = text(action.proofPath)?.replace(/^(ctx\.)?prove\./, '')
-  if (rawProof !== undefined && !BLUEPRINT_PROOF_PATHS.includes(rawProof))
-    return {
-      error: fail(
-        'INVALID_ARGS',
-        `proofPath must be one of: ${BLUEPRINT_PROOF_PATHS.map(proofRef).join(', ')}`,
-      ),
-    }
-  const operation = text(action.operation)
-  const exportName = !actionId ? text(action.exportName) : undefined
-  const requestShape = [
-    actionId ? `header Next-Action: ${actionId}` : '',
-    exportName ? `source-only Server Action export ${exportName}` : '',
-    operation ? `operation ${operation}` : '',
-    text(action.requestShape) ?? '',
-  ]
-    .filter(Boolean)
-    .join('; ')
-  const oracle = text(action.oracleId)
-  const proof = rawProof !== undefined ? proofRef(rawProof) : undefined
-  // A paired Server Action AuthZ blueprint without a proof path defaults to the host witness replay (never forced
-  // onto ctx.prove.mutation); CWE-306 keeps its own Mode D recipe in the brief.
-  const witness =
-    actionId && !oracle && !proof && !isMissingAuthClass(vulnClass)
-      ? SERVER_ACTION_WITNESS_SUGGESTION
-      : undefined
-  const oracleId = oracle && proof ? `${oracle} via ${proof}` : (oracle ?? proof ?? witness)
-  return { ...(requestShape ? { requestShape } : {}), ...(oracleId ? { oracleId } : {}) }
+/** The run's tRPC mount: the shared prefix of a discovered procedure path (`<mount>/<procedure>`). */
+function trpcMountOf(knowledge: AppKnowledgeIndex): string | undefined {
+  for (const p of knowledge.surface.trpcProcedures)
+    if (p.path.endsWith(`/${p.procedure}`)) return p.path.slice(0, -p.procedure.length - 1)
+  return undefined
 }
 
-/** Validate, pair, gate (A, then B when high-value / borderline) and enqueue one `emit_blueprint` call. */
+export const RECIPE_REJECTED_PRE_GATE = 'swarm.code_auditor.recipe_rejected_pre_gate'
+
+/** Canonicalize, pair, gate (A, then B when high-value / borderline) and enqueue one `emit_blueprint` recipe. */
 export async function serveEmitBlueprint(
   host: BlueprintEmitHost,
   admission: BlueprintAdmission,
@@ -307,44 +251,58 @@ export async function serveEmitBlueprint(
   action: SwarmWorkerAction,
 ): Promise<string> {
   const { workerId } = scope
-  const vulnClass = text(action.vulnClass)
-    ?.toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-  const method = text(action.method)?.toUpperCase()
-  const rawEndpoint = text(action.endpoint)
-  const endpoint = foldEndpointQuery(rawEndpoint, undefined).endpoint
-  const sinkFile = text(action.sinkFile)
-  if (!vulnClass || !method || !/^[A-Z]+$/.test(method) || !endpoint?.startsWith('/') || !sinkFile)
+  const { tool: _tool, callId: _callId, ...draft } = action
+  const trpcMount = trpcMountOf(host.knowledge)
+  const canon = canonicalizeRecipeDraft(draft, {
+    repoDir: admission.repoDir,
+    graphqlMountByOp: host.knowledge.graphqlMountByOp,
+    graphqlMounts: host.knowledge.surface.graphqlMounts,
+    ...(trpcMount ? { trpcMount } : {}),
+  })
+  if (!canon.ok) {
+    host.onEvent(RECIPE_REJECTED_PRE_GATE, { workerId, code: canon.code, field: canon.field })
     return fail(
-      'INVALID_ARGS',
-      'emit_blueprint needs vulnClass, an HTTP method, an endpoint path starting with /, and sinkFile',
+      'RECIPE_REJECTED',
+      `${canon.code} at ${canon.field}: emit_blueprint takes one kovo.cam.recipe/v1 recipe`,
     )
+  }
+  let recipe = canon.recipe
+  const vulnClass = recipe.defect.vulnClass.toLowerCase().replace(/[^a-z0-9]+/g, '_')
+  const { method } = recipe.wireTarget
+  // The blueprint key never carries a query; the recipe keeps its full wire endpoint.
+  const endpoint = recipe.wireTarget.endpoint.split('?')[0]!
   const pseudo = pseudoModuleEndpointHint(endpoint, host.knowledge)
   if (pseudo) {
     host.onEvent('swarm.code_auditor.pseudo_endpoint_refused', { workerId, vulnClass, method })
     return fail('PSEUDO_MODULE_ENDPOINT', pseudo)
   }
-  const origin = text(action.origin)?.toLowerCase() ?? host.origins[0]
+  const origin = recipe.wireTarget.origin?.toLowerCase() ?? host.origins[0]
   if (!origin || !host.origins.includes(origin))
     return fail('OUT_OF_SCOPE', `origin must be one of: ${host.origins.join(', ') || '(none)'}`)
-  const bound = await resolveActionId(host, admission, action, origin)
+  const bound = await resolveActionId(host, admission, recipe, origin)
   if ('error' in bound) return bound.error
-  const shaped = shapeOf(action, vulnClass, bound.actionId)
-  if ('error' in shaped) return shaped.error
-  const line = action.sinkLine
-  const sinkLine = typeof line === 'number' && Number.isInteger(line) && line > 0 ? line : undefined
-  const guardFile = text(action.guardFile)
-  const evidenceKind = text(action.evidenceKind)
+  recipe = {
+    ...recipe,
+    wireTarget: {
+      ...recipe.wireTarget,
+      origin,
+      ...(bound.actionId ? { operation: bound.actionId } : {}),
+    },
+  }
+  const anchor = recipe.guardAnchor
+  const { sinkLine } = anchor
+  const guardFile = anchor.siblingGuardFile
+  const evidenceKind = anchor.guardGapKind
   const gateA = admitBlueprintGateA(
     {
       vulnClass,
       origin,
       method,
       endpoint,
-      sinkFile,
-      ...(sinkLine !== undefined ? { sinkLine } : {}),
+      sinkFile: anchor.sinkFile,
+      sinkLine,
       ...(guardFile ? { guardFile } : {}),
-      ...(evidenceKind ? { evidenceKind } : {}),
+      evidenceKind,
       emittedBy: workerId,
     },
     {
@@ -363,17 +321,20 @@ export async function serveEmitBlueprint(
   })
   if (!gateA.admitted) return fail(gateA.reason, gateA.detail)
   const { rootCauseKey } = gateA
-  const traceChain = locationsOf(action.traceChain)
-  const guardChain = locationsOf(action.guardChain)
+  const traceChain = locationsOf(anchor.traceChain)
+  const guardChain = locationsOf(anchor.guardChain)
+  const { dominatingPredicateKind } = recipe.cleanTwinFalsifier
   if (admission.skeptic && (HIGH_VALUE_TIERS.has(scope.tier) || guardChain.length > 0)) {
     const verdict = await runFlashSkeptic(
       {
         vulnClass,
         sinkFile: gateA.blueprint.sinkFile,
-        ...(sinkLine !== undefined ? { sinkLine } : {}),
+        sinkLine,
         traceChain,
         guardChain,
-        ...(text(action.rationale) ? { rationale: text(action.rationale) } : {}),
+        guardGapKind: anchor.guardGapKind,
+        dominatingPredicateKind,
+        rationale: `clean twin: ${recipe.cleanTwinFalsifier.expectedCleanBehavior}`,
       },
       { repoDir: admission.repoDir, llm: admission.skeptic },
     )
@@ -382,6 +343,11 @@ export async function serveEmitBlueprint(
       tier: scope.tier,
       decision: verdict.decision,
       failSafe: verdict.failSafe === true,
+      ...(verdict.invariantMatched !== undefined
+        ? { invariantMatched: verdict.invariantMatched }
+        : {}),
+      ...(verdict.citedPredicateKind ? { citedPredicateKind: verdict.citedPredicateKind } : {}),
+      dominatingPredicateKind,
       sliceBytes: verdict.sliceBytes,
       omittedLocations: verdict.omittedLocations,
       costUsd: verdict.costUsd,
@@ -397,22 +363,22 @@ export async function serveEmitBlueprint(
       )
     }
   }
-  const authGap = text(action.authGap)
-  const rationale = text(action.rationale)
-  const shape = foldEndpointQuery(rawEndpoint, shaped.requestShape).requestShape
-  const outcome = host.blackboard.enqueueBlueprintUnit({
+  // The full typed recipe rides the blueprint (the board forwards the object verbatim to hunters / listeners).
+  const blueprint: SwarmExploitBlueprint & { readonly recipe: CamVerificationRecipeV1 } = {
     vulnClass,
     origin,
     method,
     endpoint,
     sinkFile: gateA.blueprint.sinkFile,
-    ...(sinkLine !== undefined ? { sinkLine } : {}),
-    ...(authGap ? { authGap } : {}),
-    ...(shape ? { requestShape: shape } : {}),
-    ...(shaped.oracleId ? { oracleId: shaped.oracleId } : {}),
-    ...(rationale ? { rationale } : {}),
+    sinkLine,
+    authGap: anchor.guardGapKind,
+    oracleId: recipe.defect.oracle,
+    ...(guardFile ? { guardFile } : {}),
+    evidenceKind,
     emittedBy: workerId,
-  })
+    recipe,
+  }
+  const outcome = host.blackboard.enqueueBlueprintUnit(blueprint)
   if (!outcome.enqueued) {
     admission.ledger.noteResolved(rootCauseKey)
     if (outcome.reason === 'duplicate') return ok({ enqueued: false, reason: 'duplicate' })
@@ -427,14 +393,13 @@ export async function serveEmitBlueprint(
     sinkFile: gateA.blueprint.sinkFile,
     vulnClass,
     ...(guardFile ? { guardFile } : {}),
-    ...(evidenceKind ? { evidenceKind } : {}),
+    evidenceKind,
   })
-  const helperSymbol = text(action.helperSymbol)
   admission.admitted.set(`${method} ${endpoint}`, {
     vulnClass,
     sinkFile: gateA.blueprint.sinkFile,
-    ...(sinkLine !== undefined ? { sinkLine } : {}),
-    ...(helperSymbol ? { helperSymbol } : {}),
+    sinkLine,
+    helperSymbol: anchor.handlerSymbol,
   })
   scope.emitted += 1
   host.onEvent(CODE_AUDITOR_BLUEPRINTS_EMITTED, {
@@ -443,6 +408,8 @@ export async function serveEmitBlueprint(
     vulnClass,
     module: outcome.unit.module,
     tier: scope.tier,
+    transport: recipe.wireTarget.transport,
+    verifyMode: recipe.defect.verifyMode,
   })
   return ok({ enqueued: true, unit: outcome.unit.module, emitted: scope.emitted })
 }

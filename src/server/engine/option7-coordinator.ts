@@ -64,6 +64,7 @@ import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 import { routeModuleOf, SwarmBlackboard, type SwarmConfirmedFinding } from './swarm-blackboard.ts'
 import { runSwarm, type SwarmTranscriptSink } from './swarm-coordinator.ts'
+import { blueprintTurn0Ports } from './swarm-blueprint-turn0.ts'
 import { resolveSwarmRunProgress } from './swarm-wind-down.ts'
 import {
   assertCodeAuditorToolSurface,
@@ -468,6 +469,8 @@ class SwarmEngineSession implements Option7ToolContext {
         transcript,
         blackboard,
         codeAuditor: this.codeAuditorLaunch(turnDriverFor, knowledge, poolMax, maxTotalTurns),
+        // `$0` Turn-0 recipe lane: run principals + PersonaObjectLedger slot binding + CapturedWireVault tRPC envelope.
+        blueprintTurn0: blueprintTurn0Ports(this.deps),
         autorizeDossiers: dossiers,
         preConfirmed,
         breaker: this.deps.hostBreaker ?? null,

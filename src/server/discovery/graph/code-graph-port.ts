@@ -29,6 +29,8 @@ export interface CodeGraphPort {
   findCallers(symbol: string, opts?: { limit?: number }): readonly CodeCallSite[]
   resolveRouteHandler(routeHint: string): readonly RouteHandlerBinding[]
   traceMiddlewareChain(file: string, symbol: string): readonly MiddlewareStep[]
+  /** Methods declared in class `container` (in `file` when given), source order; optional for external adapters. */
+  membersOf?(container: string, file?: string): readonly CodeSymbolDef[]
   stats(): CodeGraphStats
 }
 export interface CodeGraphOptions {
@@ -37,6 +39,8 @@ export interface CodeGraphOptions {
   maxFiles?: number; maxFileBytes?: number; maxTotalBytes?: number
 }
 
+/** Lines one parameter list may span (`name(\n  @Args() a: T,\n): R {`); longer headers stay unindexed. */
+export const MAX_SIGNATURE_LINES = 24 // kovo-cap: physical:signature-header-lines
 const MAX_WALK_ENTRIES = 50_000; const MAX_LINES_PER_FILE = 20_000; const MAX_LINE_CHARS = 4096; const MAX_RECORDS = 200_000; const DEFAULT_LIMIT = 200
 const SKIP_DIRS = new Set(['node_modules', 'vendor', 'dist', 'build', 'out', 'coverage', 'target', '__pycache__', 'venv', 'tmp', 'log', 'bower_components'])
 const LANG_BY_EXT: Record<string, CodeLanguage> = { py: 'python', rb: 'ruby', go: 'go', php: 'php', java: 'java',
@@ -129,12 +133,36 @@ function stripCode(line: string, lang: CodeLanguage): string {
   return lang === 'python' || lang === 'ruby' ? noStr.replace(/#.*$/, '') : noStr.replace(/\/\/.*$/, '').replace(/^\s*(?:\/?\*|#).*$/, '')
 }
 
+/**
+ * Balanced parameter list opening at the first `(` of 0-based line `i` and spanning <= `MAX_SIGNATURE_LINES` lines: its
+ * inner text (strings / comments blanked), 0-based end line, and the text after its closing `)`.
+ */
+export function signatureAt(file: string, lines: readonly string[], i: number): { params: string; end: number; tail: string } | undefined {
+  const lang = languageOf(file) ?? 'typescript'; let depth = 0; let params = ''
+  for (let j = i; j < lines.length && j - i < MAX_SIGNATURE_LINES; j++) {
+    const s = stripCode((lines[j] ?? '').slice(0, MAX_LINE_CHARS), lang)
+    for (let k = j === i ? Math.max(0, s.indexOf('(')) : 0; k < s.length; k++) {
+      const ch = s[k]!
+      if (ch === ')' && depth === 1) return { params, end: j, tail: s.slice(k + 1) }
+      if (depth > 0) params += ch
+      depth += ch === '(' ? 1 : ch === ')' ? -1 : 0
+    }
+    if (depth <= 0) return undefined
+    params += '\n'
+  }
+  return undefined
+}
+/** GraphQL object type a `@Resolver(...)` argument names (`() => T`, `of => T`, `T`, `'T'`). */
+const resolverOf = (args: string): string | undefined =>
+  strings(args)[0] || /=>\s*\[?([\w$]+)/.exec(args)?.[1] || /^\s*([\w$]+)\s*(?:,|$)/.exec(args)?.[1] || undefined
+
 function indexFile(file: string, content: string, lang: CodeLanguage, idx: Index): void {
   const lines = content.split('\n')
   if (lines.length > MAX_LINES_PER_FILE) { idx.truncated = true; lines.length = MAX_LINES_PER_FILE }
   const receivers = new Map<string, { prefix: string; steps: MiddlewareStep[] }>(); const aliases = new Map<string, string>()
   const frames: Array<{ indent: number; prefix: string; steps: MiddlewareStep[] }> = []; const gqlFields: RouteRec[] = []
   let cls: string | undefined; let caller: string | undefined; let gqlType: string | undefined; let pendingPrefix: string | undefined
+  let paramUntil = 0; let gqlOwner: string | undefined; let pendingGqlOwner: string | undefined
   let classPrefix = ''; let pendingRoutes: PendingRoute[] = []; let pendingSteps: MiddlewareStep[] = []; let trpc: Array<{ indent: number; key: string }> = []
   const nextPath = lang === 'typescript' ? nextRoutePath(file) : undefined
   const serverActions = lang === 'typescript' && /^\s*(?:\/\/[^\n]*\n\s*)*['"]use server['"]/.test(content)
@@ -157,13 +185,15 @@ function indexFile(file: string, content: string, lang: CodeLanguage, idx: Index
     idx.defs.push({ symbol, kind, language: lang, file, line: n, ...(container ? { container } : {}) })
     const owner = container ? { container } : {}
     if (kind === 'class') {
-      cls = symbol; classPrefix = pendingPrefix ?? ''; pendingPrefix = undefined
+      cls = symbol; classPrefix = pendingPrefix ?? ''; pendingPrefix = undefined; gqlOwner = pendingGqlOwner; pendingGqlOwner = undefined
       for (const r of pendingRoutes) classPrefix = joinPath(classPrefix, r.path)
       for (const s of pendingSteps) addStep({ ...s, scope: 'class', container: symbol })
     } else {
-      caller = symbol
+      caller = symbol; paramUntil = (signatureAt(file, lines, n - 1)?.end ?? n - 1) + 1 // parameter decorators never bind
       const bound = { handler: container ? `${container}.${symbol}` : symbol, steps: [], boundFile: file, boundLine: n }
-      for (const r of pendingRoutes) addRoute({ ...r, ...bound, path: r.framework === 'next-action' ? r.path : joinPath(classPrefix, r.path) })
+      const routePath = (r: PendingRoute) => r.framework === 'next-action' ? r.path
+        : r.framework === 'graphql' ? (r.path.endsWith('.') ? `${r.path}${symbol}` : r.path) : joinPath(classPrefix, r.path)
+      for (const r of pendingRoutes) addRoute({ ...r, ...bound, path: routePath(r) })
       for (const s of pendingSteps) addStep({ ...s, scope: 'method', ...owner, target: symbol })
       if (lang === 'python') {
         const signature = lines.slice(n - 1, n + 4).join(' ').split(/\)\s*(?:->[^:]*)?:/)[0] ?? ''
@@ -199,12 +229,21 @@ function indexFile(file: string, content: string, lang: CodeLanguage, idx: Index
         } else if (serverActions && /^export\b/.test(t)) pendingRoutes.push(base(n, 'next-action', 'POST', `action:${name}`))
         addDef(name, 'function', n)
       } else if (ind > 0 && (m = /^(?:(?:public|private|protected|static|async|readonly|override|get|set)\s+)*([\w$]+)\s*(?:<[^>]*>)?\(/.exec(t))
-        && !KEYWORDS.has(m[1]!) && /\)\s*(?::\s*[^={]+)?\{\s*$/.test(t)) addDef(m[1]!, 'method', n, cls)
+        && !KEYWORDS.has(m[1]!)) {
+        const oneLine = /\)\s*(?::\s*[^={]+)?\{\s*$/.test(t); const sig = oneLine ? undefined : signatureAt(file, lines, i)
+        if (oneLine || (sig && sig.end > i && /^\s*(?::\s*[^={;]+)?\{\s*$/.test(sig.tail))) addDef(m[1]!, 'method', n, cls) // `): R {`
+      }
     }
     // ---- decorators / annotations (bound to the next class or def) ----
     if (t.startsWith('@') && lang !== 'ruby') {
       const [, name = '', args = ''] = /^@([\w.]+)(?:\((.*)\))?/.exec(t) ?? []
-      if (lang === 'python' && (m = /^@(\w+)\.(route|get|post|put|patch|delete|api_route)\(\s*['"]([^'"]*)['"](.*)$/.exec(t))) {
+      if (n <= paramUntil) return // `@Args()` / `@Query()` / `@RequestBody` parameter decorators inside a multi-line header
+      if (lang === 'typescript' && (m = /^@(Query|Mutation|Subscription|ResolveField)\b/.exec(t))) {
+        const field = (/\bname\s*:\s*['"]([\w$]+)['"]/.exec(args) ?? /^\s*['"]([\w$]+)['"]/.exec(args))?.[1] ?? ''
+        const type = m[1] === 'ResolveField' ? (gqlOwner ?? cls ?? 'Field') : m[1]!
+        pendingRoutes.push(base(n, 'graphql', /^(?:Query|ResolveField)$/.test(m[1]!) ? 'QUERY' : 'MUTATION', `/graphql#${type}.${field}`))
+      } else if (lang === 'typescript' && name === 'Resolver') pendingGqlOwner = resolverOf(args)
+      else if (lang === 'python' && (m = /^@(\w+)\.(route|get|post|put|patch|delete|api_route)\(\s*['"]([^'"]*)['"](.*)$/.exec(t))) {
         const listed = /route$/.test(m[2]!) ? strings(/methods\s*=\s*\[([^\]]*)\]/.exec(m[4] ?? '')?.[1] ?? '') : [m[2]!]
         const recv = receivers.get(m[1]!)
         const framework = m[2] === 'route' ? 'flask' : 'fastapi'
@@ -390,6 +429,9 @@ class PolyglotCodeGraph implements CodeGraphPort {
     return out.filter(s => !seen.has(`${s.scope}:${s.name}`) && !!seen.add(`${s.scope}:${s.name}`))
       .map(({ name, kind, scope, file: f, line }) => ({ name, kind, scope, file: f, line }))
   }
+  membersOf(container: string, file?: string): readonly CodeSymbolDef[] {
+    return sortByLoc(this.idx.defs.filter(d => d.kind === 'method' && d.container === container && (!file || d.file === file)))
+  }
   stats(): CodeGraphStats {
     return { filesIndexed: this.idx.files, symbolsIndexed: this.idx.defs.length, languages: [...this.idx.languages].sort(), truncated: this.idx.truncated }
   }
@@ -415,6 +457,7 @@ export class CompositeCodeGraph implements CodeGraphPort {
   findDefinitions(symbol: string, opts: DefinitionQuery = {}) { return this.merge(p => p.findDefinitions(symbol, opts), locKey, opts.limit ?? DEFAULT_LIMIT) }
   findCallers(symbol: string, opts: { limit?: number } = {}) { return this.merge(p => p.findCallers(symbol, opts), locKey, opts.limit ?? DEFAULT_LIMIT) }
   resolveRouteHandler(hint: string) { return this.merge(p => p.resolveRouteHandler(hint), r => `${r.method} ${r.path} ${locKey(r)}`, Infinity, foldRoute) }
+  membersOf(container: string, file?: string) { return this.merge(p => p.membersOf?.(container, file) ?? [], locKey) }
   traceMiddlewareChain(file: string, symbol: string) { return this.merge(p => p.traceMiddlewareChain(file, symbol), s => `${s.scope}:${s.name}`) }
   stats(): CodeGraphStats {
     const all = this.ports.flatMap(p => { try { return [p.stats()] } catch { this.adapterErrors++; return [] } })

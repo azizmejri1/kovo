@@ -163,7 +163,7 @@ describe('auth-takeover recipe in dossiers, hunter briefs and the auditor lane',
       emittedBy: 'auditor-1',
     })
     assert.ok(viaProof.includes(AUTH_TAKEOVER_PROVE_RECIPE))
-    assert.match(AUTH_STATE_MACHINE_LANE, /proofPath ctx\.prove\.authTakeover/)
+    assert.match(AUTH_STATE_MACHINE_LANE, /proveMethod ctx\.prove\.authTakeover/)
     for (const rule of [
       'low-privilege',
       'denied',

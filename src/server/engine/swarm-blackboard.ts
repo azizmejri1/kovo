@@ -24,6 +24,7 @@ import { routeModuleOf, routeShapeOf, TRPC_SEGMENT } from './swarm-route-shape.t
 import { orderHypothesisUnitsByFamilyDiversity } from './swarm-hypothesis-unit-order.ts'
 import { hypothesisImpactTracks } from './swarm-impact-rank.ts'
 import { BlueprintGateLedger } from './swarm-blueprint-gate.ts'
+import type { BlueprintRecipeCarrier } from './blueprint-recipe-executor.ts'
 import { coalesceMicroUnits } from './swarm-unit-coalesce.ts'
 import {
   applySignals,
@@ -168,7 +169,8 @@ export function swarmErrorText(err: unknown, maxChars = 200): string {
   return text.slice(0, maxChars)
 }
 
-export interface SwarmWorkUnit {
+/** `bp/*` units carry the typed CAM `recipe` + Turn-0 `turn0Diagnostic` (`BlueprintRecipeCarrier`). */
+export interface SwarmWorkUnit extends BlueprintRecipeCarrier {
   readonly origin: string
   readonly module: string
   readonly claimKey: string
@@ -193,7 +195,7 @@ export const SWARM_BLUEPRINT_UNIT_PREFIX = 'bp/'
  * Read-only Code Auditor lead (source-derived, never a finding): one sink the auditor traced to a live entrypoint. A
  * hunter claims it as a work unit and proves or refutes it live through `verify_finding` (the kernel decides).
  */
-export interface SwarmExploitBlueprint {
+export interface SwarmExploitBlueprint extends Pick<BlueprintRecipeCarrier, 'recipe'> {
   readonly vulnClass: string
   readonly origin: string
   readonly method: string
