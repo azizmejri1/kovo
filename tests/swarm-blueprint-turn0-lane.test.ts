@@ -13,16 +13,19 @@ import assert from 'node:assert/strict'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import type { CamVerificationRecipeV1 } from '../src/server/engine/code-auditor-recipe.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
-import { SwarmBlackboard, type SwarmExploitBlueprint } from '../src/server/engine/swarm-blackboard.ts'
+import {
+  SwarmBlackboard,
+  type SwarmExploitBlueprint,
+} from '../src/server/engine/swarm-blackboard.ts'
 import {
   BLUEPRINT_HUNTER_REPAIR_EVENT,
   BLUEPRINT_OUTCOME_SETTLED_EVENT,
 } from '../src/server/engine/swarm-blueprint-settlement.ts'
+import { resolveTurn0Personas, turn0VerdictOf } from '../src/server/engine/swarm-blueprint-turn0.ts'
 import {
-  resolveTurn0Personas,
-  turn0VerdictOf,
-} from '../src/server/engine/swarm-blueprint-turn0.ts'
-import { SwarmCoordinator, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
+  SwarmCoordinator,
+  type SwarmTranscriptSink,
+} from '../src/server/engine/swarm-coordinator.ts'
 import { SWARM_LANE_ADMITTED_EVENT } from '../src/server/engine/swarm-unit-admission.ts'
 import type { SwarmToolOutcome, SwarmWorkerAction } from '../src/server/engine/swarm-worker.ts'
 
@@ -48,7 +51,9 @@ const PRINCIPALS: GridPrincipal[] = [
   { ...principal('anon', '', 'anon'), originAllowlist: [] },
 ]
 
-function recipe(attackerRole: CamVerificationRecipeV1['defect']['attackerRole']): CamVerificationRecipeV1 {
+function recipe(
+  attackerRole: CamVerificationRecipeV1['defect']['attackerRole'],
+): CamVerificationRecipeV1 {
   return {
     schema: 'kovo.cam.recipe/v1',
     wireTarget: { transport: 'rest', method: 'GET', endpoint: '/api/reports' },
