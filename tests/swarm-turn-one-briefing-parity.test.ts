@@ -142,13 +142,13 @@ describe('Turn-1 Action/World Briefing', () => {
       'mutation project.delete -> POST',
       'query project.list -> GET',
       'GraphQL operations (mounts: /graphql, /metadata)',
-      '/metadata mutation createOneField',
-      '/metadata mutation updateObject',
-      '/metadata mutation removeWorkspaceMember',
-      '/graphql mutation deleteProject',
-      '/graphql query project',
+      'POST /metadata [graphql mutation createOneField]',
+      'POST /metadata [graphql mutation updateObject]',
+      'POST /metadata [graphql mutation removeWorkspaceMember]',
+      'POST /graphql [graphql mutation deleteProject]',
+      'POST /graphql [graphql query project',
       'x-team-id read in server/team-context.ts',
-      'host-verified POST /metadata#removeWorkspaceMember requires admin',
+      'host-verified POST /metadata [graphql mutation removeWorkspaceMember] requires admin',
     ])
       assert.ok(text.includes(needle), `briefing must include: ${needle}\n${text}`)
     // Host-verified, high-confidence sibling premises rank first.
@@ -294,7 +294,7 @@ describe('agentic vs --no-llm protocol-surface seam parity', () => {
     const ids = new Set(surface.serverActions.map(a => a.actionId))
     for (const a of merged) assert.ok(ids.has(a.actionId))
     assert.ok(
-      index.turnOneBriefing.includes(`#next-action:${ACTION_ID}`),
+      index.turnOneBriefing.includes(`[Next-Action: ${ACTION_ID}]`),
       'action-bound lead carries its Next-Action op',
     )
   })

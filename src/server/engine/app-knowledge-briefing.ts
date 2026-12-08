@@ -15,8 +15,12 @@ import {
   detectTrpcSuperjson,
   type ExploreProtocolFrame,
 } from '../verify/rpc/explore-rpc-protocol.ts'
+import { splitOperationSuffix } from '../protocol/operation-key.ts'
 import type { ProtocolSurface } from './app-knowledge-index.ts'
-import type { GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
+import {
+  parseGraphqlOperationSuffix,
+  type GraphqlOperationAtMount,
+} from './matrix-sweep-graphql-ops.ts'
 import type { PromptLane } from './prompt-budget.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
 
@@ -37,6 +41,69 @@ export interface TurnOneBriefingStats {
   readonly charBudgetHit: boolean
 }
 
+const gqlKind = (type: GraphqlOperationAtMount['type']): string =>
+  type === 'Mutation' ? 'mutation' : 'query'
+
+/**
+ * Real transport mount per GraphQL op (`mutation:uploadLogo` -> `/metadata`), keyed like the `#gql:<kind>:<field>`
+ * opId. An op resolved onto more than one mount is ambiguous and omitted (its key's own mount then stays).
+ */
+export function graphqlMountByOpOf(
+  ops: readonly GraphqlOperationAtMount[],
+): ReadonlyMap<string, string> {
+  const out = new Map<string, string>()
+  const ambiguous = new Set<string>()
+  for (const op of ops) {
+    const key = `${gqlKind(op.type)}:${op.field}`
+    const seen = out.get(key)
+    if (seen !== undefined && seen !== op.mount) ambiguous.add(key)
+    else out.set(key, op.mount)
+  }
+  for (const key of ambiguous) out.delete(key)
+  return out
+}
+
+/** Bracketed protocol label of a non-GraphQL `#<opId>` suffix (`next-action:<id>` -> `Next-Action: <id>`). */
+function protocolOpLabel(opId: string): string {
+  const colon = opId.indexOf(':')
+  const family = colon > 0 ? opId.slice(0, colon) : opId
+  const rest = colon > 0 ? opId.slice(colon + 1) : ''
+  if (family === 'gql') return `graphql ${rest.replace(':', ' ')}`
+  if (family === 'next-action') return `Next-Action: ${rest}`
+  if (family === 'trpc') return `tRPC ${rest}`
+  if (family === 'jsonrpc') return `JSON-RPC ${rest}`
+  if (family === 'msg') return `message ${rest}`
+  return `operation ${opId}`
+}
+
+/**
+ * Briefing label of an operation key: the protocol op moves out of the HTTP path into a bracketed hint
+ * (`POST /graphql#gql:mutation:x` -> `POST /metadata [graphql mutation x]`, `POST /p#next-action:<id>` ->
+ * `POST /p [Next-Action: <id>]`), and a GraphQL op renders on its real mount (`graphqlMountByOp`). A `#fragment` never
+ * reaches the wire, so a worker copying a briefing row never sends one.
+ */
+export function briefingOperationLabel(
+  operationKey: string,
+  graphqlMountByOp: ReadonlyMap<string, string>,
+): string {
+  const hash = operationKey.indexOf('#')
+  if (hash < 0) return operationKey
+  // `METHOD ` / `http:METHOD ` prefix stays verbatim; only the trailing path token is rewritten.
+  const space = operationKey.lastIndexOf(' ', hash)
+  const prefix = operationKey.slice(0, space + 1)
+  // GraphQL `#gql:<kind>:<fields>` and bare `#<opName>` suffixes parse through the sweep's shared primitive.
+  const gql = parseGraphqlOperationSuffix(operationKey.slice(space + 1))
+  if (gql && gql.ops.length > 0) {
+    const mounts = new Set(gql.ops.map(o => graphqlMountByOp.get(`${gqlKind(o.type)}:${o.field}`)))
+    const mount = (mounts.size === 1 ? [...mounts][0] : undefined) ?? gql.transportPath
+    const kinds = [...new Set(gql.ops.map(o => gqlKind(o.type)))].join('/')
+    return `${prefix}${mount} [graphql ${kinds} ${gql.ops.map(o => o.field).join(',')}]`
+  }
+  const { path, opId } = splitOperationSuffix(operationKey)
+  if (!opId) return `${operationKey.slice(0, hash)} [operation ${operationKey.slice(hash + 1)}]`
+  return `${path} [${protocolOpLabel(opId)}]`
+}
+
 /** Round-robin GraphQL ops across mounts (mutations first per mount) so a non-default mount is never crowded out. */
 function interleaveByMount(ops: readonly GraphqlOperationAtMount[]): GraphqlOperationAtMount[] {
   const byMount = new Map<string, GraphqlOperationAtMount[]>()
@@ -49,8 +116,10 @@ function interleaveByMount(ops: readonly GraphqlOperationAtMount[]): GraphqlOper
 
 function briefingSections(
   surface: ProtocolSurface,
+  graphqlMountByOp: ReadonlyMap<string, string>,
 ): ReadonlyArray<{ section: BriefingSection; title: string; rows: string[] }> {
   const mounts = surface.graphqlMounts.join(', ')
+  const op = (key: string): string => briefingOperationLabel(key, graphqlMountByOp)
   return [
     {
       section: 'sink_hypotheses',
@@ -62,7 +131,7 @@ function briefingSections(
           h.entrypointFile && (h.entrypointFile !== h.file || h.entrypointLine !== h.line)
         const loc = distinctEntry ? `${h.entrypointFile}:${h.entrypointLine} -> ${sink}` : sink
         return (
-          `${h.kind} ${h.operationKey} -> ${loc} (hops=${h.hops}` +
+          `${h.kind} ${op(h.operationKey)} -> ${loc} (hops=${h.hops}` +
           `${h.unboundParams.length > 0 ? `; unbound ${h.unboundParams.join(',')}` : ''}; oracle ${h.suggestedOracle}` +
           `${h.guardedSibling ? `; guarded sibling: ${h.guardedSibling}` : ''}` +
           `${h.requestShapeHint ? `; request shape: ${h.requestShapeHint}` : ''})`
@@ -74,7 +143,7 @@ function briefingSections(
       title: 'Role premises (white-box sibling RBAC guard diffs; host-verified bind the kernel)',
       rows: surface.rolePremises.map(
         p =>
-          `${p.hostVerified ? 'host-verified' : 'lead'} ${p.operationKey} requires ${p.requiredRoles.join('|')} ` +
+          `${p.hostVerified ? 'host-verified' : 'lead'} ${op(p.operationKey)} requires ${p.requiredRoles.join('|')} ` +
           `(${p.reason}, ${p.confidence})${p.file ? ` @ ${p.file}${p.line > 0 ? `:${p.line}` : ''}` : ''}`,
       ),
     },
@@ -94,14 +163,14 @@ function briefingSections(
       section: 'trpc_procedures',
       title: 'tRPC procedures',
       rows: surface.trpcProcedures.map(
-        t => `${t.kind} ${t.procedure} -> ${t.method} ${t.origin}${t.path}`,
+        t => `${t.kind} ${t.procedure} -> ${op(`${t.method} ${t.origin}${t.path}`)}`,
       ),
     },
     {
       section: 'graphql_operations',
       title: `GraphQL operations (mounts: ${mounts || 'none'})`,
       rows: interleaveByMount(surface.graphqlOperations).map(
-        op => `${op.mount} ${op.type === 'Mutation' ? 'mutation' : 'query'} ${op.field}`,
+        g => `POST ${g.mount} [graphql ${gqlKind(g.type)} ${g.field}]`,
       ),
     },
     {
@@ -126,7 +195,7 @@ const zeroCounts = (): Record<BriefingSection, number> => ({
 })
 
 /**
- * Deterministic Turn-1 briefing: a pure function of the frozen surface (stable sort, no clocks / counters / per-turn
+ * Deterministic Turn-1 briefing: a pure function of the frozen surface + its GraphQL mount lookup (stable sort, no clocks / counters / per-turn
  * state), so the same run renders byte-identical text for every worker and every turn (provider prefix-cache hits).
  * Bounded only by the character budget (`maxMapChars`, default the context-window ceiling): rows are allocated round-robin across sections so a
  * large section never crowds out a small one, and every row the budget drops is counted in `truncated`.
@@ -134,10 +203,11 @@ const zeroCounts = (): Record<BriefingSection, number> => ({
 export function renderTurnOneBriefing(
   surface: ProtocolSurface,
   maxChars: number,
+  graphqlMountByOp: ReadonlyMap<string, string>,
 ): { readonly text: string; readonly stats: TurnOneBriefingStats } {
   const listed = zeroCounts()
   const truncated = zeroCounts()
-  const all = briefingSections(surface).filter(s => s.rows.length > 0)
+  const all = briefingSections(surface, graphqlMountByOp).filter(s => s.rows.length > 0)
   if (all.length === 0) {
     return { text: '', stats: { chars: 0, listed, truncated, charBudgetHit: false } }
   }

@@ -44,6 +44,7 @@ export type AdmissionReasonCode =
   | 'malformed_origin'
   | 'malformed_path'
   | 'origin_escape'
+  | 'url_fragment_forbidden'
   | 'protocol_not_allowed'
   | 'port_not_allowed'
   | 'query_not_allowed'

@@ -323,6 +323,7 @@ describe('AppKnowledgeIndex', () => {
       'architectureMap',
       'briefingStats',
       'entries',
+      'graphqlMountByOp',
       'routeIr',
       'stats',
       'surface',
