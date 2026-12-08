@@ -193,9 +193,13 @@ export function readbackRoleEffect(s: KernelInputSnapshotV1 | null): LeadCandida
   return hits.length === 1 ? { effectKind: hits[0]![1], changedField: hits[0]![0] } : undefined
 }
 
+/**
+ * Canonical lead key of a static `METHOD /path[#opId]` hint. The protocol opId (`#gql:` / `#next-action:` / `#ns:`)
+ * stays in the identity (never `#`-truncated), so one GraphQL mutation's guard never covers a sibling mutation.
+ */
 const hintOpKey = (hint: string | undefined): string | null => {
   const m = hint ? OP_HINT_RE.exec(hint.trim()) : null
-  return m ? leadOperationKey(m[1]!, m[2]!.split('#')[0]!) : null
+  return m ? leadOperationKey(m[1]!, m[2]!) : null
 }
 
 /**
@@ -237,14 +241,14 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
     return null
   }
 
-  const staticGuardsFor = (op: string, labelOp: string = op): LeadStaticGuardAsymmetry[] =>
+  const staticGuardsFor = (op: string): LeadStaticGuardAsymmetry[] =>
     (deps.policyLeads ?? []).flatMap(l =>
       leadOperationCovers(hintOpKey(l.routeHint ?? l.operationHint), op) &&
       l.requiredRoles.length > 0
         ? [
             {
               source: 'missing_role_guard' as const,
-              operationKey: labelOp,
+              operationKey: op,
               requiredRoles: [...l.requiredRoles],
             },
           ]
@@ -276,7 +280,7 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
     const path = probeRec?.pathAndQuery ?? probeFact?.path ?? o.path
     if (!origin || !method || !path) return null
     // The host-recorded wire path never carries the multiplexed opId: the lead identity binds it from the observation
-    // (BH16-04); exchange kinds and static guard / role-effect matching stay on the wire operation.
+    // (BH16-04); exchange kinds stay on the wire operation.
     const wireOp = leadOperationKey(method, path)
     const operationKey = leadOperationKey(method, path, o.opId || splitOperationSuffix(o.path).opId)
     const base = leadOrigin(origin)
@@ -296,7 +300,8 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
       for (const e of kisExchanges(snapshot, probeId))
         if (!seen.has(e.exchangeId)) exchanges.push(bindOp(e))
     }
-    const hostEffect = hostEffectFor(wireOp) ?? readbackRoleEffect(snapshot)
+    // Static guards / host role effects match the opId-bound identity (REST: identical to the wire operation).
+    const hostEffect = hostEffectFor(operationKey) ?? readbackRoleEffect(snapshot)
     return {
       origin: base,
       operationKey,
@@ -306,7 +311,7 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
       probeExchangeId: probeId,
       exchanges,
       kernelSnapshot: snapshot,
-      staticGuards: staticGuardsFor(wireOp, operationKey),
+      staticGuards: staticGuardsFor(operationKey),
       ...(hostEffect ? { hostEffect } : {}),
     }
   }

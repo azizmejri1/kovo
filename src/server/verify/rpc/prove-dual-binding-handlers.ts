@@ -13,6 +13,7 @@ import {
   type DualPrincipalBindingVerdict,
 } from '../../kernel/oracles/dual-principal-binding.ts'
 import { extractWireLeafSet, wireHeaderValues } from '../../kernel/wire-leaves.ts'
+import { mintHostTenancyCanary } from '../inline/live-tenancy-baseline-helpers.ts'
 import { resolveProveCaptures } from './prove-capture-fork.ts'
 import {
   armArgs,
@@ -33,7 +34,7 @@ export const DUAL_BINDING_PROVE_OP = 'prove.bindingHijack'
 
 // kovo-cap: physical:DUAL_BINDING_ROUNDS — invite redemption and OAuth linking mutate state, so they settle in 1 round.
 const DUAL_BINDING_ROUNDS = 1
-// kovo-cap: physical:DUAL_BINDING_NONCE_BYTES — 128-bit host-minted recipient, actor, and bogus-token nonces.
+// kovo-cap: physical:DUAL_BINDING_NONCE_BYTES — 96-bit host-minted recipient and bogus-token nonces (actor canary: host mint).
 const NONCE_BYTES = 12
 const COUNTER_PREFIX = 'rpc.prove.binding_hijack'
 const COUNTER_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/
@@ -44,6 +45,9 @@ const INVITE_TOKEN_PLACEHOLDER = '{{inviteToken}}'
 const OAUTH_STATE_PLACEHOLDER = '{{oauthState}}'
 
 const mintHex = (): string => randomBytes(NONCE_BYTES).toString('hex')
+/** The actor's identity-leaf canary: sealed to the (preflight-validated, authenticated) actor via the ONE host mint helper. */
+const mintActorCanary = (actorPrincipal: string): string =>
+  mintHostTenancyCanary(actorPrincipal, 'attacker_mutation')
 
 function substSpec(node: unknown, map: Readonly<Record<string, string>>): unknown {
   if (typeof node === 'string') {
@@ -191,7 +195,9 @@ async function runInviteHijackRound(
       ? `kovo_rcp_${mintHex()}`
       : str(args.recipientLeaf)
   const redeemJson = JSON.stringify(args.redeem ?? null)
-  const mintedActorCanary = redeemJson.includes(ACTOR_CANARY_TOKEN) ? `kovo_tc_${mintHex()}` : ''
+  const mintedActorCanary = redeemJson.includes(ACTOR_CANARY_TOKEN)
+    ? mintActorCanary(actor.principal)
+    : ''
   const actorIdentityLeaf = mintedActorCanary || str(args.actorIdentityLeaf)
   const readSpec = args.readback ?? args.beforeRead ?? args.readRoute
 
@@ -266,7 +272,9 @@ async function runOauthStateSwapRound(
 ): Promise<RoundOutcome> {
   const readSpec = args.readback ?? args.beforeRead ?? args.readRoute
   const cbJson = JSON.stringify(args.callback ?? null)
-  const mintedActorCanary = cbJson.includes(ACTOR_CANARY_TOKEN) ? `kovo_tc_${mintHex()}` : ''
+  const mintedActorCanary = cbJson.includes(ACTOR_CANARY_TOKEN)
+    ? mintActorCanary(actor.principal)
+    : ''
   const actorIdentityLeaf = mintedActorCanary || str(args.actorIdentityLeaf)
 
   const beforeId = await dispatchArm(host, readSpec, 'GET', grantor.args, 'control', nonce)
