@@ -31,7 +31,11 @@ import type { CodeGraphStats, RouteHandlerBinding } from '../discovery/graph/cod
 import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import type { RouteGuardIRRecord } from '../discovery/route-ir/index.ts'
 import { APP_KNOWLEDGE_BRIEFING_MAX_CHARS } from '../run-safety-budgets.ts'
-import { renderTurnOneBriefing, type TurnOneBriefingStats } from './app-knowledge-briefing.ts'
+import {
+  graphqlMountByOpOf,
+  renderTurnOneBriefing,
+  type TurnOneBriefingStats,
+} from './app-knowledge-briefing.ts'
 import {
   pairStaticServerActions,
   staticHttpRoutes,
@@ -138,6 +142,8 @@ export interface AppKnowledgeIndex {
   readonly architectureMap: string
   /** Host-known protocol surfaces, resolved by the SAME primitives the `--no-llm` matrix sweep consumes. */
   readonly surface: ProtocolSurface
+  /** Real transport mount per GraphQL op (`mutation:<field>` -> `/metadata`); briefings render ops on it. */
+  readonly graphqlMountByOp: ReadonlyMap<string, string>
   /** Deterministic, run-wide byte-stable Turn-1 briefing (worker kickoff head; KV-prefix shared by every worker). */
   readonly turnOneBriefing: string
   readonly briefingStats: TurnOneBriefingStats
@@ -394,12 +400,14 @@ export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowle
     architectureMapLanes(entries, stats, input, routeModuleOf),
     { surface: 'architecture_map', cost: promptLineChars, onAllocated: input.onPromptBudget },
   ).text
-  const briefing = renderTurnOneBriefing(surface, pageChars)
+  const graphqlMountByOp = graphqlMountByOpOf(surface.graphqlOperations)
+  const briefing = renderTurnOneBriefing(surface, pageChars, graphqlMountByOp)
   return Object.freeze({
     entries: Object.freeze(entries),
     stats,
     architectureMap,
     surface,
+    graphqlMountByOp,
     turnOneBriefing: briefing.text,
     briefingStats: briefing.stats,
     routeIr: staticRoutes ?? [],

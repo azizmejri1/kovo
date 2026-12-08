@@ -56,6 +56,11 @@ import type {
   AdmissionRequestKind,
 } from './request-admission-types.ts'
 
+/** Matched rule + actionable reason of a `#fragment` URL denial (`url_fragment_forbidden`). */
+const URL_FRAGMENT_RULE = 'admission.denied.url_fragment_forbidden'
+const URL_FRAGMENT_REASON =
+  'HTTP wire paths must not include a #fragment; pass protocol operations in headers/body.'
+
 /** True only for single-hop, non-burst local-lab HTTP requests explicitly stamped with `rawWirePath`. */
 function isRawWirePathEligible(
   request: AdmissionRequest,
@@ -437,7 +442,7 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
     const effectiveCanonical = canonical ?? normalizedPath
 
     const validProtocol = url.protocol === 'https:' || (localLab && url.protocol === 'http:')
-    if (!validProtocol || url.username || url.password || url.hash) {
+    if (!validProtocol || url.username || url.password) {
       return build(
         'deny',
         'protocol_not_allowed',
@@ -469,6 +474,15 @@ export abstract class RequestAdmissionAdmitBase extends RequestAdmissionEngineBa
           : 'Destination is outside the current assignment scope.',
         { normalizedOrigin: initialOrigin, normalizedPath, localLab, parsedUrl: url },
       )
+    }
+    // A `#fragment` never reaches the wire: an actionable syntax denial, never a misleading scope denial (real scope denials win).
+    if (url.hash) {
+      return build('deny', 'url_fragment_forbidden', URL_FRAGMENT_RULE, URL_FRAGMENT_REASON, {
+        normalizedOrigin: initialOrigin,
+        normalizedPath,
+        localLab,
+        parsedUrl: url,
+      })
     }
     if (
       kind === 'websocket' &&
