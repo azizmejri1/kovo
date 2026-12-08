@@ -472,7 +472,10 @@ unfenced.
   has exactly one `recommended` option, and sends `[auto-picked] TAG: key`.
   So mark `recommended` only on an option you would stand behind unattended;
   leave it off for taste calls and irreversible steps (public releases,
-  force-pushes, prod deploys, spend raises, destructive deletes) — a card with
+  force-pushes, prod deploys, spend raises, destructive deletes, and proposed
+  hard numeric caps, count limits, LOC limits, or TTL hard-fails
+  (`NO-ARBITRARY-CAPS-PROPOSALS`; prefer structural invariants + informational
+  telemetry, AGENTS.md *Systemic fixes* #4) — a card with
   no `recommended` always waits for the human. Treat `[auto-picked] TAG: key`
   like a pick (`DECISION: TAG → key (auto-picked)`); the user reviews/acks it
   later and may override with a normal `TAG: …` reply.

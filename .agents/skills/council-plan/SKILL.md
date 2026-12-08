@@ -258,7 +258,7 @@ This avoids mid-wave lease bounces when new reject codes or guards are added.
 
 Create `<artifactDir>/scratch/council-brief-<slug>.md` (keep it **<= 120 lines**) containing:
 1. **The Problem & Empirical Baseline:** Exact observed symptoms, metrics, spend/latency/recall numbers, and why incremental tweaks failed. **Recall councils:** paste the [`$0` pre-council death-map](#2-mandatory-60-second-0-pre-council-death-map) table + `Triggers` block verbatim here and name its `RANKED_BOTTLENECK` as the target.
-2. **Hard Invariants & Constraints:** Safety/zero-FP rules, review lanes, file-size/complexity budgets, and a **polyglot / anti-overfitting check** (state explicitly if the solution must generalize beyond one language, framework, or benchmark).
+2. **Hard Invariants & Constraints:** Safety/zero-FP rules, review lanes, file-size/complexity budgets, and a **polyglot / anti-overfitting check** (state explicitly if the solution must generalize beyond one language, framework, or benchmark). **Binding (`NO-ARBITRARY-CAPS-PROPOSALS`):** seat briefs and blueprints NEVER propose arbitrary numeric count / TTL / LOC / time caps (e.g. `<= 3` active experiments, `14d` expiry hard-fails); enforce structural invariants + informational telemetry instead. A truly unavoidable hard cap goes in its own `<pino-action>` card with NO `recommended` option (human-only, never auto-picked).
 3. **Key Codebase Anchors:** Repo-relative paths + key subsystems/directories to inspect read-only (never dump raw logs or massive files). Seats read the tree at the dispatcher's `HEAD`.
 4. **Forced Output Contract (all 4 seats answer the exact same 6 sections over the full problem):**
    - Root structural diagnosis (with exact `file:line` evidence)
@@ -401,7 +401,9 @@ Write `<artifactDir>/<slug>-architecture.md` with `ArtifactMetadata: { UserFacin
    rule](#4-zero-bounce-execution-dag-rule-anti-r1-hollow-seam-guard): each Wave-0 stream is either a self-contained
    wired vertical slice reachable from a real `main` entrypoint, or lands on the shared `agents/c<N>-cutover` integration
    branch gated by one merged-tree `worker-gate` + Opus pre-merge review — never an unwired producer merged to `main`
-   alone.
+   alone. Exit criteria and gates measure outcomes; they never introduce new runtime count / TTL / LOC hard caps
+   ([`NO-ARBITRARY-CAPS-PROPOSALS`](#step-1--write-one-grounded-full-problem-brief--4-lens-headers): structural
+   invariants + telemetry, or a non-`recommended` `<pino-action>` card).
 9. **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover:** Merge and de-duplicate the seats' tables into one, resolving every owner conflict to a single stream from item 8. Then run the [completeness check](#anti-debt-protocol-canonical-planning-spec). Any gap means the blueprint is still a draft.
 
 ---
