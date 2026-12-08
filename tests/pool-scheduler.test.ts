@@ -74,7 +74,7 @@ describe('pool-scheduler: profiles and reserves', () => {
       })),
       {
         'coding-worker': [4, 8, 5, true],
-        'merge-gate': [14, 20, 10, false],
+        'merge-gate': [8, 20, 10, false],
         'docker-build': [6, 8, 8, false],
         'bench-scan': [6, 8, 10, false],
         'kvm-cert': [12, 16, 16, false],
@@ -135,7 +135,7 @@ describe('pool-scheduler: selectNode', () => {
   })
 
   it('skips offline nodes', () => {
-    const d = pool.selectNode([node('local', { load1: 10 }), node('kovo-worker-1', { online: false, offlineReason: 'timeout' })], 'bench-scan')
+    const d = pool.selectNode([node('local', { load1: 10 }), node('kovo-worker-1', { online: false, offlineReason: 'timeout' })], 'generic')
     assert.equal(d.node, 'local')
     assert.deepEqual(d.rejected, [{ node: 'kovo-worker-1', reason: 'offline' }])
   })
@@ -143,17 +143,18 @@ describe('pool-scheduler: selectNode', () => {
   it('subtracts in-flight predicted load on top of live load1', () => {
     const state = [node('local'), node('kovo-worker-1')]
     assert.equal(pool.selectNode(state, 'merge-gate').node, 'kovo-worker-1')
-    // Two gates already scheduled on the worker (load1 has not caught up yet) -> local wins.
+    // Three gates already scheduled on the worker (load1 has not caught up yet) -> local wins.
     const inflight = pool.inflightLoad([
       { node: 'kovo-worker-1', kind: 'merge-gate' },
       { node: 'kovo-worker-1', kind: 'merge-gate' },
+      { node: 'kovo-worker-1', kind: 'merge-gate' },
     ])
-    assert.deepEqual(inflight['kovo-worker-1'], { cores: 28, ramGb: 20, jobs: 2 })
+    assert.deepEqual(inflight['kovo-worker-1'], { cores: 24, ramGb: 30, jobs: 3 })
     const d = pool.selectNode(state, 'merge-gate', inflight)
     assert.equal(d.node, 'local')
     const worker = pool.computeHeadroom(state[1], inflight['kovo-worker-1'])
-    assert.equal(worker.freeCores, Math.round((27.2 - 28) * 100) / 100)
-    assert.equal(worker.freeRamGb, 80 - 6 - 20)
+    assert.equal(worker.freeCores, Math.round((27.2 - 24) * 100) / 100)
+    assert.equal(worker.freeRamGb, 80 - 6 - 30)
   })
 
   it('in-flight cost counts in full at launch, then fades to the residual burst reserve', () => {
@@ -181,9 +182,12 @@ describe('pool-scheduler: selectNode', () => {
   })
 
   it('a job must fit in the free cores/RAM (clamped to node capacity for oversized jobs)', () => {
-    // 30% headroom on local = 5.76 free cores: a merge gate (14 cores) waits, a generic job places.
+    // 30% headroom on local = 5.76 free cores: a merge gate (8 cores) waits on cores (not saturation).
     const busy = [node('local', { load1: 13.44 })]
-    assert.equal(pool.selectNode(busy, 'merge-gate').action, 'wait')
+    assert.deepEqual(
+      [pool.selectNode(busy, 'merge-gate').action, pool.selectNode(busy, 'merge-gate').reason],
+      ['wait', 'insufficient_cores'],
+    )
     assert.equal(pool.selectNode(busy, 'generic').action, 'place')
     // An 8-core box can never free 12 cores: an idle one still takes the kvm-cert job.
     assert.equal(pool.selectNode([node('kovo-worker-1', { nproc: 8 })], 'kvm-cert').action, 'place')
@@ -239,7 +243,10 @@ describe('pool-scheduler: probes and config', () => {
       ].join('\n'),
     })
     assert.deepEqual([s.online, s.load1, s.load5, s.nproc, s.memTotalKb, s.memAvailKb, s.hasClaude, s.hasKvm], [true, 3.5, 2.5, 16, 33554432, 16777216, false, true])
-    assert.deepEqual(s.heavyProcs, { tsc: 1, nodeTest: 1, docker: 1, chromium: 1, claude: 1, tooling: 0, gate: 0, total: 5 })
+    assert.deepEqual(s.heavyProcs, {
+      tsc: 1, nodeTest: 1, docker: 1, chromium: 1, claude: 1, tooling: 0, gate: 0, total: 5,
+      kindCores: { tsc: 2, nodeTest: 2, docker: 1, chromium: 1, claude: 0.5, tooling: 0, gate: 0 },
+    })
   })
 
   it('probePool probes every node and keeps pool order', async () => {

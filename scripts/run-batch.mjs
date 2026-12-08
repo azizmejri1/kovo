@@ -40,6 +40,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { timeoutKillGraceMs } from './lib/kovo-dispatch-timeout-rescue.mjs'
 import {
+  CAPACITY_WAIT_REASONS,
   DEFAULT_JOB_KIND,
   DEFAULT_REMOTE_REPO_DIR,
   JOB_PROFILES,
@@ -647,7 +648,7 @@ export function runBatch(opts, deps = {}) {
         const load = [...live, ...others].map((j) => ({ node: j.node, kind: j.kind, startedAt: j.startedAt }))
         const decision = selectNode(view, job.kind, inflightLoad(load))
         let node = decision.action === 'place' ? decision.node : undefined
-        if (!node && live.length === 0 && decision.reason !== 'pool_saturated') {
+        if (!node && live.length === 0 && !CAPACITY_WAIT_REASONS.includes(decision.reason)) {
           failUnplaceable(job, decision)
           continue
         }

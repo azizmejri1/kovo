@@ -14,31 +14,19 @@
  * probed with BatchMode SSH only. No credentials, no interactive prompts, no remote writes.
  *
  * Telemetry (`probePool`):
- *  - local: os.loadavg(), os.cpus().length, /proc/meminfo (MemTotal, MemAvailable), and heavy process groups
- *    (tsc, node --test, docker CLI, chromium, claude, tooling, gates), classified by executable and
- *    deduplicated by pgid, with idle daemons excluded (scripts/lib/pool-heavy-procs.mjs).
- *  - remote: ONE `ssh -o ConnectTimeout=3 -o BatchMode=yes -- <host> <probe>` call. It prints
- *    `load1 load5 nproc memTotalKb memAvailKb hasClaude hasDocker [hasKvm heavyProcs [diskKb containers rssKb]]`.
- *  - both: `diskAvailGb`, `activeContainers`, `containerRssGb` (scripts/lib/pool-disk-quota.mjs).
- *    A timeout or error marks the node `offline` and never throws.
+ *  - local: os.loadavg(), os.cpus().length, /proc/meminfo (MemTotal, MemAvailable), /proc/pressure/{cpu,memory},
+ *    and heavy process groups classified by executable, deduplicated by pgid, weighted per kind with a 180s
+ *    launch ramp (scripts/lib/pool-heavy-procs.mjs).
+ *  - remote: ONE `ssh -o ConnectTimeout=3 -o BatchMode=yes -- <host> <probe>` call. It prints `load1 load5 nproc
+ *    memTotalKb memAvailKb hasClaude hasDocker [hasKvm heavy [diskKb containers rssKb [standing [psiCpu psiMem]]]]`
+ *    (`heavy` = a bare total from legacy probes, or the per-kind `total:counts:cores` breakdown).
+ *  - both: `diskAvailGb`, `activeContainers`, `containerRssGb`, `standingWarmContainers`, `activeEphemeralContainers`
+ *    (scripts/lib/pool-disk-quota.mjs). A timeout or error marks the node `offline` and never throws.
  *
- * Placement (`selectNode`):
- *  - reserve: interactive nodes (`local`) keep 40% of cores + 16 GiB RAM for the desktop, IDE,
- *    browser, and other rooms. Headless nodes keep 15% of cores + 6 GiB (up to 85% utilization).
- *  - effectiveFreeRatio = min(freeCpuRatio, freeRamRatio) after subtracting BOTH the live load1 /
- *    used RAM AND the predicted cost of jobs already in flight on that node. Probed heavy processes
- *    the caller does not track as in-flight jobs (other rooms / batches) each reserve
- *    HEAVY_PROC_BURST_CORES; CPU uses max(load1, that burst reserve), so idle-but-active workers
- *    (e.g. 20 `claude` sessions waiting on the API at load ~0) still count against the node.
- *  - filter: online + capabilities (requiresClaude / requiresDocker / requiresKvm; Docker kinds also need
- *    >= 25 GiB free disk and room under the container ceiling: `disk_low` / `containers_saturated`) + the job fits in
- *    the free cores/RAM (clamped to node capacity, so an oversized job still runs on an idle node).
- *  - headless-first: while any eligible headless node keeps >= HEADLESS_FIRST_MIN_RATIO (30%) headroom,
- *    interactive nodes (`local`) are only picked after every such headless node.
- *  - pick the highest effectiveFreeRatio; near-ties (within NEAR_TIE_RATIO) -> fewest active slots, then
- *    least-recently-placed (`lastPlacedAt`, so workers alternate), then fewest in-flight cores, then pool
- *    order. If every capable node is below MIN_HEADROOM (15%), return
- *    { action: 'wait', reason: 'pool_saturated', bestHeadroom }. That is admission backpressure.
+ * Placement (`selectNode`, math in scripts/lib/pool-headroom.mjs): reserves, per-kind heavy reserve, PSI ceilings,
+ * in-flight ramp, `headlessOnly` tier, disk floors, the active-ephemeral container ceiling, headless-first, and
+ * near-tie breaking. Wait reasons: `no_eligible_node`, `pool_saturated` (admission backpressure), and
+ * `insufficient_cores` / `insufficient_ram` (a healthy node exists but the job does not fit it right now).
  *
  * Cross-process leases (`scripts/lib/pool-leases.mjs`): `pick` folds every live lease into the
  *    in-flight load and records its own placement lease (`leaseId`) in one locked transaction, so
@@ -70,10 +58,12 @@ import {
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { resolveRemoteRepoDir } from './lib/pool-remote-repo-dir.mjs'
 import { DEFAULT_JOB_KIND, DEFAULT_POOL, JOB_PROFILES, RESERVES, leaseTtlMs } from './lib/pool-profiles.mjs'
-import { REMOTE_DISK_PROBE_FIELDS, REMOTE_DISK_PROBE_SH, dockerAdmission, parseRemoteDiskFields } from './lib/pool-disk-quota.mjs'
-import { probeLocalDiskAndContainers, readUsageQuota } from './lib/pool-disk-quota.mjs'
+import { REMOTE_DISK_PROBE_FIELDS, REMOTE_DISK_PROBE_SH, parseRemoteDiskFields } from './lib/pool-disk-quota.mjs'
+import { probeLocalContainerActivity, probeLocalDiskAndContainers, readUsageQuota } from './lib/pool-disk-quota.mjs'
+import { MIN_HEADROOM, REMOTE_PSI_PROBE_FIELDS, REMOTE_PSI_PROBE_SH, computeHeadroom } from './lib/pool-headroom.mjs'
+import { parseRemotePsiFields, probeLocalPsi, selectNodeForProfile, inflightWeight } from './lib/pool-headroom.mjs'
 import { gcPool } from './lib/docker-node-gc.mjs'
-import { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, countHeavyProcesses } from './lib/pool-heavy-procs.mjs'
+import { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, countHeavyProcesses, parseHeavyField } from './lib/pool-heavy-procs.mjs'
 import {
   REMOTE_CMD_PID_LINE,
   REMOTE_SIGNAL_PID_WAIT_MS,
@@ -81,13 +71,16 @@ import {
   createRemoteRescue,
   remoteJobExitCode,
 } from './lib/kovo-dispatch-timeout-rescue.mjs'
-export { HEAVY_PS_ARGS, REMOTE_HEAVY_PROC_AWK, classifyHeavyArgs, countHeavyProcesses } from './lib/pool-heavy-procs.mjs'
+export { HEAVY_KIND_CORES, HEAVY_PS_ARGS, HEAVY_RAMP_MS, REMOTE_HEAVY_PROC_AWK, classifyHeavyArgs } from './lib/pool-heavy-procs.mjs'
+export { countHeavyProcesses, heavyGroupCores, parseHeavyField } from './lib/pool-heavy-procs.mjs'
+export { CAPACITY_WAIT_REASONS, HEADLESS_FIRST_MIN_RATIO, HEALTHY_HEADROOM_RATIO, HEAVY_PROC_BURST_CORES } from './lib/pool-headroom.mjs'
+export { INFLIGHT_RAMP_MS, INFLIGHT_RESIDUAL, MEM_PSI_WEIGHT, MIN_HEADROOM, NEAR_TIE_RATIO } from './lib/pool-headroom.mjs'
+export { admissionRefusal, computeHeadroom, inflightWeight, untrackedHeavyCores } from './lib/pool-headroom.mjs'
 export { DEFAULT_JOB_KIND, DEFAULT_LEASE_TTL_MS, DEFAULT_POOL, JOB_PROFILES, LEASE_TTL_MS, RESERVES, leaseTtlMs } from './lib/pool-profiles.mjs'
 
 export const USAGE_EXIT_CODE = 2
 export const WAIT_EXIT_CODE = 3
 export const REMOTE_UNREACHABLE_EXIT_CODE = 75
-export const MIN_HEADROOM = 0.15
 export const DEFAULT_SSH_TIMEOUT_MS = 3000
 export const REMOTE_PATH_PREFIX = '$HOME/.local/bin:$HOME/.local/share/mise/shims'
 export const DEFAULT_REMOTE_REPO_DIR = '~/guardian-lab/repo'
@@ -100,14 +93,7 @@ export const SSH_KEEPALIVE_OPTS = Object.freeze(['-o', 'ServerAliveInterval=30',
 const REMOTE_PREFLIGHT_MARKER = '__KOVO_PREFLIGHT__='
 /** Remote probe hard kill = ssh timeout + this grace (ConnectTimeout only bounds the TCP connect). */
 export const SSH_KILL_GRACE_MS = 2000
-/** A job's predicted cost counts in full until load1 / MemAvailable catch up with it ... */
-export const INFLIGHT_RAMP_MS = 60_000
-/** ... then fades to this share, which stays reserved for its bursts (no double counting). */
-export const INFLIGHT_RESIDUAL = 0.5
 const KB_PER_GB = 1024 * 1024
-
-/** Burst cores reserved per probed heavy process not tracked in flight (a settled coding worker's residual). */
-export const HEAVY_PROC_BURST_CORES = JOB_PROFILES['coding-worker'].cores * INFLIGHT_RESIDUAL
 
 export class PoolConfigError extends Error {}
 
@@ -253,7 +239,7 @@ function defaultPs() {
   })
 }
 
-/** Probe this host. deps: { env, readFile, loadavg, cpuCount, ps, exists, totalmem, freemem, disk }. */
+/** Probe this host. deps: { env, readFile, loadavg, cpuCount, ps, exists, totalmem, freemem, disk, containers }. */
 export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
   const env = deps.env ?? process.env
   const readFile = deps.readFile ?? ((p) => readFileSync(p, 'utf8'))
@@ -281,6 +267,8 @@ export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
     hasKvm: exists('/dev/kvm'),
     heavyProcs: psText == null ? null : countHeavyProcesses(psText),
     ...(deps.disk ?? probeLocalDiskAndContainers)({ env }),
+    ...(deps.containers ?? probeLocalContainerActivity)(),
+    ...probeLocalPsi(readFile),
     ...(mem.probeNote ? { probeNote: mem.probeNote } : {}),
   }
 }
@@ -299,12 +287,13 @@ export const REMOTE_PROBE_SCRIPT = [
   'c=0; { command -v claude || [ -x "$HOME/.local/bin/claude" ]; } >/dev/null 2>&1 && c=1',
   'd=0; command -v docker >/dev/null 2>&1 && d=1',
   'k=0; [ -e /dev/kvm ] && k=1',
-  `h=$(ps ${HEAVY_PS_ARGS.join(' ')} 2>/dev/null | awk '${REMOTE_HEAVY_PROC_AWK}')`,
+  `h=$(ps ${HEAVY_PS_ARGS.join(' ')} 2>/dev/null | awk -v by=1 '${REMOTE_HEAVY_PROC_AWK}')`,
   ...REMOTE_DISK_PROBE_SH,
-  `echo "$l1 $l5 $n $t $a $c $d $k $h ${REMOTE_DISK_PROBE_FIELDS}"`,
+  ...REMOTE_PSI_PROBE_SH,
+  `echo "$l1 $l5 $n $t $a $c $d $k $h ${REMOTE_DISK_PROBE_FIELDS} ${REMOTE_PSI_PROBE_FIELDS}"`,
 ].join('; ')
 
-/** Parse `load1 load5 nproc memTotalKb memAvailKb hasClaude hasDocker [hasKvm heavyProcs [diskKb containers rssKb]]`. */
+/** Parse `load1 load5 nproc memTotalKb memAvailKb hasClaude hasDocker [hasKvm heavy [disk... [standing [psi...]]]]`. */
 export function parseRemoteProbe(stdout) {
   const line = String(stdout).trim().split('\n').at(-1) ?? ''
   const f = line.trim().split(/\s+/)
@@ -319,8 +308,9 @@ export function parseRemoteProbe(stdout) {
     hasClaude: nums[5] === 1,
     hasDocker: nums[6] === 1,
     hasKvm: f.length > 7 ? nums[7] === 1 : false,
-    heavyProcs: f.length > 8 && Number.isFinite(nums[8]) ? { total: nums[8] } : null,
-    ...(f.length > 9 ? parseRemoteDiskFields(nums.slice(9, 12)) : {}),
+    heavyProcs: f.length > 8 ? parseHeavyField(f[8]) : null,
+    ...(f.length > 9 ? parseRemoteDiskFields(nums.slice(9, 13)) : {}),
+    ...(f.length > 13 ? parseRemotePsiFields(nums.slice(13, 15)) : {}),
   }
 }
 
@@ -391,117 +381,14 @@ export function resolveProfile(jobKind) {
   return p
 }
 
-function reserveFor(node) {
-  const base = node.interactive ? RESERVES.interactive : RESERVES.headless
-  return { coresRatio: node.reserveCoresRatio ?? base.coresRatio, ramGb: node.reserveRamGb ?? base.ramGb }
-}
-
-const clamp01 = (v) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0)
-const round = (v, d = 3) => Math.round(v * 10 ** d) / 10 ** d
-
 /**
- * Headroom of one node after its reserve, live load, predicted in-flight cost ({ cores, ramGb, jobs }),
- * and the burst reserve of probed heavy processes beyond the `jobs` already tracked in flight.
+ * Pick the node for one job (scripts/lib/pool-headroom.mjs selectNodeForProfile). `poolState` is probePool()'s
+ * result (or its `nodes` array); `inflightByNode` maps node name -> { cores, ramGb, jobs } already scheduled there
+ * (see inflightLoad / leasesToInflight). `lastPlacedAt` maps node name -> epoch ms of its last placement.
  */
-export function computeHeadroom(node, inflight = {}) {
-  const reserve = reserveFor(node)
-  const inflightCores = inflight.cores ?? 0
-  const inflightRamGb = inflight.ramGb ?? 0
-  const heavyProcs = Number.isFinite(node.heavyProcs?.total) ? node.heavyProcs.total : 0
-  const untrackedHeavy = Math.max(0, heavyProcs - (inflight.jobs ?? 0))
-  const heavyBurstCores = untrackedHeavy * HEAVY_PROC_BURST_CORES
-  const usableCores = node.nproc * (1 - reserve.coresRatio)
-  const freeCores = usableCores - Math.max(node.load1 ?? 0, heavyBurstCores) - inflightCores
-  const usableRamGb = node.memTotalKb / KB_PER_GB - reserve.ramGb
-  const freeRamGb = node.memAvailKb / KB_PER_GB - reserve.ramGb - inflightRamGb
-  const freeCpuRatio = usableCores > 0 ? clamp01(freeCores / usableCores) : 0
-  const freeRamRatio = usableRamGb > 0 ? clamp01(freeRamGb / usableRamGb) : 0
-  return {
-    reserveCoresRatio: reserve.coresRatio,
-    reserveRamGb: reserve.ramGb,
-    usableCores: round(usableCores, 2),
-    freeCores: round(freeCores, 2),
-    usableRamGb: round(usableRamGb, 2),
-    freeRamGb: round(freeRamGb, 2),
-    inflightCores: round(inflightCores, 2),
-    inflightRamGb: round(inflightRamGb, 2),
-    heavyProcs,
-    heavyBurstCores: round(heavyBurstCores, 2),
-    activeSlots: untrackedHeavy + (inflight.jobs ?? 0),
-    freeCpuRatio: round(freeCpuRatio),
-    freeRamRatio: round(freeRamRatio),
-    effectiveFreeRatio: round(Math.min(freeCpuRatio, freeRamRatio)),
-  }
-}
-
-function capable(node, prof) {
-  if (!node.online) return 'offline'
-  if (prof.requiresClaude && !node.hasClaude) return 'requires_claude'
-  if (prof.requiresDocker && !node.hasDocker) return 'requires_docker'
-  if (prof.requiresDocker && dockerAdmission(node)) return dockerAdmission(node) // disk_low | containers_saturated
-  if (prof.requiresKvm && !node.hasKvm) return 'requires_kvm'
-  return null
-}
-
-/** Headless nodes at or above this headroom are preferred over interactive nodes (desktop protection). */
-export const HEADLESS_FIRST_MIN_RATIO = 0.3
-/** Candidates whose effectiveFreeRatio is within this of the best are tie-broken (slots, then LRP). */
-export const NEAR_TIE_RATIO = 0.05
-
-/**
- * Pick the node for one job. `poolState` is probePool()'s result (or its `nodes` array);
- * `inflightByNode` maps node name -> { cores, ramGb, jobs } already scheduled there (see inflightLoad /
- * leasesToInflight). `lastPlacedAt` maps node name -> epoch ms of its last placement (LRP tie-break).
- * Returns { action: 'place', node, ... } or { action: 'wait', reason, bestHeadroom, bestNode, ... }.
- */
-export function selectNode(
-  poolState,
-  jobKind = DEFAULT_JOB_KIND,
-  inflightByNode = {},
-  { minHeadroom = MIN_HEADROOM, lastPlacedAt = {} } = {},
-) {
-  const prof = resolveProfile(jobKind)
+export function selectNode(poolState, jobKind = DEFAULT_JOB_KIND, inflightByNode = {}, opts = {}) {
   const nodes = Array.isArray(poolState) ? poolState : poolState?.nodes ?? []
-  const rejected = []
-  const rows = []
-  nodes.forEach((node, order) => {
-    const why = capable(node, prof)
-    if (why) {
-      rejected.push({ node: node.name, reason: why })
-      return
-    }
-    const h = computeHeadroom(node, inflightByNode?.[node.name])
-    const fits = h.freeCores >= Math.min(prof.cores, h.usableCores) && h.freeRamGb >= Math.min(prof.ramGb, h.usableRamGb)
-    const placedAt = Number(lastPlacedAt?.[node.name]) || 0
-    rows.push({ node, order, h, placedAt, eligible: fits && h.effectiveFreeRatio >= minHeadroom })
-  })
-  if (rows.length === 0) return { action: 'wait', reason: 'no_eligible_node', bestHeadroom: null, bestNode: null, rejected }
-  const tieBreak = (a, b) =>
-    a.h.activeSlots - b.h.activeSlots || a.placedAt - b.placedAt || a.h.inflightCores - b.h.inflightCores || a.order - b.order
-  rows.sort((a, b) => b.h.effectiveFreeRatio - a.h.effectiveFreeRatio || tieBreak(a, b))
-  let pool = rows.filter((r) => r.eligible)
-  if (pool.length === 0) {
-    return { action: 'wait', reason: 'pool_saturated', bestHeadroom: rows[0].h.effectiveFreeRatio, bestNode: rows[0].node.name, rejected }
-  }
-  const headlessFirst = pool.filter((r) => !r.node.interactive && r.h.effectiveFreeRatio >= HEADLESS_FIRST_MIN_RATIO)
-  if (headlessFirst.length > 0) pool = headlessFirst
-  const top = pool[0].h.effectiveFreeRatio
-  const best = pool.filter((r) => top - r.h.effectiveFreeRatio <= NEAR_TIE_RATIO + 1e-9).sort(tieBreak)[0]
-  return {
-    action: 'place',
-    node: best.node.name,
-    local: !!best.node.local,
-    ...(best.node.host ? { host: best.node.host } : {}),
-    effectiveFreeRatio: best.h.effectiveFreeRatio,
-    headroom: best.h,
-    rejected,
-  }
-}
-
-/** Weight of an in-flight job's predicted cost at `ageMs` (full, then fading to INFLIGHT_RESIDUAL). */
-export function inflightWeight(ageMs, { rampMs = INFLIGHT_RAMP_MS, residual = INFLIGHT_RESIDUAL } = {}) {
-  if (!(ageMs > 0)) return 1
-  return Math.max(residual, 1 - (ageMs / rampMs) * (1 - residual))
+  return selectNodeForProfile(nodes, resolveProfile(jobKind), inflightByNode, opts)
 }
 
 /** Sum predicted in-flight cost per node from [{ node, kind, startedAt }]. */
@@ -1337,12 +1224,18 @@ export function parseCliArgs(argv) {
 }
 
 const pct = (r) => (r == null ? '-' : `${Math.round(r * 100)}%`)
+/** CTRS cell: `<active>+<standing>w` when the standing/ephemeral split is known, else the raw count. */
+const ctrs = (n) =>
+  Number.isFinite(n.activeEphemeralContainers)
+    ? `${n.activeEphemeralContainers}+${n.standingWarmContainers}w`
+    : Number.isFinite(n.activeContainers) ? String(n.activeContainers) : '-'
+const psi = (v) => (Number.isFinite(v) ? `${Math.round(v)}%` : '-')
 
 /** Text status table + per-job-kind recommendation. */
 export function formatStatus(state, inflightByNode = {}, { lastPlacedAt = {}, activeLeases } = {}) {
-  const head = ['NODE', 'STATE', 'LOAD1/5', 'CORES', 'FREE_RAM', 'HEADROOM', 'HEAVY', 'DISK', 'CTRS', 'CAPS']
+  const head = ['NODE', 'STATE', 'LOAD1/5', 'CORES', 'FREE_RAM', 'HEADROOM', 'HEAVY', 'PSI', 'DISK', 'CTRS', 'CAPS']
   const rows = state.nodes.map((n) => {
-    if (!n.online) return [n.name, `offline(${n.offlineReason ?? '?'})`, '-', '-', '-', '-', '-', '-', '-', '-']
+    if (!n.online) return [n.name, `offline(${n.offlineReason ?? '?'})`, ...Array(head.length - 2).fill('-')]
     const h = computeHeadroom(n, inflightByNode[n.name])
     const caps = [n.hasClaude && 'claude', n.hasDocker && 'docker', n.hasKvm && 'kvm'].filter(Boolean).join(',') || '-'
     return [
@@ -1352,9 +1245,10 @@ export function formatStatus(state, inflightByNode = {}, { lastPlacedAt = {}, ac
       String(n.nproc),
       `${(n.memAvailKb / KB_PER_GB).toFixed(1)}/${(n.memTotalKb / KB_PER_GB).toFixed(1)}G`,
       `${pct(h.effectiveFreeRatio)} (cpu ${pct(h.freeCpuRatio)} ram ${pct(h.freeRamRatio)})`,
-      n.heavyProcs ? String(n.heavyProcs.total) : '-',
+      n.heavyProcs ? `${n.heavyProcs.total} (${h.heavyBurstCores}c)` : '-',
+      `cpu ${psi(n.psiCpuSome60)} mem ${psi(n.psiMemSome60)}`,
       Number.isFinite(n.diskAvailGb) ? `${Math.round(n.diskAvailGb)}G` : '-',
-      Number.isFinite(n.activeContainers) ? String(n.activeContainers) : '-',
+      ctrs(n),
       caps,
     ]
   })

@@ -7,9 +7,16 @@
  *  - `activeContainers` / `containerRssGb`: running Docker containers counted from cgroup v2 scopes
  *    (`/sys/fs/cgroup/system.slice/docker-<id>.scope`, or the cgroupfs-driver `/sys/fs/cgroup/docker/<id>`) and
  *    their summed `memory.current`. No Docker socket access, so the probe never needs the docker group.
- *  - `dockerAdmission(node)`: a `requiresDocker` job is refused below `minFreeDiskGb` free disk (`disk_low`) or
- *    at/above the node's workload-scaled container ceiling (`containers_saturated`). Unknown readings (`null`)
- *    never refuse: an unreadable probe field is surfaced in `status --json`, not guessed.
+ *  - `standingWarmContainers` / `activeEphemeralContainers`: each container is classified from cgroup files only
+ *    (first pid's `/proc/<pid>/stat` start time vs `/proc/uptime`, and `cpu.stat` usage_usec). A container older
+ *    than `standingMinAgeSec` whose lifetime average stays below `standingMaxAvgCores` is a resting standing
+ *    (warm-farm) container; everything else, including any container whose files cannot be read, is active.
+ *  - `diskAdmission(node, prof)`: every job kind needs `minFreeDiskGbAnyJob` free disk (gates write build/ and tmp
+ *    worktrees); Docker kinds need `minFreeDiskGb` (`disk_low`).
+ *  - `dockerAdmission(node)`: a `requiresDocker` job is also refused at/above the node's workload-scaled ceiling of
+ *    ACTIVE EPHEMERAL containers (`containers_saturated`; resting warm-farm containers only cost RAM/disk, which the
+ *    headroom and disk floors already see). Without the split it falls back to `activeContainers`. Unknown readings
+ *    (`null`) never refuse: an unreadable probe field is surfaced in `status --json`, not guessed.
  *
  * Usage quota (`${KOVO_STATE_DIR:-~/.config/kovo}/usage-quota.json`, the account usage snapshot):
  *  - tier `full`: Claude weekly > 25% AND 5-hour > 20% remaining -> every lane runs.
@@ -32,6 +39,9 @@ import { JOB_PROFILES } from './pool-profiles.mjs'
  */
 export const POOL_ADMISSION_LIMITS = Object.freeze({
   minFreeDiskGb: 25,
+  minFreeDiskGbAnyJob: 8,
+  standingMinAgeSec: 600,
+  standingMaxAvgCores: 0.1,
   gcBelowDiskGb: 45,
   containersPerCore: 1.5,
   minActiveContainers: 8,
@@ -47,6 +57,8 @@ const CGROUP_DOCKER_DIR = `${CGROUP_ROOT}/docker`
 const SYSTEMD_SCOPE_RE = /^docker-[0-9a-f]{64}\.scope$/
 const CGROUPFS_ID_RE = /^[0-9a-f]{64}$/
 const round1 = v => Math.round(v * 10) / 10
+/** USER_HZ: `/proc/<pid>/stat` start times are in 1/100 s on every Linux ABI the pool runs. */
+const CLK_TCK = 100
 
 /** Workload-scaled running-container ceiling for one probed node. */
 export function maxActiveContainersFor(node, limits = POOL_ADMISSION_LIMITS) {
@@ -54,17 +66,29 @@ export function maxActiveContainersFor(node, limits = POOL_ADMISSION_LIMITS) {
   return Math.min(limits.maxActiveContainersCap, Math.max(limits.minActiveContainers, scaled))
 }
 
+/** Disk floor refusal for one job profile on one node (`disk_low`, null = admitted or unknown). */
+export function diskAdmission(node, prof, limits = POOL_ADMISSION_LIMITS) {
+  const floor = prof?.requiresDocker ? limits.minFreeDiskGb : limits.minFreeDiskGbAnyJob
+  return Number.isFinite(node?.diskAvailGb) && node.diskAvailGb < floor ? 'disk_low' : null
+}
+
 /** Docker placement refusal reason for one node (null = admitted). */
 export function dockerAdmission(node, limits = POOL_ADMISSION_LIMITS) {
-  if (Number.isFinite(node?.diskAvailGb) && node.diskAvailGb < limits.minFreeDiskGb)
-    return 'disk_low'
-  if (
-    Number.isFinite(node?.activeContainers) &&
-    node.activeContainers >= maxActiveContainersFor(node, limits)
-  ) {
-    return 'containers_saturated'
-  }
-  return null
+  const disk = diskAdmission(node, { requiresDocker: true }, limits)
+  if (disk) return disk
+  const active = Number.isFinite(node?.activeEphemeralContainers)
+    ? node.activeEphemeralContainers
+    : node?.activeContainers
+  return Number.isFinite(active) && active >= maxActiveContainersFor(node, limits)
+    ? 'containers_saturated'
+    : null
+}
+
+/** True when a container of `ageSec` that burned `cpuUsec` is resting standing (warm-farm) capacity. */
+export function isStandingContainer(ageSec, cpuUsec, limits = POOL_ADMISSION_LIMITS) {
+  if (!(Number.isFinite(ageSec) && Number.isFinite(cpuUsec)) || ageSec < limits.standingMinAgeSec)
+    return false
+  return cpuUsec / 1e6 / ageSec < limits.standingMaxAvgCores
 }
 
 /** `fn()`, or `fallback(err)` when it throws (probe reads race container exits and absent cgroup layouts). */
@@ -74,6 +98,22 @@ function attempt(fn, fallback) {
   } catch (err) {
     return fallback(err)
   }
+}
+
+/** Running container cgroup scope dirs (systemd and cgroupfs driver layouts). */
+function listContainerScopes(readdir) {
+  const layouts = [
+    [CGROUP_SYSTEMD_SLICE, SYSTEMD_SCOPE_RE],
+    [CGROUP_DOCKER_DIR, CGROUPFS_ID_RE],
+  ]
+  return layouts.flatMap(([dir, re]) =>
+    attempt(
+      () => readdir(dir),
+      () => [],
+    )
+      .filter(name => re.test(name))
+      .map(name => join(dir, name)),
+  )
 }
 
 /** Local disk + container probe. deps: { env, statfs, readdir, readFile }. Never throws. */
@@ -97,18 +137,7 @@ export function probeLocalDiskAndContainers(deps = {}) {
     () => readdir(CGROUP_ROOT).length >= 0,
     () => false,
   )
-  const layouts = [
-    [CGROUP_SYSTEMD_SLICE, SYSTEMD_SCOPE_RE],
-    [CGROUP_DOCKER_DIR, CGROUPFS_ID_RE],
-  ]
-  const scopes = layouts.flatMap(([dir, re]) =>
-    attempt(
-      () => readdir(dir),
-      () => [],
-    )
-      .filter(name => re.test(name))
-      .map(name => join(dir, name)),
-  )
+  const scopes = listContainerScopes(readdir)
   // A container that exited between readdir and read no longer holds memory (reads as 0).
   const rssBytes = scopes
     .map(scope =>
@@ -129,28 +158,86 @@ export function probeLocalDiskAndContainers(deps = {}) {
   }
 }
 
+/** First line of a file via `readFile`, or '' (container exited / file absent). */
+const firstLine = (readFile, path) =>
+  attempt(
+    () => String(readFile(path)).split('\n')[0].trim(),
+    () => '',
+  )
+
+/** Start time (s since boot) from a `/proc/<pid>/stat` line (fields after the `)`-terminated comm), or NaN. */
+const statStartSec = line => Number(line.replace(/^.*\) /, '').split(' ')[19]) / CLK_TCK
+
+/**
+ * Local standing-vs-ephemeral container split (parity: REMOTE_CONTAINER_AWK). deps: { readdir, readFile }.
+ * Unknown cgroup layout -> nulls. Never throws.
+ */
+export function probeLocalContainerActivity(deps = {}, limits = POOL_ADMISSION_LIMITS) {
+  const readdir = deps.readdir ?? readdirSync
+  const readFile = deps.readFile ?? (p => readFileSync(p, 'utf8'))
+  if (
+    !attempt(
+      () => readdir(CGROUP_ROOT).length >= 0,
+      () => false,
+    )
+  )
+    return { standingWarmContainers: null, activeEphemeralContainers: null }
+  const uptimeSec = Number(firstLine(readFile, '/proc/uptime').split(' ')[0])
+  const scopes = listContainerScopes(readdir)
+  const standing = scopes.filter(scope => {
+    const pid = firstLine(readFile, join(scope, 'cgroup.procs'))
+    const start = /^\d+$/.test(pid) ? statStartSec(firstLine(readFile, `/proc/${pid}/stat`)) : NaN
+    const usage = /^usage_usec (\d+)$/m.exec(
+      attempt(
+        () => String(readFile(join(scope, 'cpu.stat'))),
+        () => '',
+      ),
+    )
+    return isStandingContainer(uptimeSec - start, usage ? Number(usage[1]) : NaN, limits)
+  }).length
+  return { standingWarmContainers: standing, activeEphemeralContainers: scopes.length - standing }
+}
+
+/**
+ * POSIX awk over container scope dirs (one per input line): prints `count rssKb standing`. `-v up=<uptime s>
+ * pr=<proc root>`; limits are baked from POOL_ADMISSION_LIMITS. Exported for hermetic parity tests.
+ */
+export const REMOTE_CONTAINER_AWK = [
+  `BEGIN{hz=${CLK_TCK};ma=${POOL_ADMISSION_LIMITS.standingMinAgeSec};mc=${POOL_ADMISSION_LIMITS.standingMaxAvgCores}}`,
+  '{g=$0;b=g;sub(/.*\\//,"",b);sub(/^docker-/,"",b);sub(/\\.scope$/,"",b);if(b!~/^[0-9a-f]+$/||length(b)!=64)next',
+  'n++;m=0;if((getline m < (g "/memory.current"))<=0)m=0;close(g "/memory.current");r+=m/1024',
+  'p="";if((getline p < (g "/cgroup.procs"))<=0)p="";close(g "/cgroup.procs");if(p!~/^[0-9]+$/)next',
+  'st="";f=pr "/" p "/stat";if((getline st < f)<=0)st="";close(f);sub(/^.*\\) /,"",st);split(st,a," ")',
+  'u=-1;f=g "/cpu.stat";while((getline l < f)>0)if(l~/^usage_usec /){split(l,c," ");u=c[2]+0};close(f)',
+  'if(st==""||u<0)next;age=up-a[20]/hz;if(age>=ma&&u/1e6/age<mc)s++}',
+  'END{printf "%d %d %d\\n",n,r,s}',
+].join('\n')
+
 /**
  * POSIX sh fragment (one `;`-joinable line each) setting `dk` (free KiB, -1 unknown), `dc` (running containers,
- * -1 unknown) and `dr` (container RSS KiB) on a remote node. Appended to pool-scheduler's REMOTE_PROBE_SCRIPT.
+ * -1 unknown), `dr` (container RSS KiB) and `ds` (standing warm containers) on a remote node. Appended to
+ * pool-scheduler's REMOTE_PROBE_SCRIPT.
  */
 export const REMOTE_DISK_PROBE_SH = Object.freeze([
   `dk=$(df -Pk "$HOME" ${DOCKER_ROOT} 2>/dev/null | awk 'NR>1&&$4~/^[0-9]+$/{if(m==""||$4+0<m)m=$4+0}END{print (m==""?-1:m)}')`,
-  `dc=-1; dr=-1; if [ -d ${CGROUP_ROOT} ]; then` +
-    ' dc=0; dr=0; ' +
-    `for g in ${CGROUP_SYSTEMD_SLICE}/docker-*.scope ${CGROUP_DOCKER_DIR}/*; do [ -d "$g" ] || continue; ` +
-    'b=${g##*/}; b=${b#docker-}; b=${b%.scope}; [ ${#b} -eq 64 ] || continue; ' +
-    'm=$(cat "$g/memory.current" 2>/dev/null || echo 0); dc=$((dc+1)); dr=$((dr+m/1024)); done; fi',
+  `dc=-1; dr=-1; ds=-1; if [ -d ${CGROUP_ROOT} ]; then set -- $(` +
+    `for g in ${CGROUP_SYSTEMD_SLICE}/docker-*.scope ${CGROUP_DOCKER_DIR}/*; do [ -d "$g" ] && echo "$g"; done | ` +
+    `awk -v up="$(cut -d' ' -f1 /proc/uptime 2>/dev/null)" -v pr=/proc '${REMOTE_CONTAINER_AWK}'); ` +
+    'dc=${1:--1}; dr=${2:--1}; ds=${3:--1}; fi',
 ])
 /** Fields REMOTE_DISK_PROBE_SH contributes to the probe line, in order. */
-export const REMOTE_DISK_PROBE_FIELDS = '$dk $dc $dr'
+export const REMOTE_DISK_PROBE_FIELDS = '$dk $dc $dr $ds'
 
-/** Parse the remote disk/container probe fields (`[dk, dc, dr]` as numbers); unknown -> null. */
-export function parseRemoteDiskFields([dk, dc, dr] = []) {
+/** Parse the remote disk/container probe fields (`[dk, dc, dr, ds?]` as numbers); unknown -> null. */
+export function parseRemoteDiskFields([dk, dc, dr, ds] = []) {
   const known = v => Number.isFinite(v) && v >= 0
   return {
     diskAvailGb: known(dk) ? round1(dk / KB_PER_GB) : null,
     activeContainers: known(dc) ? dc : null,
     containerRssGb: known(dr) ? round1(dr / KB_PER_GB) : null,
+    ...(known(ds) && known(dc)
+      ? { standingWarmContainers: ds, activeEphemeralContainers: Math.max(0, dc - ds) }
+      : {}),
   }
 }
 
