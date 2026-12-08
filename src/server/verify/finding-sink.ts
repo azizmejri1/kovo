@@ -26,6 +26,7 @@ import {
   protocolOpIdOf,
   splitOperationSuffix,
   withOperationSuffix,
+  type CanonicalOperationKey,
 } from '../protocol/operation-key.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
@@ -297,7 +298,8 @@ function resolveFindingAttribution(
   outcome: ConfirmedOutcome,
 ): {
   readonly attribution: FindingAttribution
-  readonly operationKey: string
+  /** Minted from the resolved inventory template (never a producer-supplied raw key). */
+  readonly operationKey: CanonicalOperationKey
   readonly opId: string
 } {
   const resolved = resolveFindingEndpoint(deps.storage, deps.run, outcome)
