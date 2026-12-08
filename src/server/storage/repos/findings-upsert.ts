@@ -137,60 +137,56 @@ export abstract class FindingsUpsertRepository extends FindingsMutationsReposito
             ? existing.replaySpecId
             : (patch.replaySpecId ?? existing.replaySpecId)
         const mergedInput: Finding = {
-            ...existing.finding,
-            ...rawIncomingFinding,
-            id: existing.id,
-            ...(effectiveReplaySpecId !== undefined && effectiveReplaySpecId !== null
-              ? { replaySpecId: effectiveReplaySpecId }
-              : {}),
-            ...(patch.verificationTier != null ? { verificationTier: patch.verificationTier } : {}),
-            ...(!isExistingConfirmed && patch.fingerprintHash !== undefined
-              ? { fingerprintHash: patch.fingerprintHash }
-              : {}),
-            ...(patch.supersededByFindingId !== undefined
-              ? { supersededByFindingId: patch.supersededByFindingId }
-              : {}),
-            ...(patch.counterevidence !== undefined
-              ? { counterevidence: patch.counterevidence }
-              : {}),
-            ...(patch.confidenceRationale !== undefined
-              ? { confidenceRationale: patch.confidenceRationale }
-              : {}),
-            ...(patch.severityChangeConditions !== undefined
-              ? { severityChangeConditions: patch.severityChangeConditions }
-              : {}),
-            ...(patch.codeLocations != null ? { codeLocations: patch.codeLocations } : {}),
-            evidenceIds: [
-              ...new Set([...existing.finding.evidenceIds, ...(patch.finding?.evidenceIds ?? [])]),
-            ],
-            exchangeIds: [
-              ...new Set([
-                ...(existing.finding.exchangeIds ?? []),
-                ...(patch.finding?.exchangeIds ?? []),
-              ]),
-            ],
-            chainFactIds: [
-              ...new Set([
-                ...(existing.finding.chainFactIds ?? []),
-                ...(patch.finding?.chainFactIds ?? []),
-              ]),
-            ],
-            scopeRevision: Math.max(existing.finding.scopeRevision, currentScopeRevision),
-          }
+          ...existing.finding,
+          ...rawIncomingFinding,
+          id: existing.id,
+          ...(effectiveReplaySpecId !== undefined && effectiveReplaySpecId !== null
+            ? { replaySpecId: effectiveReplaySpecId }
+            : {}),
+          ...(patch.verificationTier != null ? { verificationTier: patch.verificationTier } : {}),
+          ...(!isExistingConfirmed && patch.fingerprintHash !== undefined
+            ? { fingerprintHash: patch.fingerprintHash }
+            : {}),
+          ...(patch.supersededByFindingId !== undefined
+            ? { supersededByFindingId: patch.supersededByFindingId }
+            : {}),
+          ...(patch.counterevidence !== undefined
+            ? { counterevidence: patch.counterevidence }
+            : {}),
+          ...(patch.confidenceRationale !== undefined
+            ? { confidenceRationale: patch.confidenceRationale }
+            : {}),
+          ...(patch.severityChangeConditions !== undefined
+            ? { severityChangeConditions: patch.severityChangeConditions }
+            : {}),
+          ...(patch.codeLocations != null ? { codeLocations: patch.codeLocations } : {}),
+          evidenceIds: [
+            ...new Set([...existing.finding.evidenceIds, ...(patch.finding?.evidenceIds ?? [])]),
+          ],
+          exchangeIds: [
+            ...new Set([
+              ...(existing.finding.exchangeIds ?? []),
+              ...(patch.finding?.exchangeIds ?? []),
+            ]),
+          ],
+          chainFactIds: [
+            ...new Set([
+              ...(existing.finding.chainFactIds ?? []),
+              ...(patch.finding?.chainFactIds ?? []),
+            ]),
+          ],
+          scopeRevision: Math.max(existing.finding.scopeRevision, currentScopeRevision),
+        }
         // An explicit `null` patch clears the stored value.
         if (patch.verificationTier === null) delete mergedInput.verificationTier
         if (patch.codeLocations === null) delete mergedInput.codeLocations
-        const mergedFinding: Finding = this.preserveMergedSecondaryReceipts(
-          run.id,
-          mergedInput,
-          [
-            { finding: existing.finding, replaySpecId: existing.replaySpecId },
-            {
-              finding: { ...existing.finding, ...rawIncomingFinding } as Finding,
-              replaySpecId: patch.replaySpecId ?? rawIncomingFinding.replaySpecId ?? null,
-            },
-          ],
-        )
+        const mergedFinding: Finding = this.preserveMergedSecondaryReceipts(run.id, mergedInput, [
+          { finding: existing.finding, replaySpecId: existing.replaySpecId },
+          {
+            finding: { ...existing.finding, ...rawIncomingFinding } as Finding,
+            replaySpecId: patch.replaySpecId ?? rawIncomingFinding.replaySpecId ?? null,
+          },
+        ])
 
         const cleanOrigins = [
           ...new Set([

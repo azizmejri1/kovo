@@ -104,7 +104,10 @@ function retainAccessVerification(
 
 /** Per-approved-host coverage rows of a report; pushes every unverified host onto `gaps`. */
 /** Coverage access-evidence reference; `recordedAt` stays absent when unknown. */
-function accessEvidenceRef(id: string, recordedAt: string | undefined): { id: string; recordedAt?: string } {
+function accessEvidenceRef(
+  id: string,
+  recordedAt: string | undefined,
+): { id: string; recordedAt?: string } {
   return recordedAt !== undefined ? { id, recordedAt } : { id }
 }
 
@@ -276,7 +279,13 @@ export function selectReportFindings(
       if (!finding.evidenceIds.length && !finding.exchangeIds?.length) return []
       if (findingKind === 'multi_step_chain') {
         const chainSpecId = replaySpecId ?? finding.replaySpecId
-        return [{ ...finding, findingKind, ...(chainSpecId !== undefined ? { replaySpecId: chainSpecId } : {}) }]
+        return [
+          {
+            ...finding,
+            findingKind,
+            ...(chainSpecId !== undefined ? { replaySpecId: chainSpecId } : {}),
+          },
+        ]
       }
       if (finding.evidenceIds.every(eid => currentEvidence.has(eid))) return [finding]
       const retained = retainedAccess.get(assetId)
