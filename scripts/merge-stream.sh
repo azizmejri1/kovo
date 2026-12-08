@@ -54,6 +54,8 @@
 #                            worker-gate.sh via git bundle + scp in an isolated remote worktree, fail-closed
 #                            on non-zero exit, and auto-fallback to local if SSH is unreachable.
 #   --full                   Force full gate (disables narrow-diff scoping via KOVO_GATE_FULL=1)
+#   --integration            Integration promotion: an engine/budgets diff (as for `agents/c*-cutover*` refs) runs
+#                            verify-flip-gates.sh --layer1 in parallel with the gate (scripts/lib/merge-early-layer1.sh)
 #   --push                   After a PASS fast-forward of <base>: `git push origin <base>` (non-fatal warning
 #                            on failure; the local landing stands). Never on --dry-run or a failed gate.
 #   --sync-warm-farm         After a PASS fast-forward: `bash scripts/sync-warm-farm.sh --ref <base>` (blocking,
@@ -112,6 +114,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+# shellcheck source=lib/merge-early-layer1.sh
+source "${SCRIPT_DIR}/lib/merge-early-layer1.sh"
+INTEGRATION_PROMOTION=0
 ORIG_ARGS=("$@")
 MAX_BASE_MOVED_RETRIES=1
 BASE_MOVED_RETRIES="${KOVO_MERGE_BASE_MOVED_RETRIES:-$MAX_BASE_MOVED_RETRIES}"
@@ -250,6 +255,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --full)
       FORCE_FULL_GATE=1
+      shift
+      ;;
+    --integration)
+      INTEGRATION_PROMOTION=1
       shift
       ;;
     --json)
@@ -628,7 +637,7 @@ cleanup() {
     rm -rf "$RUN_TMPDIR" >/dev/null 2>&1 || true
   fi
 }
-trap 'cleanup; release_merge_gate_lease; release_merge_lock' EXIT
+trap 'early_layer1_abort; cleanup; release_merge_gate_lease; release_merge_lock' EXIT
 
 if [[ -z "${TMPDIR:-}" ]]; then
   _kovo_tmp_base="${KOVO_TMPDIR:-${HOME:+${HOME}/guardian-bench-tmp}}"
@@ -1697,6 +1706,7 @@ if [[ "$gate_target" != "local" ]]; then
   run_remote_gate "$gate_target" "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}" || gate_rc=$?
   if (( gate_rc == 0 )); then
     gate_ran_remote=1
+    early_layer1_start "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}"
   elif (( gate_rc == 75 )); then
     echo "merge-stream: notice — remote gate on '${gate_target}' unreachable; falling back to local gate" >&2
     gate_rc=0
@@ -1720,7 +1730,9 @@ if (( gate_ran_remote == 0 )); then
     exit "$build_rc"
   fi
 
-  # 4. Run the fast gate on the MERGED TREE (never skipped for tests/docs-only branches).
+  # 4. Run the fast gate on the MERGED TREE (never skipped for tests/docs-only branches); an engine/budgets
+  #    integration promotion runs the Layer-1 flip gate alongside it (scripts/lib/merge-early-layer1.sh).
+  early_layer1_start "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}"
   if (( JSON_OUT == 0 )); then
     printf '== merge-stream: running fast gate on merged tree (%s + %s -> %s)\n' \
       "$BASE_REF" "${STREAM_REF:-$BASE_REF}" "${MERGED_SHA:0:8}"
@@ -1737,6 +1749,16 @@ fi
 
 # Gate finished: free the merge-gate placement lease now (EXIT trap covers the early-exit paths).
 release_merge_gate_lease
+
+# 4.2 Early parallel Layer-1 flip gate verdict (integration promotions touching engine/budgets only).
+l1_rc=0
+early_layer1_collect || l1_rc=$?
+if (( l1_rc != 0 )); then
+  elapsed=$(( $(date +%s) - t0 ))
+  emit_result "GATE_FAILED" "false" "${EARLY_L1_REASON}; '${BASE_REF}' left untouched at ${BASE_SHA:0:8}" \
+    "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
+  exit "$l1_rc"
+fi
 
 # 4.5 Independent kernel review lane check (R3-05).
 #     Fast no-op (<50ms) on non-kernel streams; blocks unreviewed confirmation-kernel diffs

@@ -171,6 +171,13 @@ static_checks_declare() {
   if [[ -f scripts/check-brand-casts.ts && -f scripts/brand-registry.json ]]; then
     static_check "nominal brand anti-cast AST gate (7 vectors + escape-cast ratchet)" node scripts/check-brand-casts.ts
   fi
+  # C29-LATENCY S6 single-source turn-budget AST check (<100ms, parser-only over src/server/engine): the swarm turn
+  # ceiling resolves only through resolveSwarmGlobalTurnCeiling (no primitive calls elsewhere, one option-bag key
+  # set incl. maxDurationMs, no ad-hoc maxGlobalTurns/maxTotalTurns). Exports main(). Registered only when the tree
+  # ships the canonical resolver file (synthetic fixture mini-repos copy worker-gate.sh without it).
+  if [[ -f scripts/check-budget-single-source.ts && -f src/server/engine/option7-coordinator.ts ]]; then
+    static_check "single-source turn-budget resolver AST check" node scripts/check-budget-single-source.ts
+  fi
   static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
   # Bug-museum test-signal canary (~2s): injects each escaped-class fault into a scratch tree and
   # requires the finding ledger to flag its expected row (kill rate must stay N/N; baseline green).
