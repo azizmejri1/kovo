@@ -32,6 +32,7 @@
  *        KOVO_MERGE_BATCH_GATE_CMD   custom gate command (runs locally in the tip worktree)
  *        KOVO_MERGE_BATCH_REMOTE_HOST remote pool node for bisect left halves (default kovo-worker-1)
  *        KOVO_GATE_STATE_DIR          dir holding main-red.lock + merge-logs (default ~/.config/kovo)
+ *        KOVO_GATE_CACHE_BYPASS=1     ignore the tree-SHA refs/notes/gate-cache PASS cache (forced fresh gate run)
  * Exit:  0 all candidates landed (or already in base), 1 anything left behind, 2 usage error.
  */
 import { spawn, spawnSync } from 'node:child_process'
@@ -47,6 +48,8 @@ import { DEFAULT_TIMEOUT_SEC as OPUS_TIMEOUT_SEC, appendQueue, changedProdFiles 
 import { BUILD_SHA_STAMP, UI_BUILD_INPUT_RE_SRC } from './sync-remote-main.mjs'
 import { loadPoolConfig, probePool, selectNode } from './pool-scheduler.mjs'
 import { applyBatchResults, dequeueReadyBatch, describeRedLock, releaseClaims, verifyPremergeReview } from './lib/merge-train-queue.mjs'
+import { attributeFindings, planOpusEjection } from './lib/merge-batch-blame.mjs'
+import { gateCacheKey, lookupGateCache, recordGatePass } from './lib/gate-tree-cache.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 export const DEFAULT_GATE_CMD = 'bash scripts/worker-gate.sh'
@@ -224,6 +227,8 @@ export async function defaultBisectHosts() {
 
 /**
  * Default gate: remote via pool-scheduler remote-gate (exit 75 => unreachable), else local worktree gate.
+ * A PASS already recorded in refs/notes/gate-cache for the identical tip tree + base tree + gate fingerprint
+ * skips the run (scripts/lib/gate-tree-cache.mjs); every fresh PASS is recorded there (never on --dry-run).
  * io (tests): { spawnSync, runLogged } replace the pool-scheduler pick/release and gate process runners.
  */
 export function makeDefaultGate(opts, io = {}) {
@@ -254,7 +259,19 @@ export function makeDefaultGate(opts, io = {}) {
       rmSync(wt, { recursive: true, force: true })
     }
   }
-  return async function gate({ baseSha, tipSha, label, hint, host: pinned }) {
+  const idEnv = identityEnv(opts.repo)
+  return async function gate(req) {
+    const key = gateCacheKey(git, opts.repo, { baseSha: req.baseSha, tipSha: req.tipSha, gateCmd })
+    const cached = lookupGateCache(git, opts.repo, key)
+    if (cached.hit) {
+      process.stderr.write(`merge-batch: gate-cache hit (tree ${short(key.tree)}, base tree ${short(key.baseTree)}); skipping ${gateCmd}\n`)
+      return { ok: true, host: 'cache', cached: true, rc: 0, logPath: '' }
+    }
+    const r = await placedGate(req)
+    if (r.ok && !opts.dryRun) recordGatePass(git, opts.repo, key, { host: r.host, env: idEnv })
+    return r
+  }
+  async function placedGate({ baseSha, tipSha, label, hint, host: pinned }) {
     mkdirSync(logDir, { recursive: true })
     const logPath = join(logDir, `${slug(label)}-${Date.now()}.log`)
     const mode = customCmd ? 'off' : opts.remoteGate
@@ -318,21 +335,12 @@ async function defaultOpusReview({ repo, baseSha, tipSha, queueFile }) {
 }
 
 /**
- * Map blocking findings to the batch branch(es) whose own diff (merge-base..branch) touched each file.
- * Returns { byBranch: name -> findings[] }, or null when any finding is unattributable (eject the group).
+ * Map blocking findings on the merged `tipSha` to the batch branch(es) that introduced / modified the flagged
+ * lines (git blame + commit reachability, then hunk line-range overlap; scripts/lib/merge-batch-blame.mjs).
+ * Returns { byBranch: name -> findings[], unattributed: findings[] }.
  */
-export function blameBranches(repo, baseSha, group, blocking) {
-  const byBranch = new Map()
-  const touched = new Map(group.map((b) => {
-    const mb = git(repo, ['merge-base', baseSha, b.sha], { allowFail: true }).out || baseSha
-    return [b.name, new Set(git(repo, ['diff', '--name-only', '--no-renames', mb, b.sha]).out.split('\n').filter(Boolean))]
-  }))
-  for (const f of blocking) {
-    const hits = group.filter((b) => f.file && touched.get(b.name).has(f.file))
-    if (!hits.length) return null
-    for (const b of hits) byBranch.set(b.name, [...(byBranch.get(b.name) || []), f])
-  }
-  return { byBranch }
+export function blameBranches(repo, baseSha, tipSha, group, blocking) {
+  return attributeFindings(git, repo, { baseSha, tipSha, group, findings: blocking })
 }
 
 const REF_UPDATE_SH = `set -u
@@ -531,17 +539,22 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     if (rv) for (const b of built.included) opusCleared.set(b.sha, rv.skipped ? 'SKIP' : rv.verdict)
     return res
   }
-  /** Eject only the branch(es) blamed for un-overridden P0 findings; returns the clean rest to re-run. */
-  function ejectOpus(res) {
-    const blame = res.group.length > 1 && res.opusBlock.length ? blameBranches(repo, res.baseSha, res.group, res.opusBlock) : null
-    const ejected = blame ? res.group.filter((b) => blame.byBranch.has(b.name)) : res.group
-    const names = new Set(ejected.map((b) => b.name))
-    for (const b of ejected) {
-      const fs = blame ? blame.byBranch.get(b.name) : res.opusBlock
+  /**
+   * Eject only the branch(es) blamed for un-overridden P0 findings, then re-run the clean rest. When a
+   * finding has null blame (external seam), the rest is isolated by per-branch bisect re-tests instead of
+   * being ejected wholesale; a single-branch group is always its own culprit.
+   */
+  function ejectOpus(res, retries) {
+    const blame = res.group.length > 1 && res.opusBlock.length ? blameBranches(repo, res.baseSha, res.tip, res.group, res.opusBlock) : null
+    const plan = planOpusEjection(res.group, res.opusBlock, blame)
+    for (const { branch: b, findings: fs } of plan.ejected) {
       set(b.name, 'BLOCKED_OPUS_REVIEW', b.sha, `opus P0: ${fs.map((f) => `${f.ruleId} ${f.file}${f.line ? `:${f.line}` : ''}`).join(', ') || 'unattributed'}`)
       opusFindings.push({ branch: b.name, sha: b.sha, findings: fs })
     }
-    return res.group.filter((b) => !names.has(b.name))
+    if (!plan.isolate) return solve(plan.rest, false, retries)
+    process.stderr.write(`merge-batch: ${blame.unattributed.length} opus P0 finding(s) unattributable to one branch; `
+      + `isolating ${plan.rest.length} branch(es) with per-branch re-tests\n`)
+    return plan.rest.length > 1 ? bisect(plan.rest, retries) : solve(plan.rest, false, retries)
   }
   const opusNote = (b) => (opusCleared.has(b.sha) ? `; opus=${opusCleared.get(b.sha)}` : '')
   async function land(res, externalRetries) {
@@ -598,7 +611,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     for (const res of [l, r]) if (res.group.length && res.pass) await land(res, retries)
     for (const res of [l, r]) {
       if (!res.group.length || res.pass) continue
-      if (res.opusBlock) await solve(ejectOpus(res), false, retries)
+      if (res.opusBlock) await ejectOpus(res, retries)
       else if (res.unavailable) fail(res)
       else if (res.group.length === 1) fail(res)
       else await bisect(res.group, retries)
@@ -609,7 +622,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     if (!knownFailing) {
       const res = await test(group, 'any')
       if (!res.group.length) return
-      if (res.opusBlock) return solve(ejectOpus(res), false, retries)
+      if (res.opusBlock) return ejectOpus(res, retries)
       if (res.pass) return land(res, retries)
       if (res.unavailable || res.group.length === 1) return fail(res)
       group = res.group
