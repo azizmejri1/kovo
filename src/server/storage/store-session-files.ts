@@ -95,9 +95,12 @@ export function writeArtifactFileOnDisk(
   // Every artifact-store write is jailed under `artifacts/` (no symlink component, no traversal) before mkdir.
   const artifactsRoot = join(directory, 'artifacts')
   mkdirSync(artifactsRoot, { recursive: true, mode: 0o700 })
-  const parts = group ? [runRef, group, artifactBucket(idRef), `${idRef}.txt`] : [runRef, artifactBucket(idRef), `${idRef}.txt`]
+  const parts = group
+    ? [runRef, group, artifactBucket(idRef), `${idRef}.txt`]
+    : [runRef, artifactBucket(idRef), `${idRef}.txt`]
   const file = mintScopedArtifactPath(artifactsRoot, parts.join('/'))
-  if (file === null) throw new Error('Refusing artifact write: target escapes the artifact store root.')
+  if (file === null)
+    throw new Error('Refusing artifact write: target escapes the artifact store root.')
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   try {
     writeFileSync(file, content, { flag: 'wx', mode: 0o600, flush: durable })

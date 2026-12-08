@@ -167,7 +167,13 @@ function lstatOrNull(fullPath: string, relPath: string): Stats | null {
 export function safeResolveUnderRoot(rootDir: string, relPath: string): string {
   const clean = relPath.replace(/^[ab]\//, '').replace(/\\/g, '/')
   const segments = clean.split('/').filter(seg => seg !== '' && seg !== '.')
-  if (!clean || clean.includes('\0') || clean.startsWith('/') || segments.length === 0 || segments.includes('..')) {
+  if (
+    !clean ||
+    clean.includes('\0') ||
+    clean.startsWith('/') ||
+    segments.length === 0 ||
+    segments.includes('..')
+  ) {
     throw new Error(`Unsafe file path rejected: "${relPath}"`)
   }
   // The shared filesystem jail (core/fs/scoped-path.ts): realpath root, lstat every existing component, reject
