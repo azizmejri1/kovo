@@ -3,9 +3,9 @@
  * zero-regex, zero-wordlist, fail-closed directly over the host EvidenceFactGraph.
  */
 import { classifyNextActionResponse, decodeNextFlightPayload } from '../../core/http/next-flight.ts'
-import { AUTH_HDR_KEYS } from '../fact-graph/builder.ts'
 import { hasPublicAccessVeto, isHttp2xx, isObjectIdKey, isSubstantiveSuccess } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
+import { nonCredHeadersMatch } from '../support/request-credentials.ts'
 import { foldOutcome, foldStatus, outcomeIsAuthDenial, outcomeIsOk, outcomeIsRedirect } from '../support/typed-outcome.ts'
 import { collectSubjectIds, credKey, requestTokens, samePathAndQuery } from './intra-tenant-rbac-helpers.ts'
 import type { IntraTenantRbacExchange as Ex } from './intra-tenant-rbac.ts'
@@ -25,7 +25,15 @@ export type DynamicSiblingDenialPremise = DynamicBase & {
   readonly probeEffectRank: DynamicEffectRank; readonly entityId?: string; readonly actorSubject?: string
   readonly routeModuleId?: string; readonly sharedScopeIds?: readonly string[]
 }
-export type DynamicRolePremise = ServerPageGatePremise | DynamicSiblingDenialPremise
+/**
+ * C32 Tier 3 premise-free causal escalation is RETIRED: every mode rejects fail-closed. A member's own effect that
+ * unlocks a denied gate is wire-identical to an authorized self-service elevation (just-in-time / eligible-role
+ * activation provisioned before the transcript), so no wire predicate decides it without a host policy premise.
+ */
+export type CausalEscalationPremise = DynamicBase & { readonly kind: 'causal_escalation'; readonly mode: string }
+export type DynamicRolePremise = ServerPageGatePremise | DynamicSiblingDenialPremise | CausalEscalationPremise
+export const isDynamicRolePremise = (p: { readonly kind: string }): p is DynamicRolePremise =>
+  p.kind === 'server_page_gate' || p.kind === 'dynamic_sibling_denial' || p.kind === 'causal_escalation'
 export interface DynamicPremiseContext {
   readonly graph: EvidenceFactGraph; readonly transcript: readonly Ex[]; readonly probe: Ex
   readonly pf: FactExchange; readonly tenant: string; readonly atLeast: (role: string | null) => boolean
@@ -44,10 +52,6 @@ const ALIVE_WRAP_KEYS: readonly string[] = Object.freeze(['user', 'data'])
 const isForeignIdKey = (k: string): boolean =>
   k !== 'id' && k !== '_id' && k !== 'uuid' && k !== 'userId' && k !== 'memberId'
   && ((k.length > 2 && k.endsWith('Id')) || (k.length > 3 && k.toLowerCase().endsWith('_id')))
-const VOLATILE_REQ_HDRS: ReadonlySet<string> = new Set([
-  'x-request-id', 'x-correlation-id', 'x-trace-id', 'x-kovo-trace-id', 'traceparent', 'tracestate',
-  'date', 'content-length', 'connection', 'accept-encoding', 'user-agent',
-])
 const isOk2xx = (f: FactExchange): boolean => isHttp2xx(f.status) && f.semanticOutcome === 'ok' && !f.hasTypedDenialError
 const readHdr = (f: FactExchange, name: string): string => (f.responseHeaders[name] ?? '').trim()
 const hasRedirHdr = (f: FactExchange): boolean => Boolean(readHdr(f, 'location') || readHdr(f, 'x-nextjs-redirect') || readHdr(f, 'x-action-redirect'))
@@ -57,21 +61,6 @@ function distinctPrincipal(a: TxEntry, bEx: Ex, bF: FactExchange): boolean {
   if (a.fact.canonicalActor === null || a.fact.canonicalActor === bF.canonicalActor) return false
   const ka = credId(a.ex, a.fact), kb = credId(bEx, bF), fa = normStr(a.ex.credentialFingerprint), fb = normStr(bEx.credentialFingerprint)
   return Boolean(ka && kb && ka !== kb && !(fa && fb && fa === fb))
-}
-function nonCredHeadersMatch(a: FactExchange, b: FactExchange): boolean {
-  const collect = (h: Readonly<Record<string, string>>): Map<string, string> => {
-    const out = new Map<string, string>()
-    for (const [k, v] of Object.entries(h)) {
-      const lk = k.trim().toLowerCase()
-      if (!lk || AUTH_HDR_KEYS.has(lk) || VOLATILE_REQ_HDRS.has(lk)) continue
-      out.set(lk, v.trim())
-    }
-    return out
-  }
-  const am = collect(a.requestHeaders), bm = collect(b.requestHeaders)
-  if (am.size !== bm.size) return false
-  for (const [k, v] of am) if (bm.get(k) !== v) return false
-  return true
 }
 function indexTx(graph: EvidenceFactGraph, transcript: readonly Ex[]): Map<string, TxEntry | null> {
   const out = new Map<string, TxEntry | null>()
@@ -470,14 +459,20 @@ function validateDynamicSiblingDenial(p: DynamicSiblingDenialPremise, ctx: Dynam
 }
 export const isDynamicDeleteProbe = (p: { readonly kind: string; readonly probeEffectRank?: number }, pf: FactExchange): boolean =>
   p.kind === 'dynamic_sibling_denial' ? p.probeEffectRank === 2 : p.kind === 'server_page_gate' && (p.probeEffectRank === 2 || pf.method === 'DELETE')
+/** Retired Tier 3 (see {@link CausalEscalationPremise}): no causal mode is decidable at the wire boundary. */
+const validateCausalEscalation = (): DynamicCheckResult =>
+  no('invalid_causal_escalation_mode', 'premise-free causal_escalation is retired (self-service elevation is wire-undecidable)')
 export const validateDynamicPremise = (p: DynamicRolePremise, ctx: DynamicPremiseContext): DynamicCheckResult =>
-  p.kind === 'server_page_gate' ? validateServerPageGate(p, ctx) : validateDynamicSiblingDenial(p, ctx)
+  p.kind === 'server_page_gate' ? validateServerPageGate(p, ctx)
+    : p.kind === 'dynamic_sibling_denial' ? validateDynamicSiblingDenial(p, ctx) : validateCausalEscalation()
 const bindsEntity = (f: FactExchange, eid: string): boolean =>
   requestTokens(f).has(eid) || f.objectIds.includes(eid) || collectSubjectIds(f.responseJson).has(eid)
 export function verifyDynamicReadback(
   p: DynamicRolePremise, ctx: DynamicPremiseContext, before: Ex, bF: FactExchange, after: Ex, aF: FactExchange, delEffect: boolean,
 ): DynamicCheckResult {
-  if (!bF.isReadOperation || !aF.isReadOperation) return no('readback_operation_mismatch', 'dynamic premise readback requires reads')
+  if (p.kind === 'causal_escalation' || !bF.isReadOperation || !aF.isReadOperation) {
+    return no('readback_operation_mismatch', 'dynamic premise readback requires reads')
+  }
   if (delEffect && (bF.canonicalActor === null || bF.canonicalActor !== aF.canonicalActor
     || !distinctPrincipal({ ex: before, fact: bF }, ctx.probe, ctx.pf) || !sameCred({ ex: before, fact: bF }, after, aF))) {
     return no('readback_persona_mismatch', 'delete custody requires one non-attacker readback session')

@@ -14,11 +14,11 @@ import {
   isNonSelfLatticeSubject, markerSwapLeaves, pathHasSegment, probeRequestedRole, readBflaStatesMatch, sameResourceRouter, samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
 import {
-  isDynamicDeleteProbe, validateDynamicPremise, verifyDynamicReadback,
+  isDynamicDeleteProbe, isDynamicRolePremise, validateDynamicPremise, verifyDynamicReadback,
   type DynamicPremiseContext, type DynamicRolePremise,
 } from './intra-tenant-rbac-premises.ts'
 export type {
-  DynamicEffectRank, DynamicRolePremise, DynamicSiblingDenialPremise, DynamicSiblingScope, ServerPageGatePremise,
+  CausalEscalationPremise, DynamicEffectRank, DynamicRolePremise, DynamicSiblingDenialPremise, DynamicSiblingScope, ServerPageGatePremise,
 } from './intra-tenant-rbac-premises.ts'
 import { disposableTwinProbe, evaluateDisposableTwin, twinReadbackBound } from './intra-tenant-rbac-twin.ts'
 import {
@@ -140,7 +140,7 @@ function validatePremise(
       || !EFFECT_FIELD_RE[premise.effectKind].test(premise.changedField)) {
       return no('invalid_role_defining_mutation_premise', 'effectKind/changedField mismatch')
     }
-  } else if (premise.kind === 'server_page_gate' || premise.kind === 'dynamic_sibling_denial') {
+  } else if (isDynamicRolePremise(premise)) {
     const r = validateDynamicPremise(premise, dynCtx(reqRole))
     if (!r.ok) return r
   } else return no('unknown_premise_kind', 'unsupported premise kind')

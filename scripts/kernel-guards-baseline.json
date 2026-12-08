@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 100,
-    "totalBytes": 2887763,
+    "manifestFiles": 102,
+    "totalBytes": 2890034,
     "over35KB": 11,
     "over160CharLines": 477,
     "is2xxCopies": 0,
@@ -274,7 +274,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac-premises.ts": {
-      "bytes": 32614,
+      "bytes": 32895,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -288,7 +288,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac.ts": {
-      "bytes": 35192,
+      "bytes": 35188,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -463,7 +463,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/support/capability-lattice.ts": {
-      "bytes": 16499,
+      "bytes": 16163,
       "longLines": 0,
       "maxLineLength": 153,
       "is2xxCopies": 0,
@@ -476,10 +476,24 @@
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
+    "src/server/kernel/support/json-leaves.ts": {
+      "bytes": 1006,
+      "longLines": 0,
+      "maxLineLength": 116,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
     "src/server/kernel/support/missing-authentication.ts": {
       "bytes": 26096,
       "longLines": 0,
       "maxLineLength": 158,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/support/request-credentials.ts": {
+      "bytes": 1324,
+      "longLines": 0,
+      "maxLineLength": 114,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },

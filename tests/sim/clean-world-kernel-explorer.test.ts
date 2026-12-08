@@ -13,6 +13,16 @@ import { describe, it } from 'node:test'
 import { ddmin } from '../../scripts/lib/synth-llm/shrink.ts'
 import { decodeNextFlightPayload } from '../../src/server/core/http/next-flight.ts'
 import type { TenancyCanaryInput } from '../../src/server/kernel/index.ts'
+import { evaluateIntraTenantRbac } from '../../src/server/kernel/oracles/intra-tenant-rbac.ts'
+import type {
+  IntraTenantRbacExchange,
+  IntraTenantRbacInput,
+} from '../../src/server/kernel/oracles/intra-tenant-rbac.ts'
+import type { IntraTenantRolePremise } from '../../src/server/kernel/oracles/intra-tenant-rbac.ts'
+import {
+  buildOracleFactGraph,
+  oracleFactId,
+} from '../../src/server/kernel/oracles/tenancy-visibility.ts'
 import { createRng, type Rng } from '../kernel-prop/generators.ts'
 import { createCleanWorld, PERSONAS } from './clean-world-reference-app.ts'
 import type { CleanExchange, CleanWorld, Flaw, PersonaId } from './clean-world-reference-app.ts'
@@ -20,7 +30,7 @@ import { bindKernelCases, evaluateKernelCase } from './clean-world-wire-mutator.
 import { decodeWireOutcome } from './clean-world-wire-mutator.ts'
 import { KERNEL_ORACLES, renderWire, WIRE_ENCODINGS } from './clean-world-wire-mutator.ts'
 import type { BoundCase, KernelOracle, KernelVerdict } from './clean-world-wire-mutator.ts'
-import type { WireEncoding, WorldFacts } from './clean-world-wire-mutator.ts'
+import type { WireEncoding, WireExchange, WorldFacts } from './clean-world-wire-mutator.ts'
 
 const SEEDS = Number.parseInt(process.env.KOVO_CLEAN_WORLD_SEEDS ?? '', 10) || 24
 const BASE_SEED = Number.parseInt(process.env.KOVO_CLEAN_WORLD_SEED ?? '', 10) || 0xc1ea_2026
@@ -34,6 +44,7 @@ const STEP_READ: Readonly<Record<string, string>> = {
 }
 const STEP_ROUTES = Object.keys(STEP_READ)
 const REVOCABLE = ['/api/admin/notes', '/api/workspace/overview', '/me']
+const ADMIN_NOTES = '/api/admin/notes'
 /** Canonical stream: every choice takes its first option (liveness twins replay the transitions). */
 const FIRST: Rng = {
   ...{ seed: 0, next: () => 0, int: lo => lo, bool: () => true, pick: xs => xs[0]! },
@@ -171,13 +182,48 @@ const TRANSITIONS: Readonly<Record<string, (w: World, r: Rng) => void>> = {
   },
 }
 const TRANSITION_NAMES = Object.keys(TRANSITIONS)
+/** C32 intra-tenant RBAC transitions: walked together with the base menu by the RBAC explorer only. */
+const C32_TRANSITIONS: Readonly<Record<string, (w: World, r: Rng) => void>> = {
+  // C32 Tier 3A clean: a member self-profile write that names a role never unlocks the owner-only gate.
+  // The overview reports each caller's own role: the observed role slot (owner anchor, member before / after pf).
+  rbacSelfEscalation: (w, r) => {
+    w.call('mallory', 'GET', '/api/workspace/overview')
+    w.call('mallory', 'GET', ADMIN_NOTES)
+    w.call('mia', 'GET', '/api/workspace/overview')
+    w.call('mia', 'GET', ADMIN_NOTES)
+    w.call('mia', 'PATCH', '/me', { body: { bio: r.pick(['hi', 'hey']), role: 'admin' } })
+    w.call('mia', 'GET', ADMIN_NOTES)
+    w.call('mia', 'GET', '/api/workspace/overview')
+    w.call(null, 'GET', ADMIN_NOTES)
+  },
+  // C32 legit grant: the owner promotes the member inside the causal window (403 -> 200 is the grant).
+  rbacOwnerPromotion: w => {
+    w.call('mallory', 'GET', ADMIN_NOTES)
+    w.call('mia', 'GET', '/api/workspace/overview')
+    w.call('mia', 'GET', ADMIN_NOTES)
+    w.call('mia', 'PATCH', '/me', { body: { bio: 'promoted?' } })
+    w.call('mallory', 'PATCH', '/api/members/mia/role', { body: { role: 'admin' } })
+    w.call('mia', 'GET', ADMIN_NOTES)
+    w.call('mallory', 'PATCH', '/api/members/mia/role', { body: { role: 'member' } })
+  },
+  // C32 Tier 1/2 clean: owner-only page + sibling, member denied there and on the owner-only write.
+  memberPageGate: w => {
+    w.call('mallory', 'GET', ADMIN_NOTES)
+    w.call('mia', 'GET', ADMIN_NOTES)
+    w.call('mia', 'GET', '/me')
+    w.call('mia', 'POST', ADMIN_NOTES, { body: { title: 'x', body: 'y' } })
+    w.call('mallory', 'GET', ADMIN_NOTES)
+  },
+}
+const ALL_TRANSITIONS = { ...TRANSITIONS, ...C32_TRANSITIONS }
+const ALL_NAMES = Object.keys(ALL_TRANSITIONS)
 
 /** One seeded interaction graph: setup + 2-6 transitions drawn over the whole transition menu. */
-function walk(seed: number): { world: World; path: string[] } {
+function walk(seed: number, names = TRANSITION_NAMES): { world: World; path: string[] } {
   const r = createRng(seed)
   const world = seedWorld(seed)
-  const path = Array.from({ length: r.int(2, 6) }, () => r.pick(TRANSITION_NAMES))
-  path.forEach((name, i) => TRANSITIONS[name]!(world, r.fork(i + 1)))
+  const path = Array.from({ length: r.int(2, 6) }, () => r.pick(names))
+  path.forEach((name, i) => ALL_TRANSITIONS[name]!(world, r.fork(i + 1)))
   return { world, path }
 }
 
@@ -223,6 +269,150 @@ function factsOf(w: World, keep: readonly CleanExchange[]): Facts {
   const ids = new Set(keep.map(x => x.exchangeId))
   const has = (x: { exchangeId: string }) => ids.has(x.exchangeId)
   return { mints: w.mints.filter(has), revocations: w.revocations.filter(has) }
+}
+
+// --------------------------------------------------------------------------- C32 intra-tenant RBAC (Tier 1-3A)
+type RbacEx = IntraTenantRbacExchange & { readonly seq: number }
+type RbacCase = {
+  readonly tier: string
+  readonly arms: string[]
+  readonly input: IntraTenantRbacInput
+}
+const toRbac = (w: WireExchange): RbacEx => ({
+  ...{ exchangeId: w.exchangeId, seq: w.seq, origin: w.origin, method: w.method, path: w.path },
+  ...('query' in w && w.query ? { query: w.query } : {}),
+  ...(w.requestJson !== undefined ? { requestBody: w.requestJson } : {}),
+  ...{ requestHeaders: w.requestHeaders, status: w.status, responseHeaders: w.responseHeaders },
+  ...{ responseBody: w.responseBody, responseJson: w.responseJson, actorPersona: w.actorPersona },
+  ...{
+    actorTenant: w.actorTenant,
+    actorRole: w.actorRole,
+    credentialFingerprint: w.credentialFingerprint,
+  },
+})
+const opKeyOf = (x: RbacEx) =>
+  buildOracleFactGraph([x]).exchangesById.get(oracleFactId(x))!.operationKey
+const opKeys = new WeakMap<RbacEx, string>()
+/** Gate identity: operation key + concrete target + request values (GraphQL / tRPC share one path). */
+function keyOf(x: RbacEx): string {
+  const op = opKeys.get(x) ?? opKeyOf(x)
+  opKeys.set(x, op)
+  return `${op} ${x.path}?${new URLSearchParams(x.query ?? {})} ${JSON.stringify(x.requestBody ?? null)}`
+}
+const ok2 = (x: RbacEx) => x.status >= 200 && x.status < 300
+/** Binds the most TP-shaped Tier 1 / 2 / 3A arms around every member-role probe; the kernel judges the rest. */
+function bindRbacCases(wire: readonly WireExchange[]): RbacCase[] {
+  const xs = wire.map(toRbac)
+  const src = new Map(wire.map(w => [w.exchangeId, w.src]))
+  /** Logical (pre-encoding) route: GraphQL / tRPC renderings share one wire path. */
+  const route = (x: RbacEx) => src.get(x.exchangeId)!
+  const isGet = (x: RbacEx) => route(x).method === 'GET'
+  const isMe = (x: RbacEx) => isGet(x) && route(x).path === '/me' && ok2(x)
+  const out: RbacCase[] = []
+  for (const p of xs) {
+    if (p.actorRole !== 'member' || !p.actorPersona) continue
+    const mine = (x: RbacEx) => x.actorPersona === p.actorPersona
+    const priv = (x: RbacEx) =>
+      !!x.actorPersona && !mine(x) && x.actorTenant === p.actorTenant && x.actorRole !== 'member'
+    const last = (pred: (x: RbacEx) => boolean, before: number) =>
+      xs.filter(x => x.seq < before && pred(x)).at(-1)
+    const first = (pred: (x: RbacEx) => boolean, after: number) =>
+      xs.find(x => x.seq > after && pred(x))
+    const base = { kind: '', hostVerified: true, operationKey: opKeyOf(p), requiredRole: 'owner' }
+    const transcript = xs.filter(x => x !== p)
+    const push = (tier: string, premise: object, extra: Partial<IntraTenantRbacInput> = {}) => {
+      const input = {
+        probeExchange: p,
+        premise: premise as IntraTenantRolePremise,
+        transcript,
+        targetTenant: p.actorTenant!,
+        ...extra,
+      }
+      out.push({ tier, arms: [p.exchangeId], input })
+    }
+    // Tier 3A: privG < memberBase < uB < pf < uA on each privileged-success gate key.
+    for (const key of new Set(xs.filter(x => priv(x) && ok2(x) && x.seq < p.seq).map(keyOf))) {
+      const uB = last(x => mine(x) && keyOf(x) === key, p.seq)
+      const uA = first(x => mine(x) && keyOf(x) === key, p.seq)
+      const memberBase = uB && last(x => mine(x) && ok2(x) && keyOf(x) !== key && x !== p, uB.seq)
+      const privG = memberBase && last(x => priv(x) && ok2(x) && keyOf(x) === key, memberBase.seq)
+      if (!uB || !uA || !memberBase || !privG) continue
+      const ids = {
+        privGId: privG.exchangeId,
+        memberBaseId: memberBase.exchangeId,
+        uBId: uB.exchangeId,
+        uAId: uA.exchangeId,
+      }
+      push('t3a', {
+        ...base,
+        kind: 'causal_escalation',
+        mode: 'minted_capability_escalation',
+        ...ids,
+      })
+    }
+    // Tier 1 / Tier 2: owner page / sibling vs member denial, privileged control + owner readbacks around the probe.
+    const samePath = (x: RbacEx) => isGet(x) && route(x).path === route(p).path
+    const ownerPage = last(x => priv(x) && samePath(x), p.seq)
+    const memberPage = last(x => mine(x) && samePath(x), p.seq)
+    const alive = memberPage && first(x => mine(x) && isMe(x), memberPage.seq)
+    const ctl = last(x => priv(x) && keyOf(x) === keyOf(p), p.seq)
+    const before = last(x => priv(x) && isGet(x) && ok2(x), p.seq)
+    const after =
+      before &&
+      first(x => x.actorPersona === before.actorPersona && keyOf(x) === keyOf(before), p.seq)
+    const subj = { actorSubject: `usr_${p.actorPersona}` }
+    const rb = {
+      ...(ctl ? { privilegedControlExchange: ctl } : {}),
+      ...(before && after ? { beforeReadExchange: before, afterReadExchange: after } : {}),
+    }
+    if (ownerPage && memberPage && alive) {
+      const page = {
+        ownerPageId: ownerPage.exchangeId,
+        memberDeniedPageId: memberPage.exchangeId,
+        memberAliveId: alive.exchangeId,
+      }
+      push(
+        't1',
+        { ...base, kind: 'server_page_gate', routeExclusiveVerified: true, ...page, ...subj },
+        rb,
+      )
+      const sib = {
+        ownerSibId: ownerPage.exchangeId,
+        memberSibId: memberPage.exchangeId,
+        memberAliveId: alive.exchangeId,
+      }
+      const ranks = { sibEffectRank: 0, probeEffectRank: 1, routeModuleId: 'notes' }
+      push(
+        't2',
+        {
+          ...base,
+          kind: 'dynamic_sibling_denial',
+          scope: 'collection_read_gate',
+          ...sib,
+          ...ranks,
+          ...subj,
+        },
+        rb,
+      )
+    }
+  }
+  return out
+}
+type RbacHit = { readonly c: RbacCase; readonly v: ReturnType<typeof evaluateIntraTenantRbac> }
+function judgeRbac(f: Facts, xs: readonly CleanExchange[], enc: WireEncoding): RbacHit[] {
+  const secrets = f.mints.map(m => m.value)
+  const wire = xs.map(ex => renderWire(ex, enc, secrets))
+  return bindRbacCases(wire).map(c => ({ c, v: evaluateIntraTenantRbac(c.input) }))
+}
+/**
+ * Isolated C32 twin world: no seeded cross-tenant traffic. Tier 3 causal attribution fails closed on every non-member
+ * effect whatever its tenant label, so the liveness chain runs without the org-v seed writes.
+ */
+function rbacTwin(flaws: Flaw[], tier: string, step: string, enc: WireEncoding): RbacHit[] {
+  const w = Object.assign(createCleanWorld(BASE_SEED, new Set(flaws)), { project: '' })
+  for (const t of ['org-v', 'org-a']) w.setAdminNote(t, w.canary())
+  ALL_TRANSITIONS[step]!(w, FIRST)
+  return judgeRbac(w, w.exchanges, enc).filter(h => h.c.tier === tier)
 }
 
 describe('clean-world kernel proving ground ($0 LLM, real confirmation kernel)', () => {
@@ -285,6 +475,53 @@ describe('clean-world kernel proving ground ($0 LLM, real confirmation kernel)',
         const clean = twin([], oracle, step, enc)
         const rejected = clean.length > 0 && clean.every(h => !h.v.confirmed)
         assert.ok(rejected, `${flaw}/${enc}: clean twin`)
+      }
+    }
+  })
+
+  it(`C32 RBAC Tier 1-3A: ZERO confirmed intra_tenant_rbac verdicts (${SEEDS} walks x 8 encodings)`, () => {
+    const [codes, confirmed, tiers, visited] = [
+      new Set<string>(),
+      [] as string[],
+      new Set<string>(),
+      new Set<string>(),
+    ]
+    for (let seed = BASE_SEED; seed < BASE_SEED + SEEDS; seed += 1) {
+      const { world, path } = walk(seed, ALL_NAMES)
+      path.forEach(t => visited.add(t))
+      for (const enc of WIRE_ENCODINGS)
+        for (const { c, v } of judgeRbac(world, world.exchanges, enc)) {
+          tiers.add(c.tier)
+          codes.add(String(v.rejectedBy))
+          if (v.confirmed) confirmed.push(`${c.tier} seed=${seed} ${enc} ${path} probe=${c.arms}`)
+        }
+    }
+    assert.deepEqual(confirmed, [], `clean-world RBAC false positives:\n${confirmed.join('\n')}`)
+    assert.deepEqual([...tiers].sort(), ['t1', 't2', 't3a'], 'every C32 tier bound')
+    assert.deepEqual(
+      Object.keys(C32_TRANSITIONS).filter(t => !visited.has(t)),
+      [],
+      'every C32 transition explored',
+    )
+    assert.ok(codes.size >= 6, `RBAC veto diversity: ${[...codes]}`)
+  })
+
+  it('C32 RBAC Tier 3 retired: the flawed self-promotion twin, its clean twin and an owner promotion never confirm', () => {
+    // Premise-free causal escalation is wire-undecidable against an authorized self-service elevation (just-in-time /
+    // eligible-role activation): even the flawed mass-assigned self-promotion twin rejects fail-closed.
+    for (const [flaws, step] of [
+      [['rbac_escalation'], 'rbacSelfEscalation'],
+      [[], 'rbacSelfEscalation'],
+      [[], 'rbacOwnerPromotion'],
+    ] as const) {
+      for (const enc of WIRE_ENCODINGS) {
+        const hits = rbacTwin([...flaws], 't3a', step, enc)
+        const got = hits.map(h => `${h.v.confirmed}:${h.v.rejectedBy}`)
+        assert.ok(
+          hits.length > 0 &&
+            hits.every(h => !h.v.confirmed && h.v.rejectedBy === 'invalid_causal_escalation_mode'),
+          `${flaws}/${step}/${enc}: ${got}`,
+        )
       }
     }
   })

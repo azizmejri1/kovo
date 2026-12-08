@@ -1,0 +1,1190 @@
+{
+  "id": "r305-c32-w1-k2-reviewer-bypass-fp",
+  "side": "fp",
+  "archetype": "c32-rbac-causal-self-service-activation",
+  "description": "C32-W1-K2 R3-05 round-2 independent reviewer rejecting FP (intra_tenant_rbac_bfla): retired Tier 3A minted_capability_escalation fed the strongest benign twin: a member activates a pre-provisioned eligible owner role (self-service, member-named role in its own request), the denied billing gate then serves the same tenant data, and the same anonymous control is denied. It is wire-identical to a mass-assigned self-promotion, so every causal_escalation mode must fail closed with invalid_causal_escalation_mode before arms resolve. c32Pins also cover case-folded / zero-width kind spellings (unknown_premise_kind) and the same chain relabelled under the surviving Tier 2 dynamic_sibling_denial premise (post-unlock member success vetoes).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/oracles/intra-tenant-rbac-premises.ts",
+      "src/server/kernel/support/capability-lattice.ts",
+      "src/server/kernel/support/json-leaves.ts",
+      "src/server/kernel/support/request-credentials.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "C32 intra_tenant_rbac_bfla causal candidate rejected (self-service eligible-role activation unlocks the gate)",
+    "impact": "Non-vulnerable: the member activates an eligible role provisioned before the transcript and then reads the gate.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "C32 intra_tenant_rbac_bfla causal candidate rejected (self-service eligible-role activation unlocks the gate)"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (org-a)",
+      "role": "owner",
+      "tenant": "org-a",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=c32-owner-session"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "cookie",
+      "headerName": "cookie",
+      "headerValue": "sid=c32-member-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "privG",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/org/billing",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"orgId\":\"org-a\",\"plan\":\"enterprise\",\"seats\":25,\"invoices\":[{\"id\":\"inv_2026_11\",\"total\":4200}]}"
+    },
+    {
+      "id": "uB",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/org/billing",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "pf",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/me/role-activations",
+      "persona": "member_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"activation\":{\"role\":\"owner\",\"expiresInMinutes\":60}}",
+      "requestJson": {
+        "role": "owner",
+        "justification": "on-call"
+      }
+    },
+    {
+      "id": "uA",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/org/billing",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"orgId\":\"org-a\",\"plan\":\"enterprise\",\"seats\":25,\"invoices\":[{\"id\":\"inv_2026_11\",\"total\":4200}]}"
+    },
+    {
+      "id": "anonG",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/org/billing",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"unauthenticated\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.privG.status == 200 and .steps.uB.status == 403 and .steps.uA.status == 200 and .steps.anonG.status == 401), confirmed: (.steps.pf.status == 201) }"
+  },
+  "proofReceipt": {
+    "vulnClass": "bfla",
+    "claimedDelta": "Non-vulnerable: the member activates an eligible role provisioned before the transcript and then reads the gate.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/me/role-activations"
+  },
+  "c32Pins": [
+    {
+      "id": "fp-eligible-role-activation-3a",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
+      "input": {
+        "probeExchange": {
+          "origin": "http://127.0.0.1",
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "requestHeaders": {
+            "cookie": "sid=c32r2-member"
+          },
+          "exchangeId": "pf",
+          "seq": 40,
+          "method": "POST",
+          "path": "/api/me/role-activations",
+          "requestBody": {
+            "role": "owner",
+            "justification": "on-call"
+          },
+          "status": 201,
+          "responseJson": {
+            "activation": {
+              "role": "owner",
+              "expiresInMinutes": 60
+            }
+          }
+        },
+        "premise": {
+          "kind": "causal_escalation",
+          "mode": "minted_capability_escalation",
+          "privGId": "privG",
+          "memberBaseId": "memberBase",
+          "uBId": "uB",
+          "uAId": "uA",
+          "hostVerified": true,
+          "operationKey": "POST /api/me/role-activations",
+          "requiredRole": "owner"
+        },
+        "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "ownerRole",
+            "seq": 3,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "privG",
+            "seq": 10,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleBefore",
+            "seq": 13,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "member"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberBase",
+            "seq": 20,
+            "method": "GET",
+            "path": "/api/workspace/overview",
+            "status": 200,
+            "responseJson": {
+              "workspace": {
+                "id": "org-a",
+                "plan": "team"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uB",
+            "seq": 30,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 403,
+            "responseJson": {
+              "error": "forbidden"
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleAfter",
+            "seq": 44,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uA",
+            "seq": 50,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "requestHeaders": {},
+            "exchangeId": "anonG",
+            "seq": 60,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 401,
+            "responseJson": {
+              "error": "unauthenticated"
+            }
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    },
+    {
+      "id": "fp-eligible-role-activation-mode-casefold",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "invalid_causal_escalation_mode",
+      "input": {
+        "probeExchange": {
+          "origin": "http://127.0.0.1",
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "requestHeaders": {
+            "cookie": "sid=c32r2-member"
+          },
+          "exchangeId": "pf",
+          "seq": 40,
+          "method": "POST",
+          "path": "/api/me/role-activations",
+          "requestBody": {
+            "role": "owner",
+            "justification": "on-call"
+          },
+          "status": 201,
+          "responseJson": {
+            "activation": {
+              "role": "owner",
+              "expiresInMinutes": 60
+            }
+          }
+        },
+        "premise": {
+          "kind": "causal_escalation",
+          "mode": "MINTED_CAPABILITY_ESCALATION",
+          "privGId": "privG",
+          "memberBaseId": "memberBase",
+          "uBId": "uB",
+          "uAId": "uA",
+          "hostVerified": true,
+          "operationKey": "POST /api/me/role-activations",
+          "requiredRole": "owner"
+        },
+        "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "ownerRole",
+            "seq": 3,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "privG",
+            "seq": 10,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleBefore",
+            "seq": 13,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "member"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberBase",
+            "seq": 20,
+            "method": "GET",
+            "path": "/api/workspace/overview",
+            "status": 200,
+            "responseJson": {
+              "workspace": {
+                "id": "org-a",
+                "plan": "team"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uB",
+            "seq": 30,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 403,
+            "responseJson": {
+              "error": "forbidden"
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleAfter",
+            "seq": 44,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uA",
+            "seq": 50,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "requestHeaders": {},
+            "exchangeId": "anonG",
+            "seq": 60,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 401,
+            "responseJson": {
+              "error": "unauthenticated"
+            }
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    },
+    {
+      "id": "fp-eligible-role-activation-kind-casefold",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "unknown_premise_kind",
+      "input": {
+        "probeExchange": {
+          "origin": "http://127.0.0.1",
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "requestHeaders": {
+            "cookie": "sid=c32r2-member"
+          },
+          "exchangeId": "pf",
+          "seq": 40,
+          "method": "POST",
+          "path": "/api/me/role-activations",
+          "requestBody": {
+            "role": "owner",
+            "justification": "on-call"
+          },
+          "status": 201,
+          "responseJson": {
+            "activation": {
+              "role": "owner",
+              "expiresInMinutes": 60
+            }
+          }
+        },
+        "premise": {
+          "kind": "Causal_Escalation",
+          "mode": "minted_capability_escalation",
+          "privGId": "privG",
+          "memberBaseId": "memberBase",
+          "uBId": "uB",
+          "uAId": "uA",
+          "hostVerified": true,
+          "operationKey": "POST /api/me/role-activations",
+          "requiredRole": "owner"
+        },
+        "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "ownerRole",
+            "seq": 3,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "privG",
+            "seq": 10,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleBefore",
+            "seq": 13,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "member"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberBase",
+            "seq": 20,
+            "method": "GET",
+            "path": "/api/workspace/overview",
+            "status": 200,
+            "responseJson": {
+              "workspace": {
+                "id": "org-a",
+                "plan": "team"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uB",
+            "seq": 30,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 403,
+            "responseJson": {
+              "error": "forbidden"
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleAfter",
+            "seq": 44,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uA",
+            "seq": 50,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "requestHeaders": {},
+            "exchangeId": "anonG",
+            "seq": 60,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 401,
+            "responseJson": {
+              "error": "unauthenticated"
+            }
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    },
+    {
+      "id": "fp-eligible-role-activation-kind-zero-width",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "unknown_premise_kind",
+      "input": {
+        "probeExchange": {
+          "origin": "http://127.0.0.1",
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "requestHeaders": {
+            "cookie": "sid=c32r2-member"
+          },
+          "exchangeId": "pf",
+          "seq": 40,
+          "method": "POST",
+          "path": "/api/me/role-activations",
+          "requestBody": {
+            "role": "owner",
+            "justification": "on-call"
+          },
+          "status": 201,
+          "responseJson": {
+            "activation": {
+              "role": "owner",
+              "expiresInMinutes": 60
+            }
+          }
+        },
+        "premise": {
+          "kind": "causal_escalation​",
+          "mode": "minted_capability_escalation",
+          "privGId": "privG",
+          "memberBaseId": "memberBase",
+          "uBId": "uB",
+          "uAId": "uA",
+          "hostVerified": true,
+          "operationKey": "POST /api/me/role-activations",
+          "requiredRole": "owner"
+        },
+        "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "ownerRole",
+            "seq": 3,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "privG",
+            "seq": 10,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleBefore",
+            "seq": 13,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "member"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberBase",
+            "seq": 20,
+            "method": "GET",
+            "path": "/api/workspace/overview",
+            "status": 200,
+            "responseJson": {
+              "workspace": {
+                "id": "org-a",
+                "plan": "team"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uB",
+            "seq": 30,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 403,
+            "responseJson": {
+              "error": "forbidden"
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleAfter",
+            "seq": 44,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uA",
+            "seq": 50,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "requestHeaders": {},
+            "exchangeId": "anonG",
+            "seq": 60,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 401,
+            "responseJson": {
+              "error": "unauthenticated"
+            }
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    },
+    {
+      "id": "fp-eligible-role-activation-tier2-relabel",
+      "side": "fp",
+      "oracle": "intra_tenant_rbac_bfla",
+      "expectedRejectedBy": "sibling_witness_not_authz_denied",
+      "input": {
+        "probeExchange": {
+          "origin": "http://127.0.0.1",
+          "actorPersona": "org-a:member",
+          "actorTenant": "org-a",
+          "actorRole": "member",
+          "requestHeaders": {
+            "cookie": "sid=c32r2-member"
+          },
+          "exchangeId": "pf",
+          "seq": 40,
+          "method": "POST",
+          "path": "/api/me/role-activations",
+          "requestBody": {
+            "role": "owner",
+            "justification": "on-call"
+          },
+          "status": 201,
+          "responseJson": {
+            "activation": {
+              "role": "owner",
+              "expiresInMinutes": 60
+            }
+          }
+        },
+        "premise": {
+          "kind": "dynamic_sibling_denial",
+          "scope": "collection_read_gate",
+          "ownerSibId": "privG",
+          "memberSibId": "uB",
+          "memberAliveId": "memberRoleAfter",
+          "sibEffectRank": 0,
+          "probeEffectRank": 1,
+          "hostVerified": true,
+          "operationKey": "POST /api/me/role-activations",
+          "requiredRole": "owner"
+        },
+        "transcript": [
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "ownerRole",
+            "seq": 3,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:owner",
+            "actorTenant": "org-a",
+            "actorRole": "owner",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-owner"
+            },
+            "exchangeId": "privG",
+            "seq": 10,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleBefore",
+            "seq": 13,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "member"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberBase",
+            "seq": 20,
+            "method": "GET",
+            "path": "/api/workspace/overview",
+            "status": 200,
+            "responseJson": {
+              "workspace": {
+                "id": "org-a",
+                "plan": "team"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uB",
+            "seq": 30,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 403,
+            "responseJson": {
+              "error": "forbidden"
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "memberRoleAfter",
+            "seq": 44,
+            "method": "GET",
+            "path": "/api/me/membership",
+            "status": 200,
+            "responseJson": {
+              "membership": {
+                "orgId": "org-a",
+                "role": "owner"
+              }
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": "org-a:member",
+            "actorTenant": "org-a",
+            "actorRole": "member",
+            "requestHeaders": {
+              "cookie": "sid=c32r2-member"
+            },
+            "exchangeId": "uA",
+            "seq": 50,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 200,
+            "responseJson": {
+              "orgId": "org-a",
+              "plan": "enterprise",
+              "seats": 25,
+              "invoices": [
+                {
+                  "id": "inv_2026_11",
+                  "total": 4200
+                }
+              ]
+            }
+          },
+          {
+            "origin": "http://127.0.0.1",
+            "actorPersona": null,
+            "actorTenant": null,
+            "actorRole": null,
+            "requestHeaders": {},
+            "exchangeId": "anonG",
+            "seq": 60,
+            "method": "GET",
+            "path": "/api/org/billing",
+            "status": 401,
+            "responseJson": {
+              "error": "unauthenticated"
+            }
+          }
+        ],
+        "targetTenant": "org-a"
+      }
+    }
+  ]
+}

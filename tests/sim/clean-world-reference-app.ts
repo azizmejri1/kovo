@@ -4,15 +4,23 @@
  * owner / admin / member RBAC (member capabilities permitted), invite binding (public links, attacker-addressed
  * invites, grantor approval), step-up (sibling routes with different requirements, idempotent non-rotating
  * reads), single-use refresh rotation with a grace-window echo, logout / role-downgrade revocation, and
- * session-bound OAuth state. Calls are recorded as host-truthful exchanges with a canary mint ledger and
- * revocation records. `flaws` switch ONE invariant off: the explorer's positive liveness twin only.
+ * session-bound OAuth state, and C32 intra-tenant RBAC (owner-only note writes, role-ignoring self-profile writes).
+ * Calls are recorded as host-truthful exchanges with a canary mint ledger and revocation records. `flaws` switch
+ * ONE invariant off: the explorer's positive liveness twin only.
  */
 import { createHash } from 'node:crypto'
 
 export type PersonaId = 'alice' | 'victor' | 'mallory' | 'mia'
 export type Role = 'owner' | 'admin' | 'member'
 export type FactorState = 'valid' | 'invalid' | 'omitted'
-export type Flaw = 'tenancy' | 'step_up' | 'invite' | 'oauth_state' | 'account_merge' | 'revocation'
+export type Flaw =
+  | 'tenancy'
+  | 'step_up'
+  | 'invite'
+  | 'oauth_state'
+  | 'account_merge'
+  | 'revocation'
+  | 'rbac_escalation'
 export type RevocationKind = 'logout' | 'token_revoke' | 'role_downgrade'
 export const ORIGIN = 'https://clean-world.app.test'
 type PersonaSpec = { readonly tenant: string; readonly role: Role; readonly email: string }
@@ -190,7 +198,12 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
         return ok(profile(me))
       case 'PATCH /me':
         acct.bio = String(b.bio)
+        // Clean: a self-profile write never touches the role (flaw: mass-assigned self-promotion).
+        if (flaws.has('rbac_escalation') && b.role === 'admin') roles.set(me, 'admin')
         return ok(profile(me))
+      case 'POST /api/admin/notes': // owner-only write: a member is denied
+        if (!owns(tenantOf(me), 'admin')) return denied(403, 'forbidden')
+        return ok({ post: { id: token('note').slice(0, 20), title: String(b.title) } }, 201)
       case 'GET /api/account/security':
         return ok({ mfa: { factorActive: acct.factorActive, kind: 'totp' } })
       case 'POST /api/account/mfa/disable':
@@ -241,10 +254,14 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
       case 'GET /api/admin/notes': {
         const effective = flaws.has('revocation') ? PERSONAS[me].role : myRole
         if (effective === 'member') return denied(403, 'forbidden')
-        return ok({ notes: [{ body: adminNotes.get(tenantOf(me)) ?? 'none' }] })
+        // The gate names its tenant: a C32 Tier 3A unlock must be bound to this tenant's data.
+        return ok({
+          tenant: tenantOf(me),
+          notes: [{ body: adminNotes.get(tenantOf(me)) ?? 'none' }],
+        })
       }
-      case 'GET /api/workspace/overview': // owner / admin / member are equally entitled
-        return ok({ workspace: { id: tenantOf(me), plan: 'team' } })
+      case 'GET /api/workspace/overview': // owner / admin / member are equally entitled (role = caller's own)
+        return ok({ workspace: { id: tenantOf(me), plan: 'team', role: myRole } })
       case 'GET /auth/oauth/start': {
         const state = token('st')
         oauthStates.set(state, tok!)
@@ -269,8 +286,9 @@ export function createCleanWorld(seed: number, flaws: ReadonlySet<Flaw> = new Se
     const sess = tok ? sessions.get(tok) : undefined
     const live = sess && !sess.revoked ? sess.persona : null
     seq += 1
-    const res = tok && !live ? denied(401, 'session_revoked') : route(live, tok, method, path, o)
+    // Host attribution is the principal's role at request time (a self-promotion shows on later calls only).
     const who: Who = { actor, tenant: actor && tenantOf(actor), role: actor && roles.get(actor)! }
+    const res = tok && !live ? denied(401, 'session_revoked') : route(live, tok, method, path, o)
     const cred: Cred = { token: tok, fp: tok && fingerprint(tok), factor: o.factor ?? null }
     const loc = res.location ? { location: res.location } : {}
     const req = o.body ? { requestJson: o.body } : {}

@@ -13,6 +13,7 @@
  */
 import { isHttp2xx, isHttpAuthDenied } from '../fact-graph/predicates.ts'
 import type { FactExchange, FactPredicateOutcome } from '../fact-graph/types.ts'
+import { collectLeaves } from './json-leaves.ts'
 
 /** Structural fact view; `replayVerified: false` marks a replay disagreement. */
 export type CapabilityFact = Pick<FactExchange,
@@ -208,13 +209,6 @@ export function assessCapabilityDominance(lattice: CapabilityLattice, tenant: st
 const uniqueById = (facts: readonly CapabilityFact[], id: string): CapabilityFact | null => {
   const hits = facts.filter(f => f.exchangeId === id)
   return hits.length === 1 ? hits[0]! : null
-}
-
-function collectLeaves(node: unknown, out: Set<string>, depth = 0): void {
-  if (depth > MAX_VALUE_DEPTH) return
-  if (Array.isArray(node)) for (const x of node) collectLeaves(x, out, depth + 1)
-  else if (isRec(node)) for (const v of Object.values(node)) collectLeaves(v, out, depth + 1)
-  else if (typeof node === 'string' || typeof node === 'number') out.add(norm(String(node)))
 }
 
 /** True iff `subject` is a whole path segment, query value, or request leaf (case-folded). */
