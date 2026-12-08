@@ -27,6 +27,9 @@
     "ExchangeId": {
       "ownerFile": "src/server/core/ids/custody-ids.ts"
     },
+    "RedactedWireBody": {
+      "ownerFile": "src/server/core/redact/redact-heuristic.ts"
+    },
     "KernelConfirmedVerdict": {
       "ownerFile": "src/server/kernel/spi.ts",
       "minter": "mintKernelConfirmedVerdict",

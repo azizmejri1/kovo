@@ -33,6 +33,7 @@ import {
 } from '../../redact.ts'
 import { extractEnvelopeEntityIds } from '../../protocol/entity-slot.ts'
 import { compileSafeClaimRegex } from '../../safe-regex.ts'
+import type { RedactedWireBody } from '../../../shared/brands.ts'
 
 export { SENSITIVE_HTTP_HEADER_RE, buildSecretEncodingVariants }
 
@@ -43,6 +44,9 @@ export type EgressChannel =
   | 'browser_result'
   | 'storage_log'
   | 'export'
+
+/** Every channel except `llm_tool_args` gets heuristic redaction and therefore yields Plane-2 `RedactedWireBody`. */
+export type EgressWireChannel = Exclude<EgressChannel, 'llm_tool_args'>
 
 export type PublicDerivedCapabilityMeta = Omit<DerivedCapabilityMeta, 'sha256' | 'sha256Prefix'>
 
@@ -533,11 +537,15 @@ export class EgressSanitizer {
     return normalizeEphemeralCapPlaceholders(matcher.redact(text))
   }
 
+  /** Exact + heuristic redaction; heuristic output only emits `[redacted]` forms, never a persona cap placeholder. */
+  private redactWireWithMatcher(text: string, matcher: SecretMatcher): RedactedWireBody {
+    return redactWithMatcher(this.redactExactWithMatcher(text, matcher))
+  }
+
   private redactTextWithMatcher(text: string, channel: EgressChannel, matcher: SecretMatcher): string {
     if (!text) return text
-    const exact = this.redactExactWithMatcher(text, matcher)
-    if (channel === 'llm_tool_args') return exact
-    return normalizeEphemeralCapPlaceholders(redactWithMatcher(exact))
+    if (channel === 'llm_tool_args') return this.redactExactWithMatcher(text, matcher)
+    return this.redactWireWithMatcher(text, matcher)
   }
 
   private sanitizeHttpHeadersWithMatcher(
@@ -564,8 +572,7 @@ export class EgressSanitizer {
         out[key] = '[redacted]'
         continue
       }
-      const exactRedacted = this.redactExactWithMatcher(value, matcher)
-      out[key] = normalizeEphemeralCapPlaceholders(redactWithMatcher(exactRedacted))
+      out[key] = this.redactWireWithMatcher(value, matcher)
     }
     return out
   }
@@ -601,11 +608,17 @@ export class EgressSanitizer {
   /**
    * Channel-aware text sanitization:
    * - `llm_tool_args`: exact-value redaction ONLY (preserves H-25 tool arguments & code).
-   * - All other channels: exact-value redaction + heuristic credential pattern redaction.
+   * - All other channels: exact-value redaction + heuristic credential pattern redaction, typed as the Plane-2
+   *   `RedactedWireBody` so wire sinks can require it without a cast.
    */
+  redactText(text: string, channel?: EgressWireChannel): RedactedWireBody
+  redactText(text: string, channel: EgressChannel): string
   redactText(text: string, channel: EgressChannel = 'worker_rpc'): string {
-    if (!text) return text
-    return this.redactTextWithMatcher(text, channel, this.getCompiledMatcher())
+    if (!text) return channel === 'llm_tool_args' ? text : redactWithMatcher(text)
+    const matcher = this.getCompiledMatcher()
+    return channel === 'llm_tool_args'
+      ? this.redactExactWithMatcher(text, matcher)
+      : this.redactWireWithMatcher(text, matcher)
   }
 
   /** Operation 2: Uniform structural HTTP header stripping across HTTP/1, HTTP/2, and Browser. */
