@@ -21,7 +21,7 @@ import type { ExecBoardManager } from '../src/server/orchestration/frontier/exec
 import '../src/server/remediation/patch-workflow.ts'
 import { patchWorkflowHost } from '../src/server/remediation/patch-workflow-types.ts'
 import { assessRetestHealth } from '../src/server/retest-health.ts'
-import { patchRetestKernel } from '../src/server/verify/inline/exec-verify-patch-retest-kernel.ts'
+import { patchRetestKernel } from '../src/server/verify/replay/patch-retest-kernel.ts'
 
 const root = resolve(fileURLToPath(import.meta.url), '../..')
 const resolver = createLayerResolver(loadLayerMap(join(root, DEFAULT_LAYER_MAP)))
