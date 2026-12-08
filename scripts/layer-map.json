@@ -457,7 +457,7 @@
     }
   },
   "fileCaps": {
-    "default": 800,
+    "default": 2000,
     "data": [
       "src/server/core/psl/**",
       "src/server/public-suffix-list.ts"

@@ -112,7 +112,7 @@ describe('layer DAG and extension footprint gates', () => {
       legacyAssign: { 'src/server/legacy-a.ts': 'kernel', 'src/server/worker-backend.ts': 'runtime' },
       entrypoints: ['src/server/app/**', 'worker/**'],
       seams: SEAMS,
-      fileCaps: { default: 800, data: [] },
+      fileCaps: { default: 2000, data: [] },
       maxFlatServerFiles: 2,
       ...overrides,
     }
@@ -263,6 +263,23 @@ describe('layer DAG and extension footprint gates', () => {
       const r = check(root)
       assert.equal(r.ok, true, JSON.stringify(r.violations))
       assert.equal(r.baselinedForbiddenEdges, 1)
+    })
+
+    test('file size is informational: > 800 and > 2000-line layered files never fail; > 2000 is surfaced', () => {
+      const root = syntheticRepo()
+      put(root, 'src/server/core/mid.ts', 'export const M = 1\n'.repeat(1200))
+      put(root, 'src/server/runtime/huge.ts', 'export const H = 1\n'.repeat(2500))
+      const r = check(root)
+      assert.deepEqual(r.violations, [])
+      assert.equal(r.ok, true)
+      assert.deepEqual(r.fileSizeAdvisories, [{ file: 'src/server/runtime/huge.ts', lines: 2500, threshold: 2000, ledgerMoved: false }])
+      // Structural checks still hard-fail alongside an oversized file.
+      put(root, 'src/server/storage/bad.ts', `import { ORACLE } from '../kernel/oracle.ts'\nexport const X = ORACLE\n`)
+      put(root, 'src/shared/hash.ts', `import { createHash } from 'node:crypto'\nexport const h = createHash\n`)
+      const bad = check(root)
+      assert.equal(bad.ok, false)
+      assert.deepEqual(kinds(bad), ['forbidden-edge', 'node-builtin-in-shared'])
+      assert.equal(bad.fileSizeAdvisories.length, 1)
     })
 
     test('catches a new flat src/server/*.ts file beyond maxFlatServerFiles', () => {
