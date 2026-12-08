@@ -414,15 +414,12 @@ describe('LB-E2 headroom tiers and SCHEDULER-TURBO', () => {
     assert.equal(at(46_000).inflightCores, 0)
   })
 
-  it(
-    'every ledger fold (daemon / run-batch / warm-farm) applies the same 45s CPU decay as pick',
-    () => {
-      const now = 80_000_000
-      const l = [{ node: 'w', jobKind: 'merge-gate', cores: 8, ramGb: 10, startedAt: now - 46_000 }]
-      const ramp = leases.leasesToInflight(l, now, { weight: pool.inflightWeight }).w
-      assert.equal(ramp.cores, pool.leaseInflight(l, now).w.cores)
-    },
-  )
+  it('every ledger fold (daemon / run-batch / warm-farm) applies the same 45s CPU decay as pick', () => {
+    const now = 80_000_000
+    const l = [{ node: 'w', jobKind: 'merge-gate', cores: 8, ramGb: 10, startedAt: now - 46_000 }]
+    const ramp = leases.leasesToInflight(l, now, { weight: pool.inflightWeight }).w
+    assert.equal(ramp.cores, pool.leaseInflight(l, now).w.cores)
+  })
 
   it('headless merge-gate / worker-gate fit down to the 15% floor without a pool_saturated label (>= 64 cores)', () => {
     for (const nproc of [64, 96])
@@ -443,13 +440,10 @@ describe('LB-E2 headroom tiers and SCHEDULER-TURBO', () => {
     )
   })
 
-  it(
-    'the 15% gate floor also holds on the 32-core pool workers',
-    () => {
-      const d = pool.selectNode([headlessAt('kovo-worker-2', 0.2)], 'merge-gate')
-      assert.equal(d.action, 'place', d.reason)
-    },
-  )
+  it('the 15% gate floor also holds on the 32-core pool workers', () => {
+    const d = pool.selectNode([headlessAt('kovo-worker-2', 0.2)], 'merge-gate')
+    assert.equal(d.action, 'place', d.reason)
+  })
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -570,23 +564,20 @@ describe('LB-E3 standing warm-farm containers, topology caps, 2 + 2 Flash split'
     })
   })
 
-  it(
-    'pending container reservations gate Docker admission when the standing/ephemeral split is probed',
-    () => {
-      const now = 90_000_000
-      const n = resting('kovo-worker-1', {
-        nproc: 12,
-        activeContainers: 27,
-        activeEphemeralContainers: 5,
-      })
-      const [view] = leases.withContainerReservations(
-        [n],
-        [{ node: n.name, containers: 13, startedAt: now - 1000 }],
-        now,
-      )
-      assert.equal(quota.dockerAdmission(view), 'containers_saturated')
-    },
-  )
+  it('pending container reservations gate Docker admission when the standing/ephemeral split is probed', () => {
+    const now = 90_000_000
+    const n = resting('kovo-worker-1', {
+      nproc: 12,
+      activeContainers: 27,
+      activeEphemeralContainers: 5,
+    })
+    const [view] = leases.withContainerReservations(
+      [n],
+      [{ node: n.name, containers: 13, startedAt: now - 1000 }],
+      now,
+    )
+    assert.equal(quota.dockerAdmission(view), 'containers_saturated')
+  })
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -832,15 +823,12 @@ describe('LB-E7 pool-events allowlist and remote-only liveness', () => {
     leases.releasePlacementLease(l.id, { path: ledgerPath, env })
   })
 
-  it(
-    'pulse-cluster emits containersByApp (standing warm containers per topology app)',
-    () => {
-      const report = pulse.buildClusterReport({
-        stateDir: tmp(),
-        nowMs: Date.now(),
-        env: { KOVO_POOL_LEASES_OFF: '1', KOVO_POOL_EVENTS_OFF: '1' },
-      })
-      assert.ok('containersByApp' in report)
-    },
-  )
+  it('pulse-cluster emits containersByApp (standing warm containers per topology app)', () => {
+    const report = pulse.buildClusterReport({
+      stateDir: tmp(),
+      nowMs: Date.now(),
+      env: { KOVO_POOL_LEASES_OFF: '1', KOVO_POOL_EVENTS_OFF: '1' },
+    })
+    assert.ok('containersByApp' in report)
+  })
 })
