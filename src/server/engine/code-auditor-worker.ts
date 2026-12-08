@@ -37,24 +37,16 @@ import {
   type CamRunState,
 } from './code-auditor-cam.ts'
 import {
-  AUTH_STATE_MACHINE_LANE,
-  BLUEPRINT_PROOF_PATHS,
   EMIT_BLUEPRINT_TOOL,
-  EXPRESSION_EVAL_ORACLE,
   fail,
   ok,
-  proofRef,
   serveEmitBlueprint,
-  TEMPLATE_EVAL_ORACLE,
   text,
   type EmitMissionScope,
 } from './code-auditor-emit.ts'
 import { READ_CALL_CHAIN_TOOL } from './code-auditor-callchain-pack.ts'
-import {
-  CODE_AUDITOR_MISSION_SYSTEM_PREFIX,
-  posixRepoPath,
-  type CodeAuditorMission,
-} from './code-auditor-missions.ts'
+import { posixRepoPath, type CodeAuditorMission } from './code-auditor-missions.ts'
+import { renderCodeAuditorSystemPrompt } from './code-auditor-prompts.ts'
 import { CODE_AUDITOR_SCHEDULER_BOUNDS, missionCoverageMet } from './code-auditor-scheduler.ts'
 import { createContextCompactor, workerCompactorSeams } from './context-compactor.ts'
 import type { ContextMessage } from './context-fork.ts'
@@ -185,67 +177,18 @@ export interface RunCodeAuditorOptions {
   readonly toolNames?: readonly string[]
 }
 
-/**
- * Track 2 template / expression evaluation lane: a traced renderer / evaluator sink becomes a `compute_expr` blueprint
- * immediately (the host mints the bounded arithmetic canaries), never a stream of ad-hoc reflection reads.
- */
-const templateEvalLane =
-  'Template / expression evaluation (compute_expr): when a user-controlled parameter reaches a server-side template ' +
-  'renderer, macro or expression evaluator (Velocity, FreeMarker, Twig, Jinja, Pebble, Thymeleaf, SpEL, OGNL, ERB, ' +
-  'Handlebars, EJS, or a page / document source the app evaluates as a template), including unauthenticated GET / POST ' +
-  'query or path endpoints that render wiki, search, feed or document templates, emit_blueprint right away: vulnClass ' +
-  `and oracleId ${TEMPLATE_EVAL_ORACLE} (${EXPRESSION_EVAL_ORACLE} for expression languages), the exact method and ` +
-  'route, requestShape naming the parameter and where it travels (query / path / body field), sinkFile + sinkLine ' +
-  `at the template or handler line that evaluates it, and proofPath ${proofRef('injection')}. The live hunter ` +
-  'verifies it with the host compute_expr bounded arithmetic canary evaluation (2 host-minted challenges + a benign ' +
-  'literal control); reading the template or reasoning about reflection is not a verification, so never stop there. ' +
-  'Carry every k=v dispatch guard, every listed alternate route and the declared template syntax / dialect of the ' +
-  'document header into requestShape / rationale.\n'
-
-/** Byte-stable auditor operating rules (appended to the frozen CAM mission prefix, rendered per tool surface). */
-const codeAuditorRules = (toolNames: readonly string[]): string =>
-  'You are the read-only Code Auditor of a defensive security QA verification swarm on an authorized white-box app. ' +
-  `You never send traffic: your tools are ${proseList(toolNames, ' and ')}.\n` +
-  'Audit your mission targets on THREE tracks, interleaved, and finish via complete() once every target is checked.\n' +
-  'Track 1 (AuthZ: BOLA / BFLA / missing authentication, CWE-306): open each target router, controller, resolver and ' +
-  'server-action file and diff the authentication, tenant-scoping and role middleware across its sibling handlers. A ' +
-  'handler that omits a check its siblings enforce is a blueprint: name the sibling guard it lacks in authGap, pass the ' +
-  'paired Next-Action id from the mission kickoff as actionId (Server Actions are POST to their page path) or the tRPC ' +
-  'procedure / GraphQL field as operation, give the exact JSON request body in requestShape, and set proofPath ' +
-  `${proofRef('isolation')} (REST / RPC reads) or ${proofRef('mutation')} (REST / RPC tenant / role writes). A Server ` +
-  'Action tenant / role blueprint (reads and destructive writes) passes actionId and may omit proofPath: its hunter ' +
-  'runs run_sandbox_script (ctx.nextAction(...) + victim setup + readback) and submits verify_finding({ scriptRunId }), ' +
-  'which the host settles by 2x witness replay (tenancy_canary / intra_tenant_rbac_bfla, auto delete mode, JSON-array ' +
-  'argument rebinding). A handler that skips the ' +
-  `authentication its siblings enforce gets vulnClass missing_authentication with proofPath ${proofRef('isolation')}: ` +
-  'authGap names the guarded sibling verb + route, requestShape gives the body and content-type (multipart included). ' +
-  "For a form / file-upload handler (sValidator('form', ...), zValidator('form', ...), multer), requestShape names " +
-  'multipart/form-data, the exact form field name(s) and the file MIME type, plus an Origin header set to the ' +
-  'in-scope origin when CSRF middleware is mounted. ' +
-  'GraphQL resolvers: method "POST", endpoint the GraphQL mount path (e.g. /graphql), operation the ' +
-  `query / mutation field name, sinkFile + sinkLine at the resolver method, proofPath ${proofRef('mutation')} (writes) ` +
-  `or ${proofRef('isolation')} (reads); a confirmed sibling guard omission or weak_or_missing_role_guard hypothesis is ` +
-  'already a complete Track 1 blueprint, so emit it immediately rather than proving it statically. ' +
-  'Start from the mission targets.\n' +
-  'Track 2 (non-AuthZ, high severity): trace user-controlled input (path / query / body / headers / action and RPC ' +
-  `arguments) into raw SQL or interpolated ORM where clauses (proofPath ${proofRef('booleanDiff')}, or ` +
-  `${proofRef('timingDiff')} when blind), template / macro evaluation (${proofRef('injection')}), outbound URL fetchers ` +
-  `(${proofRef('oob')}), and file-path / command sinks (${proofRef('injection')}, or ${proofRef('oob')} when the effect ` +
-  'is blind). Emit only when the input reaches the sink with no sanitizer or parameterization on the traced path.\n' +
-  templateEvalLane +
-  AUTH_STATE_MACHINE_LANE +
-  'The moment a trace closes, call emit_blueprint {vulnClass, method, endpoint, sinkFile, sinkLine, authGap, actionId, ' +
-  'exportName, page, operation, requestShape, proofPath, oracleId, traceChain, guardChain, helperSymbol, rationale} ' +
-  '(actionId for a paired Server Action, exportName + page for a source-only one): live hunters verify it while you ' +
-  'keep auditing. Emit highest-risk first; never wait to batch. ' +
-  'read_call_chain returns a handler with its guard bodies, callees / callers and sibling guards in one call: prefer ' +
-  'it over chains of read_source. Issue independent reads in the same turn (they run concurrently). Keep calling ' +
-  'tools every turn: a reply without a tool call is not a completion.\n' +
-  `Valid proofPath values: ${BLUEPRINT_PROOF_PATHS.map(proofRef).join(', ')}.`
-
+/** THE unified Code Auditor system prompt (`code-auditor-prompts.ts`, in-process mode) over the run's protocol surface. */
 function renderMissionSystem(host: CodeAuditorHost, toolNames: readonly string[]): string {
-  const origins = `In-scope origins: ${host.origins.join(', ') || '(none)'}`
-  return [CODE_AUDITOR_MISSION_SYSTEM_PREFIX, codeAuditorRules(toolNames), origins].join('\n')
+  const { graphqlMounts, tenantHeaders, trpcProcedures } = host.knowledge.surface
+  const trpc = trpcProcedures.find(p => p.path.endsWith(`/${p.procedure}`))
+  return renderCodeAuditorSystemPrompt({
+    mode: 'in_process',
+    toolNames,
+    origins: host.origins,
+    graphqlMounts,
+    ...(trpc ? { trpcMount: trpc.path.slice(0, -trpc.procedure.length - 1) } : {}),
+    tenantHeaders: tenantHeaders.map(h => h.headerName),
+  })
 }
 
 function serveRepoSearch(
@@ -444,6 +387,39 @@ const readSucceeded = (result: string | undefined): boolean => {
 }
 
 /**
+ * Gate A + Gate B admission tally of a bridge mission's blueprints: every offered blueprint is emitted or counted under
+ * its structured refusal code (`bridge_mission_cap` = past the per-mission cap, dropped before Gate A).
+ */
+export function tallyBridgeEmits(
+  actions: readonly SwarmWorkerAction[],
+  results: readonly string[],
+  truncated: number,
+): {
+  blueprintsOffered: number
+  blueprintsEmitted: number
+  rejectedByReason: Record<string, number>
+} {
+  const rejectedByReason: Record<string, number> =
+    truncated > 0 ? { bridge_mission_cap: truncated } : {}
+  let offered = truncated,
+    emitted = 0
+  actions.forEach((a, k) => {
+    if (a.tool !== EMIT_BLUEPRINT_TOOL.name) return
+    offered += 1
+    let out: { ok?: unknown; enqueued?: unknown; error?: unknown; reason?: unknown } = {}
+    try {
+      out = JSON.parse(results[k] ?? '{}') as typeof out
+    } catch {
+      out = { error: 'non_json_result' } // an unparseable admission result is counted, never dropped
+    }
+    if (out.ok === true && out.enqueued === true) return void (emitted += 1)
+    const code = [out.error, out.reason].find(c => typeof c === 'string' && c) ?? 'not_enqueued'
+    rejectedByReason[String(code)] = (rejectedByReason[String(code)] ?? 0) + 1
+  })
+  return { blueprintsOffered: offered, blueprintsEmitted: emitted, rejectedByReason }
+}
+
+/**
  * A `cli_bridge` frontier mission: ONE read-only CLI session whose JSON output replays as one ordered host turn
  * (`read_source` sink anchors, then `emit_blueprint` through the shared Gate A + Gate B admission). `null` => the
  * bridge fell back (telemetry emitted) and the caller runs the mission on the primary driver.
@@ -508,7 +484,7 @@ async function serveBridgeMission(
     workerId: scope.workerId,
     mission: mission.id,
     actions: out.actions.length,
-    blueprintsEmitted: scope.emitted,
+    ...tallyBridgeEmits(out.actions, results, out.truncated),
     guardContracts: contracts,
     guardContractsOffered: out.guardContracts.length,
     truncatedBlueprints: out.truncated,
