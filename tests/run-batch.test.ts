@@ -565,6 +565,42 @@ describe('run-batch: remote git-bundle SSH dispatch', () => {
     assert.equal(wts.length, 1)
   })
 
+  it('never reads the operator ledger from a copied env under a --test-isolation=none batch (no NODE_TEST_CONTEXT)', () => {
+    // Gate shape: shared isolation=none batches set no NODE_TEST_CONTEXT, and runBatch gets a copied env.
+    // A saturated real ledger (e.g. the merge gate's own live leases) must not stall placement.
+    const stateDir = tmp('kovo-rb-ledger-')
+    const ledgerFile = join(stateDir, 'pool-leases.json')
+    const busy = { id: 'pl-gate', pid: process.pid, caller: 'merge-gate', node: 'kovo-worker-1', jobKind: 'coding-worker' }
+    const lease = { ...busy, cores: 32, ramGb: 92, containers: 8, ttlMs: 3_600_000, expiresAt: Date.now() + 3_600_000 }
+    const seeded = JSON.stringify({ version: 2, leases: [lease], lastPlacedAt: {} })
+    writeFileSync(ledgerFile, seeded)
+    const leasesUrl = pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'run-batch-leases.mjs')).href
+    const probe = join(tmp('kovo-rb-probe-'), 'isolation-none.test.mjs')
+    writeFileSync(
+      probe,
+      [
+        `import { it } from 'node:test'`,
+        `import assert from 'node:assert/strict'`,
+        `import { createInflightLedger } from ${JSON.stringify(leasesUrl)}`,
+        `it('places on an idle probe view', () => {`,
+        `  const ledger = createInflightLedger({ env: { ...process.env } })`,
+        `  const node = { name: 'kovo-worker-1', host: 'kovo-worker-1', online: true, load1: 0, load5: 0, nproc: 32,`,
+        `    memTotalKb: ${92 * GB}, memAvailKb: ${90 * GB}, hasClaude: true, hasDocker: true, hasKvm: true }`,
+        `  const job = { name: 'cw', kind: 'coding-worker' }`,
+        `  assert.equal(ledger.place(job, { nodes: [node] }).decision.action, 'place')`,
+        `  ledger.remove(job)`,
+        `})`,
+      ].join('\n'),
+    )
+    const env: NodeJS.ProcessEnv = { ...process.env, KOVO_STATE_DIR: stateDir }
+    delete env.NODE_TEST_CONTEXT
+    delete env.KOVO_POOL_LEASES_PATH
+    delete env.KOVO_POOL_LEASES_OFF
+    const r = spawnSync(process.execPath, ['--test', '--test-isolation=none', probe], { encoding: 'utf8', timeout: 20_000, env })
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.equal(readFileSync(ledgerFile, 'utf8'), seeded)
+  })
+
   it('pulls back commits when a remote job exits non-zero (exit 42 handoff preserved, commits never lost)', async () => {
     const { localRepo, remoteHome } = makeLocalAndRemoteRepos()
     const { sshPath, scpPath } = makeFakeSshScp(remoteHome, 'ok')

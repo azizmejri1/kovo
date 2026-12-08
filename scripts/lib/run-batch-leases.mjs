@@ -68,11 +68,13 @@ function forcedDecision(node) {
 export function createInflightLedger(deps = {}) {
   const env = deps.env ?? process.env
   const now = deps.now ?? (() => Date.now())
+  // This process writes the ledger, so its own `--test` execArgv counts even for a copied env
+  // (`--test-isolation=none` batches set no NODE_TEST_CONTEXT; never touch the operator ledger).
   const ledger = deps.store
     ? { store: deps.store }
     : deps.path
       ? { path: deps.path, env }
-      : leasesDisabled(env)
+      : leasesDisabled(env, process.execArgv)
         ? { store: createMemoryLeaseStore() }
         : { env }
   /** job -> { leaseId, node, timer } for this handle's live leases. */

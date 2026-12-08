@@ -83,7 +83,8 @@ let directStore = null
 function ledgerOptionsFor(env = process.env, { store, path } = {}) {
   if (store) return { store }
   if (path) return { path, env }
-  if (!leasesDisabled(env)) return { env }
+  // This process writes the ledger: its `--test` execArgv counts even for a caller-copied env.
+  if (!leasesDisabled(env, process.execArgv)) return { env }
   directStore ??= createMemoryLeaseStore()
   return { store: directStore }
 }
@@ -228,7 +229,9 @@ export function createPoolDaemonServer({
   defaultTtlSec,
   minHeadroom = MIN_HEADROOM,
   env = process.env,
-  ledger = ledgerOptionsFor(env, { store: leasesDisabled(env) ? createMemoryLeaseStore() : undefined }),
+  ledger = ledgerOptionsFor(env, {
+    store: leasesDisabled(env, process.execArgv) ? createMemoryLeaseStore() : undefined,
+  }),
   now = () => Date.now(),
   loadConfig = () => loadPoolConfig({ env }),
   probe = (nodes) => probePool({ nodes, sshTimeoutMs }),
