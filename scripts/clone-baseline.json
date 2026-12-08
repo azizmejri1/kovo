@@ -26,18 +26,6 @@
       ]
     },
     {
-      "hash": "1f3194484f001a1f",
-      "lines": 11,
-      "files": [
-        "src/server/storage/artifact-ttl.ts",
-        "src/server/storage/storage-maintenance.ts"
-      ],
-      "sampleNames": [
-        "safeUnlinkFile",
-        "safeUnlinkRegularFile"
-      ]
-    },
-    {
       "hash": "3a68cbf432ca8f36",
       "lines": 7,
       "files": [

@@ -17,8 +17,9 @@
  *    and the report carries the `StageResult` fault plus a `RunCompletenessReport`.
  */
 import { lstatSync, unlinkSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { buildRunCompletenessReport, stageFault, stageOk, unwrapStage, attempt } from '../core/result/stage-result.ts'
+import { isAbsolute, relative, resolve } from 'node:path'
+import { mintScopedArtifactPath } from '../core/fs/scoped-path.ts'
+import { buildRunCompletenessReport, stageFault, unwrapStage, attempt } from '../core/result/stage-result.ts'
 import type { StageResult } from '../core/result/stage-result.ts'
 import { isEligibleForArtifactTtlPurge } from '../run-status.ts'
 import { SqliteCanaryOutbox } from './repos/canary-outbox.ts'
@@ -152,15 +153,24 @@ export interface StorageMaintenanceOptions {
   onError?: (stage: string, error: unknown) => void
 }
 
-function safeUnlinkFile(path: string): { deleted: boolean; bytes: number; skippedSymlink: boolean } {
-  try {
-    const info = lstatSync(path)
-    if (info.isSymbolicLink()) return { deleted: false, bytes: 0, skippedSymlink: true }
-    if (!info.isFile()) return { deleted: false, bytes: 0, skippedSymlink: false }
-    unlinkSync(path)
-    return { deleted: true, bytes: info.size, skippedSymlink: false }
-  } catch {
-    return { deleted: false, bytes: 0, skippedSymlink: false }
+/**
+ * Reference-checked unlink jailed under the data dir by the single filesystem jail (`ScopedArtifactPath`):
+ * a path with ANY symlink component, or one that escapes `dataDir`, is skipped (reported as a symlink skip).
+ */
+function jailedUnlinker(dataDir: string): (path: string) => { deleted: boolean; bytes: number; skippedSymlink: boolean } {
+  return path => {
+    const rel = relative(dataDir, path)
+    if (rel === '' || isAbsolute(rel)) return { deleted: false, bytes: 0, skippedSymlink: true }
+    try {
+      const scoped = mintScopedArtifactPath(dataDir, rel)
+      if (scoped === null) return { deleted: false, bytes: 0, skippedSymlink: true }
+      const info = lstatSync(scoped)
+      if (!info.isFile()) return { deleted: false, bytes: 0, skippedSymlink: false }
+      unlinkSync(scoped)
+      return { deleted: true, bytes: info.size, skippedSymlink: false }
+    } catch {
+      return { deleted: false, bytes: 0, skippedSymlink: false }
+    }
   }
 }
 
@@ -377,9 +387,11 @@ export class StorageMaintenanceController {
       scratchDirs: this.scratchDirs,
       orphanGraceMs: this.orphanGraceMs,
       liveScratchDirs: liveStagedScratchDirRegistry(),
-      safeUnlinkFile,
+      safeUnlinkFile: jailedUnlinker(this.dataDir),
     }
-    return stageOk('gc.orphans', sweepOrphansWithSnapshot(host, snapshot, now, options.graceMs))
+    // A liveness snapshot with a non-custody protective id throws before any deletion -> `gc.orphans` fault.
+    const liveness = snapshot
+    return attempt('gc.orphans', () => sweepOrphansWithSnapshot(host, liveness, now, options.graceMs))
   }
 
 

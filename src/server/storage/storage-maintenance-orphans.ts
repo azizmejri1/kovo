@@ -5,9 +5,16 @@
  * by ONE fail-closed GC liveness snapshot (`repos/evidence-pins.ts`): never deletes active run dirs,
  * live references, or in-flight files within the grace window. The facade binds its data dir, scratch
  * roots, grace window and `safeUnlinkFile` primitive through `OrphanSweepHost`.
+ *
+ * Custody typing: the raw snapshot is parsed ONCE into typed liveness sets (`RunId`, `SessionId`,
+ * `ArtifactId`, `BlobRef`; `core/ids/custody-ids.ts`) so run and session ids never share one merged set.
+ * Protective run/session sets holding a non-custody token abort the sweep (fail closed, zero deletions); an
+ * on-disk name that does not parse as the expected custody id is never deleted.
  */
 import { lstatSync, readdirSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import type { ArtifactId, BlobRef, RunId, SessionId } from '../../shared/brands.ts'
+import { parseArtifactId, parseBlobRef, parseRunId, parseSessionId } from '../core/ids/custody-ids.ts'
 import type { GcLivenessSnapshot } from './repos/evidence-pins.ts'
 import { emptyOrphanSweepReport } from './storage-maintenance-reports.ts'
 import type { OrphanSweepReport } from './storage-maintenance-reports.ts'
@@ -31,6 +38,51 @@ export interface OrphanSweepHost {
 const MAX_WALK_ENTRIES = 50_000
 
 type LiveDirMatcher = (name: string, full: string) => boolean
+type NameMatcher = (name: string) => boolean
+
+/** Typed custody view of `GcLivenessSnapshot`: run and session liveness stay in separate typed sets. */
+interface CustodyLiveness {
+  readonly protectedRunIds: ReadonlySet<RunId>
+  readonly liveRunIds: ReadonlySet<RunId>
+  readonly activeSessionIds: ReadonlySet<SessionId>
+  readonly liveSessionIds: ReadonlySet<SessionId>
+  readonly liveTenantSegments: ReadonlySet<string>
+  readonly referencedArtifacts: ReadonlySet<ArtifactId>
+  readonly referencedBlobs: ReadonlySet<BlobRef>
+}
+
+/** Every id must parse: a protective set with a non-custody token aborts the sweep before any deletion. */
+function strictCustodySet<T>(raw: Iterable<string>, parse: (v: unknown) => T | null, label: string): Set<T> {
+  const out = new Set<T>()
+  for (const value of raw) {
+    const id = parse(value)
+    if (id === null) throw new TypeError(`GC liveness ${label} holds a non-custody id (orphan sweep aborted).`)
+    out.add(id)
+  }
+  return out
+}
+
+/** Unparseable ids can only name on-disk entries the sweep never deletes (unparsed names are kept). */
+function parsedCustodySet<T>(raw: Iterable<string>, parse: (v: unknown) => T | null): Set<T> {
+  const out = new Set<T>()
+  for (const value of raw) {
+    const id = parse(value)
+    if (id !== null) out.add(id)
+  }
+  return out
+}
+
+function custodyLiveness(snapshot: GcLivenessSnapshot): CustodyLiveness {
+  return {
+    protectedRunIds: strictCustodySet(snapshot.protectedRunIds, parseRunId, 'protectedRunIds'),
+    activeSessionIds: strictCustodySet(snapshot.activeSessionIds, parseSessionId, 'activeSessionIds'),
+    liveRunIds: parsedCustodySet(snapshot.liveRunIds, parseRunId),
+    liveSessionIds: parsedCustodySet(snapshot.liveSessionIds, parseSessionId),
+    liveTenantSegments: snapshot.liveTenantSegments,
+    referencedArtifacts: parsedCustodySet(snapshot.referencedArtifacts, parseArtifactId),
+    referencedBlobs: parsedCustodySet(snapshot.referencedBlobs, parseBlobRef),
+  }
+}
 
 /**
  * Match scratch entries against live staged dirs by resolved path (basename pre-check keeps realpath
@@ -51,8 +103,9 @@ function liveScratchDirMatcher(liveScratchDirs: ReadonlySet<string>): LiveDirMat
   }
 }
 
-function isProtectedByActiveRunName(name: string, activeRunIds: ReadonlySet<string>): boolean {
-  if (activeRunIds.has(name)) return true
+function isProtectedByActiveRunName(name: string, activeRunIds: ReadonlySet<RunId>): boolean {
+  const exact = parseRunId(name)
+  if (exact !== null && activeRunIds.has(exact)) return true
   for (const runId of activeRunIds) {
     if (runId.length >= 6 && name.includes(runId)) return true
   }
@@ -68,8 +121,8 @@ function sweepStaleTree(
   cutoffMs: number,
   options: {
     removeRootIfEmpty: boolean
-    protectedNames?: ReadonlySet<string>
-    activeRunIds?: ReadonlySet<string>
+    isProtectedName?: NameMatcher
+    activeRunIds?: ReadonlySet<RunId>
     isLiveDir?: LiveDirMatcher
   },
 ): {
@@ -110,7 +163,7 @@ function sweepStaleTree(
         remaining += 1
         continue
       }
-      if (options.protectedNames?.has(entry.name)) {
+      if (options.isProtectedName?.(entry.name)) {
         remaining += 1
         continue
       }
@@ -180,20 +233,25 @@ function sweepStaleTree(
   return { filesDeleted, dirsRemoved, bytesFreed, symlinksSkipped, skippedActive }
 }
 
-function parseSessionIdFromFileName(name: string): string | null {
+function parseSessionIdFromFileName(name: string): SessionId | null {
   for (const suffix of ['.sqlite-wal', '.sqlite-shm', '.sqlite']) {
     if (name.endsWith(suffix) && name.length > suffix.length) {
-      return name.slice(0, -suffix.length)
+      return parseSessionId(name.slice(0, -suffix.length))
     }
   }
   return null
 }
 
-function parseArtifactIdFromFileName(name: string): string | null {
-  if (name.endsWith('.txt') && name.length > 4) {
-    return name.slice(0, -4)
-  }
-  return null
+function txtStem(name: string): string | null {
+  return name.endsWith('.txt') && name.length > 4 ? name.slice(0, -4) : null
+}
+
+function parseArtifactIdFromFileName(name: string): ArtifactId | null {
+  return parseArtifactId(txtStem(name))
+}
+
+function parseBlobRefFromFileName(name: string): BlobRef | null {
+  return parseBlobRef(txtStem(name))
 }
 
 export function sweepOrphansWithSnapshot(
@@ -213,19 +271,24 @@ export function sweepOrphansWithSnapshot(
     activeSessionIds,
     referencedArtifacts,
     referencedBlobs,
-  } = snapshot
+  } = custodyLiveness(snapshot)
 
   // 1. Sweep stale orphaned files & dirs under <dataDir>/scratch (and any extra scratchDirs).
   const scratchRoots = new Set<string>([
     join(host.dataDir, 'scratch'),
     ...host.scratchDirs.map(dir => resolve(dir)),
   ])
-  const scratchProtected = new Set<string>([...protectedRunIds, ...activeSessionIds])
+  const isProtectedName: NameMatcher = name => {
+    const runId = parseRunId(name)
+    if (runId !== null && protectedRunIds.has(runId)) return true
+    const sessionId = parseSessionId(name)
+    return sessionId !== null && activeSessionIds.has(sessionId)
+  }
   const isLiveDir = liveScratchDirMatcher(host.liveScratchDirs)
   for (const root of scratchRoots) {
     const swept = sweepStaleTree(root, cutoffMs, {
       removeRootIfEmpty: false,
-      protectedNames: scratchProtected,
+      isProtectedName,
       activeRunIds: protectedRunIds,
       isLiveDir,
     })
@@ -268,11 +331,11 @@ function sweepArtifactsDir(
   artifactsRoot: string,
   cutoffMs: number,
   refs: {
-    activeRuns: ReadonlySet<string>
-    liveRunIds: ReadonlySet<string>
+    activeRuns: ReadonlySet<RunId>
+    liveRunIds: ReadonlySet<RunId>
     liveTenantSegments: ReadonlySet<string>
-    referencedArtifacts: ReadonlySet<string>
-    referencedBlobs: ReadonlySet<string>
+    referencedArtifacts: ReadonlySet<ArtifactId>
+    referencedBlobs: ReadonlySet<BlobRef>
   },
   report: OrphanSweepReport,
 ): void {
@@ -316,18 +379,19 @@ function sweepArtifactsDir(
     }
     if (!info.isDirectory()) continue
 
-    if (refs.activeRuns.has(entry.name)) {
+    const runId = parseRunId(entry.name)
+    if (runId !== null && refs.activeRuns.has(runId)) {
       report.skippedActiveRuns += 1
       continue
     }
 
-    if (refs.liveRunIds.has(entry.name)) {
+    if (runId !== null && refs.liveRunIds.has(runId)) {
       // Live inactive run directory: remove only unreferenced stale artifact/blob files.
       sweepUnreferencedArtifactSubtree(
         host,
         full,
         cutoffMs,
-        refs.referencedArtifacts,
+        { parse: parseArtifactIdFromFileName, referenced: refs.referencedArtifacts },
         report,
         false,
       )
@@ -341,12 +405,15 @@ function sweepArtifactsDir(
         host,
         blobsDir,
         cutoffMs,
-        refs.referencedBlobs,
+        { parse: parseBlobRefFromFileName, referenced: refs.referencedBlobs },
         report,
         false,
       )
       continue
     }
+
+    // Not a run custody id and not a live tenant partition: never deleted (fail closed).
+    if (runId === null) continue
 
     // Orphaned run directory (no longer in `runs` and not active): sweep stale files & empty dirs.
     const swept = sweepStaleTree(full, cutoffMs, {
@@ -361,11 +428,17 @@ function sweepArtifactsDir(
   }
 }
 
-function sweepUnreferencedArtifactSubtree(
+/** Typed reference check: a file is deletable only when its name parses as `T` and `T` is unreferenced. */
+interface CustodyRefs<T> {
+  readonly parse: (fileName: string) => T | null
+  readonly referenced: ReadonlySet<T>
+}
+
+function sweepUnreferencedArtifactSubtree<T>(
   host: OrphanSweepHost,
   dir: string,
   cutoffMs: number,
-  referencedIds: ReadonlySet<string>,
+  refs: CustodyRefs<T>,
   report: OrphanSweepReport,
   removeRootIfEmpty: boolean,
 ): boolean {
@@ -404,15 +477,15 @@ function sweepUnreferencedArtifactSubtree(
         host,
         full,
         cutoffMs,
-        referencedIds,
+        refs,
         report,
         true,
       )
       if (emptied) removedAnyChild = true
       else remaining += 1
     } else if (info.isFile()) {
-      const artifactId = parseArtifactIdFromFileName(entry.name)
-      if (artifactId && !referencedIds.has(artifactId) && info.mtimeMs <= cutoffMs) {
+      const custodyId = refs.parse(entry.name)
+      if (custodyId !== null && !refs.referenced.has(custodyId) && info.mtimeMs <= cutoffMs) {
         const res = host.safeUnlinkFile(full)
         if (res.skippedSymlink) {
           report.symlinksSkipped += 1
@@ -452,9 +525,9 @@ function sweepAgentSessionsDir(
   sessionsRoot: string,
   cutoffMs: number,
   refs: {
-    activeRuns: ReadonlySet<string>
-    liveRunIds: ReadonlySet<string>
-    liveSessionIds: ReadonlySet<string>
+    activeRuns: ReadonlySet<RunId>
+    liveRunIds: ReadonlySet<RunId>
+    liveSessionIds: ReadonlySet<SessionId>
   },
   report: OrphanSweepReport,
 ): void {
@@ -484,11 +557,13 @@ function sweepAgentSessionsDir(
       continue
     }
     if (info.isDirectory()) {
-      if (refs.activeRuns.has(entry.name)) {
+      const runId = parseRunId(entry.name)
+      if (runId === null) continue
+      if (refs.activeRuns.has(runId)) {
         report.skippedActiveRuns += 1
         continue
       }
-      if (refs.liveRunIds.has(entry.name)) continue
+      if (refs.liveRunIds.has(runId)) continue
       const swept = sweepStaleTree(full, cutoffMs, {
         removeRootIfEmpty: true,
         activeRunIds: refs.activeRuns,

@@ -21,7 +21,11 @@ import { basename, extname, join, resolve } from 'node:path'
 import { extractProgramGraph, type ProgramGraph } from './discovery/graph/program-graph.ts'
 import { enumerateWorkspaceFiles, selectWorkspaceFiles, workspaceEnumerationCeiling } from './discovery/workspace-file-budget.ts'
 import { UntrustedComputeAbortedError } from './core/ports/runtime-discovery.ts'
+import { isSecretWorkspaceDirSegment, isSecretWorkspacePath } from './core/fs/secret-workspace-path.ts'
 import { extractProgramGraphInWorker } from './discovery/providers/phase0/untrusted-tasks.ts'
+
+/** Secret-path classifier lives in `core/fs` so lower layers (`verify`) share the one definition. */
+export { isSecretWorkspacePath }
 
 // ============================================================================
 // Bounds & Exclusion Rules
@@ -79,30 +83,6 @@ const BINARY_EXTENSIONS: ReadonlySet<string> = new Set([
   '.class', '.jar', '.war', '.pyc', '.pyo', '.o', '.a', '.lib', '.node',
 ])
 
-const SECRET_EXTENSIONS: ReadonlySet<string> = new Set([
-  '.key', '.pem', '.pat', '.salt', '.p12', '.pfx', '.jks', '.keystore',
-])
-
-const SECRET_EXACT_BASENAMES: ReadonlySet<string> = new Set([
-  '.env',
-  '.envrc',
-  '.npmrc',
-  '.pypirc',
-  '.netrc',
-  '.pgpass',
-  'id_rsa',
-  'id_ed25519',
-  'id_ecdsa',
-  'id_dsa',
-  'htpasswd',
-  '.htpasswd',
-  'secrets.json',
-  'secrets.yml',
-  'secrets.yaml',
-])
-
-const SECRET_CREDENTIAL_FILE_RE = /(?:^|[._-])credentials(?:$|\.(?:json|ya?ml|toml|ini|cfg|conf|txt|xml|properties|env|bak)$)|\.(?:credentials|secret|secrets)$/i
-const SECRET_DIR_SEGMENT_RE = /^(?:\.?credentials|\.secrets)$/i
 
 const MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
   'package.json',
@@ -237,27 +217,6 @@ export function listMountedRepos(reposDir: string): string[] {
   return mounted.sort()
 }
 
-export function isSecretWorkspacePath(filePath: string): boolean {
-  const normalized = filePath.replaceAll('\\', '/')
-  const segments = normalized.split('/').filter(Boolean)
-  if (segments.length === 0) return false
-
-  // Check directory segments for credential/secret directories.
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    if (SECRET_DIR_SEGMENT_RE.test(segments[i]!)) return true
-  }
-
-  const base = segments[segments.length - 1]!.toLowerCase()
-  if (base === '.env.example') return false
-  if (base.startsWith('.env.')) return true
-  if (SECRET_EXACT_BASENAMES.has(base)) return true
-
-  const ext = extname(base).toLowerCase()
-  if (SECRET_EXTENSIONS.has(ext)) return true
-  if (SECRET_CREDENTIAL_FILE_RE.test(base)) return true
-
-  return false
-}
 
 export function isBinaryWorkspaceFilename(name: string): boolean {
   return BINARY_EXTENSIONS.has(extname(name).toLowerCase())
@@ -393,7 +352,7 @@ function collectWorkspaceSnapshotInputs(
     maxEntries: workspaceEnumerationCeiling(maxFiles),
     checkAbort,
     includeDir: (name, depth, rel) => {
-      if (SNAPSHOT_SKIP_DIRS.has(name) || name === '.git' || SECRET_DIR_SEGMENT_RE.test(name)) return false
+      if (SNAPSHOT_SKIP_DIRS.has(name) || name === '.git' || isSecretWorkspaceDirSegment(name)) return false
       const [seg1, seg2] = rel.split('/')
       if (depth === 2 && seg1 && seg2 && !seg1.startsWith('.') && !seg2.startsWith('.')
         && SAFE_REPO_SEGMENT_RE.test(seg1) && SAFE_REPO_SEGMENT_RE.test(seg2)) {
