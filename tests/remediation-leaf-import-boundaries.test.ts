@@ -34,18 +34,26 @@ function resolvedImports(rel: string): string[] {
   for (const m of src.matchAll(SPECIFIER_RE)) {
     const spec = m[1]!
     if (!spec.startsWith('.')) continue
-    out.push(relative(REPO_ROOT, resolve(REPO_ROOT, dirname(rel), spec)).split('\\').join('/'))
+    out.push(
+      relative(REPO_ROOT, resolve(REPO_ROOT, dirname(rel), spec))
+        .split('\\')
+        .join('/'),
+    )
   }
   return out
 }
 
-const SCANNED = [...listTsFiles(`${SERVER_ROOT}/remediation`), `${SERVER_ROOT}/app/compose/compose-run.ts`]
+const SCANNED = [
+  ...listTsFiles(`${SERVER_ROOT}/remediation`),
+  `${SERVER_ROOT}/app/compose/compose-run.ts`,
+]
 
 function offenders(prefixes: readonly string[]): string[] {
   const hits: string[] = []
   for (const rel of SCANNED) {
     for (const target of resolvedImports(rel)) {
-      if (prefixes.some(p => target.startsWith(`${SERVER_ROOT}/${p}/`))) hits.push(`${rel} -> ${target}`)
+      if (prefixes.some(p => target.startsWith(`${SERVER_ROOT}/${p}/`)))
+        hits.push(`${rel} -> ${target}`)
     }
   }
   return hits
@@ -62,16 +70,22 @@ describe('remediation leaf import boundaries', () => {
   })
 
   test('verify/replay stays an allowed home for patch-retest helpers', () => {
-    const replay = SCANNED.flatMap(rel => resolvedImports(rel)).filter(t => t.startsWith(`${SERVER_ROOT}/verify/replay/`))
+    const replay = SCANNED.flatMap(rel => resolvedImports(rel)).filter(t =>
+      t.startsWith(`${SERVER_ROOT}/verify/replay/`),
+    )
     assert.ok(replay.includes(`${SERVER_ROOT}/verify/replay/patch-retest-kernel.ts`))
     assert.ok(replay.includes(`${SERVER_ROOT}/verify/replay/composite-grant-helpers.ts`))
   })
 
   // Commit-diff mining is also consumed inside discovery (`program-graph-analysis.ts`, `phase0/repo-graph.ts`), so it
   // cannot move up into `remediation/` without inverting layers; it needs a discovery-layer home outside `graph/`.
-  test('remediation/** imports nothing from legacy discovery/graph', {
-    todo: 'commit-diff mining needs a discovery-layer home outside discovery/graph (follow-up lease)',
-  }, () => {
-    assert.deepEqual(offenders(['discovery/graph']), [])
-  })
+  test(
+    'remediation/** imports nothing from legacy discovery/graph',
+    {
+      todo: 'commit-diff mining needs a discovery-layer home outside discovery/graph (follow-up lease)',
+    },
+    () => {
+      assert.deepEqual(offenders(['discovery/graph']), [])
+    },
+  )
 })
