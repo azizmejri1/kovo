@@ -27,6 +27,9 @@
  * `renewPlacementLease` (heartbeat), so a >15m job never expires while its owner still heartbeats.
  * Lock/IO errors propagate to the caller.
  *
+ * Telemetry: every placement decision (`place` / `wait`) and every effective release is journaled to
+ * `pool-events.jsonl` (scripts/lib/pool-events.mjs) after the lock is dropped; the journal never blocks.
+ *
  * Zero dependencies.
  */
 
@@ -44,6 +47,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { appendPoolEvent } from './pool-events.mjs'
 import { JOB_PROFILES } from './pool-profiles.mjs'
 
 const LEASES_VERSION = 2
@@ -371,15 +375,41 @@ function newLease(ledger, decision, spec, now) {
   return lease
 }
 
-/** Drop one lease by id. Returns true when it existed. */
+/** Drop one lease by id. Returns true when it existed (journaled as a `release` event). */
 export function releasePlacementLease(id, opts = {}) {
   const o = resolveOpts(opts)
   if (o.off || !id) return false
-  return transact(o, ledger => {
-    const n = ledger.leases.length
-    ledger.leases = ledger.leases.filter(l => l.id !== id)
-    return { dirty: ledger.leases.length !== n, value: ledger.leases.length !== n }
+  const dropped = transact(o, ledger => {
+    const hit = ledger.leases.find(l => l.id === id) ?? null
+    if (hit) ledger.leases = ledger.leases.filter(l => l.id !== id)
+    return { dirty: !!hit, value: hit }
   })
+  if (!dropped) return false
+  const ev = { type: 'release', node: dropped.node, jobKind: dropped.jobKind, leaseId: id }
+  appendPoolEvent({ ...ev, ts: o.now }, { env: o.env })
+  return true
+}
+
+/**
+ * First `wait` decision per job kind in THIS process, cleared on that kind's next placement: the queue
+ * wait a polling placer (oss-fleet-split, warm-farm placement) paid. Bounded by the job-kind catalog.
+ */
+const waitingSince = new Map()
+const MAX_WAITING_KINDS = 64
+
+function journalPlacement({ decision, rec, jobKind, now, env }) {
+  const kind = rec?.jobKind ?? jobKind
+  const key = kind ?? 'generic'
+  if (decision?.action === 'wait') {
+    if (!waitingSince.has(key) && waitingSince.size < MAX_WAITING_KINDS) waitingSince.set(key, now)
+    appendPoolEvent({ type: 'wait', ts: now, jobKind: kind }, { env })
+    return
+  }
+  if (decision?.action !== 'place') return
+  const since = waitingSince.get(key) ?? now
+  waitingSince.delete(key)
+  const ev = { type: 'place', ts: now, node: decision.node, jobKind: kind, leased: !!rec }
+  appendPoolEvent({ ...ev, leaseId: rec?.id, queueWaitMs: Math.max(0, now - since) }, { env })
 }
 
 /**
@@ -409,16 +439,24 @@ export function renewPlacementLease(id, { ttlMs, pgid, ...opts } = {}) {
  * leases of the picks before it (no stampede onto the same idle worker).
  * `select({ inflightByNode, lastPlacedAt, leases })` returns a selectNode() decision;
  * `lease(decision)` returns { jobKind, pid, pgid?, caller?, ttlMs, cores, ramGb, containers? } to
- * record, or null to skip.
+ * record, or null to skip. The decision is journaled (`place` with `leased`/`queueWaitMs`, or
+ * `wait`) unless `journal: false` (a dry run that places nothing); `jobKind` labels `wait` events, which record no lease.
  */
-export function transactPlacement({ select, lease, weight, ...opts }) {
+export function transactPlacement({ select, lease, weight, jobKind, journal = true, ...opts }) {
   const o = resolveOpts(opts)
-  if (o.off)
-    return {
-      decision: select({ inflightByNode: {}, lastPlacedAt: {}, leases: [] }),
-      lease: null,
-      activeLeases: 0,
-    }
+  const res = o.off
+    ? {
+        decision: select({ inflightByNode: {}, lastPlacedAt: {}, leases: [] }),
+        lease: null,
+        activeLeases: 0,
+      }
+    : selectAndRecord(o, { select, lease, weight })
+  if (journal)
+    journalPlacement({ decision: res.decision, rec: res.lease, jobKind, now: o.now, env: o.env })
+  return res
+}
+
+function selectAndRecord(o, { select, lease, weight }) {
   return transact(o, ledger => {
     const leases = ledger.leases.map(l => ({ ...l }))
     const decision = select({

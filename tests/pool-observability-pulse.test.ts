@@ -1,8 +1,11 @@
 /**
  * Cluster observability for `scripts/parallel-pulse.sh` (CLUSTER-LB S5):
  *  - `pool-events.jsonl` append (allowlist sanitizer, rotation-safe) + bounded tail read (malformed lines counted);
- *  - `computeClusterSkew` math (jobsByNode, headlessSkew, queueWaitMs percentiles, containersByApp, PSI);
- *  - `pulse-cluster` alerts (skew, queue wait, PSI, uncapped / over-cap / misplaced containers, unleased placements);
+ *  - production writers: pool-leases `transactPlacement` / `releasePlacementLease` and pool-scheduler `probePool`
+ *    journal place / wait (+ queue wait) / release / probe events;
+ *  - `computeClusterSkew` math (jobsByNode, headlessSkew, queueWaitMs percentiles, containersByNode, PSI);
+ *  - `pulse-cluster` alerts (skew, queue wait, PSI, uncapped / over-cap / misplaced containers, unleased placements)
+ *    against the canonical warm-farm topology shape (`resolveClusterTopology`, never a second loader);
  *  - widened liveness regex: remote-only jobs (`kovo-dispatch`, `recall-feeder`, `pool-scheduler remote-exec`)
  *    and live pool placement leases never yield a false `LEASE_IDLE_VIOLATION`.
  *
@@ -19,6 +22,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const ev = await import(pathToFileURL(join(REPO_ROOT, 'scripts/lib/pool-events.mjs')).href)
 const pc = await import(pathToFileURL(join(REPO_ROOT, 'scripts/lib/pulse-cluster.mjs')).href)
+const pl = await import(pathToFileURL(join(REPO_ROOT, 'scripts/lib/pool-leases.mjs')).href)
+const sched = await import(pathToFileURL(join(REPO_ROOT, 'scripts/pool-scheduler.mjs')).href)
 const PULSE_SH = join(REPO_ROOT, 'scripts', 'parallel-pulse.sh')
 const NOW_EPOCH = 1_800_000_000
 const NOW = NOW_EPOCH * 1000
@@ -77,7 +82,7 @@ test('appendPoolEvent sanitizes to the allowlist and readPoolEvents tails oldest
       type: 'probe',
       node: 'bad host/../x',
       psi: { cpu: 250, mem: 3 },
-      byApp: { formbricks: 2, '../etc': 9 },
+      containers: { standing: 2, active: -1, app: 'x' },
     },
     { path, now: NOW },
   )
@@ -87,8 +92,103 @@ test('appendPoolEvent sanitizes to the allowlist and readPoolEvents tails oldest
   assert.equal(malformed, 3, 'torn, non-JSON, and ts-less lines are counted, not parsed')
   assert.equal(events[1].node, undefined, 'invalid node names never enter the journal')
   assert.deepEqual(events[1].psi, { cpu: 100, mem: 3 })
-  assert.deepEqual(events[1].byApp, { formbricks: 2 })
+  assert.deepEqual(events[1].containers, { standing: 2 })
   assert.equal(ev.readPoolEvents({ path, sinceMs: NOW - 10 }).events.length, 1)
+  const warned: string[] = []
+  const unwritable = join(path, 'nested', 'pool-events.jsonl')
+  const dropped = ev.appendPoolEvent(
+    { type: 'wait' },
+    { path: unwritable, now: NOW, warn: (l: string) => warned.push(l) },
+  )
+  assert.equal(dropped, null, 'journal IO errors never throw into a placement')
+  assert.deepEqual(warned, ['[pool-events] warn: wait event not journaled (ENOTDIR)'])
+})
+
+test('production writers journal place / wait / release (pool-leases) and probe (pool-scheduler probePool)', async t => {
+  const dir = tmp(t, 'pool-events-wire-')
+  const events = join(dir, 'pool-events.jsonl')
+  const opts = { path: join(dir, 'pool-leases.json'), env: { KOVO_POOL_EVENTS_PATH: events } }
+  const wait = () => ({ action: 'wait', reason: 'pool_saturated' })
+  const place = () => ({ action: 'place', node: 'kovo-worker-2' })
+  const spec = () => ({
+    jobKind: 'flash-scan',
+    pid: process.pid,
+    ttlMs: 60_000,
+    cores: 4,
+    ramGb: 8,
+  })
+  pl.transactPlacement({
+    select: wait,
+    lease: spec,
+    jobKind: 'flash-scan',
+    ...opts,
+    now: NOW - 4000,
+  })
+  pl.transactPlacement({
+    select: wait,
+    lease: spec,
+    jobKind: 'flash-scan',
+    ...opts,
+    now: NOW - 3000,
+  })
+  const dry = { select: place, lease: null, jobKind: 'flash-scan', journal: false }
+  pl.transactPlacement({ ...dry, ...opts, now: NOW - 2500 })
+  const placed = pl.transactPlacement({ select: place, lease: spec, ...opts, now: NOW - 1000 })
+  pl.transactPlacement({
+    select: place,
+    lease: null,
+    jobKind: 'merge-gate',
+    ...opts,
+    now: NOW - 900,
+  })
+  assert.equal(pl.releasePlacementLease(placed.lease.id, { ...opts, now: NOW - 500 }), true)
+  assert.equal(pl.releasePlacementLease(placed.lease.id, { ...opts, now: NOW - 400 }), false)
+  const pick = (e: {
+    type: string
+    ts: number
+    node?: string
+    jobKind?: string
+    leased?: boolean
+    queueWaitMs?: number
+  }) => [e.type, e.ts, e.node ?? null, e.jobKind ?? null, e.leased ?? null, e.queueWaitMs ?? null]
+  assert.deepEqual(ev.readPoolEvents({ path: events }).events.map(pick), [
+    ['wait', NOW - 4000, null, 'flash-scan', null, null],
+    ['wait', NOW - 3000, null, 'flash-scan', null, null],
+    ['place', NOW - 1000, 'kovo-worker-2', 'flash-scan', true, 3000],
+    ['place', NOW - 900, 'kovo-worker-2', 'merge-gate', false, 0],
+    ['release', NOW - 500, 'kovo-worker-2', 'flash-scan', null, null],
+  ])
+  const prev = process.env.KOVO_POOL_EVENTS_PATH
+  process.env.KOVO_POOL_EVENTS_PATH = events
+  t.after(() => {
+    if (prev === undefined) delete process.env.KOVO_POOL_EVENTS_PATH
+    else process.env.KOVO_POOL_EVENTS_PATH = prev
+  })
+  const local = {
+    env: { PATH: '' },
+    loadavg: () => [0, 0, 0],
+    cpuCount: 4,
+    readFile: () => '',
+    exists: () => false,
+  }
+  await sched.probePool({
+    nodes: [
+      { name: 'local', local: true, interactive: true },
+      { name: 'w2', host: 'w2', local: false, interactive: false },
+    ],
+    deps: {
+      local: { ...local, ps: async () => null },
+      exec: async () => ({ code: 255, stdout: '' }),
+    },
+  })
+  const probes = ev
+    .readPoolEvents({ path: events })
+    .events.filter((e: { type: string }) => e.type === 'probe')
+  assert.deepEqual(
+    probes.map((e: { node: string }) => e.node),
+    ['local'],
+    'one probe event per online node; offline nodes are not journaled',
+  )
 })
 
 test('readPoolEvents bounded tail skips the partial first line; disabled under node --test without a path', t => {
@@ -135,7 +235,7 @@ test('computeClusterSkew: jobsByNode, headlessSkew, queue-wait percentiles, cont
       ts: NOW - 5000,
       type: 'probe',
       node: 'kovo-worker-1',
-      byApp: { formbricks: 9 },
+      containers: { standing: 9, active: 0 },
       psi: { cpu: 1 },
     },
     {
@@ -143,10 +243,10 @@ test('computeClusterSkew: jobsByNode, headlessSkew, queue-wait percentiles, cont
       ts: NOW - 100,
       type: 'probe',
       node: 'kovo-worker-1',
-      byApp: { formbricks: 3, twenty: 2 },
+      containers: { standing: 4, active: 2 },
       psi: { cpu: 12, mem: 0 },
     },
-    { v: 1, ts: NOW - 100, type: 'probe', node: 'kovo-worker-2', byApp: { formbricks: 1 } },
+    { v: 1, ts: NOW - 100, type: 'probe', node: 'kovo-worker-2', containers: { standing: 1 } },
     { v: 1, ts: NOW - 10, type: 'place', node: 'local', leased: false },
   ]
   const s = ev.computeClusterSkew({ nodes: NODES, leases, events, now: NOW })
@@ -154,8 +254,10 @@ test('computeClusterSkew: jobsByNode, headlessSkew, queue-wait percentiles, cont
   assert.equal(s.headlessJobs, 5)
   assert.equal(s.headlessSkew, 0.75)
   assert.deepEqual(s.queueWaitMs, { n: 10, p50: 500, p95: 60_000, max: 60_000 })
-  assert.deepEqual(s.containersByApp, { formbricks: 4, twenty: 2 })
-  assert.deepEqual(s.containersByNode, { 'kovo-worker-1': 5, 'kovo-worker-2': 1 })
+  assert.deepEqual(s.containersByNode, {
+    'kovo-worker-1': { standing: 4, active: 2 },
+    'kovo-worker-2': { standing: 1 },
+  })
   assert.deepEqual(s.psi, { 'kovo-worker-1': { cpu: 12, mem: 0 } })
   assert.equal(s.unleasedPlacements, 1)
   const balanced = ev.computeClusterSkew({
@@ -171,7 +273,7 @@ test('computeClusterSkew: jobsByNode, headlessSkew, queue-wait percentiles, cont
   )
   assert.match(
     ev.formatPoolTop(s, NODES),
-    /^cluster: local 1j \| kovo-worker-1 4j psi\(cpu 12 mem 0\) 5c \| kovo-worker-2 1j 1c {2}headlessSkew=0\.75 qwait p95=60s \(n=10\)$/,
+    /^cluster: local 1j \| kovo-worker-1 4j psi\(cpu 12 mem 0\) 2\+4w \| kovo-worker-2 1j -\+1w {2}headlessSkew=0\.75 qwait p95=60s \(n=10\)$/,
   )
   assert.match(
     ev.formatPoolLeases([lease('kovo-worker-2', 9)], NOW)[0],
@@ -186,15 +288,39 @@ test('computeClusterAlerts: skew, queue wait, PSI, uncapped / over-cap / misplac
     headlessSkew: 1,
     queueWaitMs: { n: 4, p50: 1000, p95: 11 * 60_000, max: 11 * 60_000 },
     psi: { 'kovo-worker-1': { cpu: 70, mem: 2 } },
-    containersByNode: { 'kovo-worker-1': 26, 'kovo-worker-3': 2 },
-    appsByNode: { 'kovo-worker-1': { chatwoot: 1 }, 'kovo-worker-3': { grafana: 2 } },
+    containersByNode: {
+      'kovo-worker-1': { standing: 26, active: 3 },
+      'kovo-worker-2': { standing: 2, active: 0 },
+      local: { standing: 1, active: 5 },
+    },
     unleasedPlacements: 2,
   }
+  // Canonical `loadWarmFarmTopology` shape (scripts/lib/warm-farm-topology.mjs, CLUSTER-LB S3).
+  const node = (apps: string[], cap: number | null) => ({
+    apps,
+    role: 'headless',
+    maxStandingContainers: cap,
+  })
   const topo = {
-    caps: { 'kovo-worker-1': 25, 'kovo-worker-2': 25 },
-    appToNode: { chatwoot: 'kovo-worker-2' },
+    schema: 'warm-farm-topology/v1',
+    source: 'file',
+    nodes: { 'kovo-worker-1': node(['formbricks'], 25), 'kovo-worker-2': node(['chatwoot'], null) },
+    appToNode: { formbricks: 'kovo-worker-1', chatwoot: 'kovo-worker-2' },
   }
-  const codes = pc.computeClusterAlerts(skew, NODES, topo).map((a: { code: string }) => a.code)
+  const alerts = pc.computeClusterAlerts(skew, NODES, topo)
+  const codes = alerts.map((a: { code: string }) => a.code)
+  assert.match(
+    alerts.find((a: { code: string }) => a.code === 'CONTAINERS_MISPLACED').line,
+    /^WARN CONTAINERS_MISPLACED: local runs 1 /,
+  )
+  assert.match(
+    alerts.find((a: { code: string }) => a.code === 'CONTAINERS_UNCAPPED').line,
+    /: kovo-worker-2 runs 2 standing/,
+  )
+  assert.match(
+    alerts.find((a: { code: string }) => a.code === 'CONTAINERS_OVER_CAP').line,
+    /: kovo-worker-1 runs 26\/25 standing/,
+  )
   assert.deepEqual(codes.sort(), [
     'CLUSTER_PSI',
     'CLUSTER_QUEUE_WAIT',
@@ -210,14 +336,57 @@ test('computeClusterAlerts: skew, queue wait, PSI, uncapped / over-cap / misplac
     headlessSkew: 1,
     queueWaitMs: { n: 0, p50: null, p95: null, max: null },
     psi: {},
-    containersByNode: { 'kovo-worker-1': 4 },
-    appsByNode: { 'kovo-worker-1': {} },
+    containersByNode: { 'kovo-worker-1': { standing: 4, active: 9 }, local: { active: 3 } },
     unleasedPlacements: 0,
   }
   assert.deepEqual(
     pc.computeClusterAlerts(calm, NODES, topo),
     [],
     'a 1-job delta is noise, not skew',
+  )
+  const noTopology = pc.computeClusterAlerts(skew, NODES, null).map((a: { code: string }) => a.code)
+  assert.ok(
+    !noTopology.some((c: string) => c.startsWith('CONTAINERS_')),
+    'no topology -> no container verdicts',
+  )
+})
+
+test('resolveClusterTopology delegates to the canonical loader and surfaces absence / invalid files', () => {
+  class TopologyError extends Error {}
+  const seen: unknown[] = []
+  const topology = { nodes: {}, appToNode: {}, source: 'fallback' }
+  const mod = {
+    TopologyError,
+    loadWarmFarmTopology: ({ env }: { env: unknown }) => (seen.push(env), topology),
+  }
+  const env = { KOVO_STATE_DIR: '/state' }
+  assert.deepEqual(pc.resolveClusterTopology(mod, env), { topology })
+  assert.deepEqual(
+    seen,
+    [env],
+    'the pulse env (state dir, KOVO_WARM_FARM_TOPOLOGY) reaches the loader',
+  )
+  assert.deepEqual(pc.resolveClusterTopology(null, env), {
+    topology: null,
+    error: 'module_unavailable',
+  })
+  const invalid = {
+    TopologyError,
+    loadWarmFarmTopology: () => {
+      throw new TopologyError('bad')
+    },
+  }
+  assert.deepEqual(pc.resolveClusterTopology(invalid, env), { topology: null, error: 'invalid' })
+  const broken = {
+    TopologyError,
+    loadWarmFarmTopology: () => {
+      throw new RangeError('bug')
+    },
+  }
+  assert.throws(
+    () => pc.resolveClusterTopology(broken, env),
+    RangeError,
+    'loader bugs are never masked',
   )
 })
 
@@ -310,7 +479,11 @@ test('a live remote placement lease is liveness: no false LEASE_IDLE_VIOLATION, 
   assert.deepEqual(j.cluster.jobsByNode, { local: 0, 'kovo-worker-1': 3, 'kovo-worker-2': 0 })
   assert.equal(j.cluster.headlessSkew, 1)
   assert.deepEqual(j.cluster.queueWaitMs, { n: 1, p50: 2000, p95: 2000, max: 2000 })
-  assert.deepEqual(j.cluster.containersByApp, {})
+  assert.deepEqual(j.cluster.containersByNode, {})
+  assert.ok(
+    ['fallback', 'module_unavailable'].includes(j.cluster.topology.source),
+    j.cluster.topology.source,
+  )
   assert.deepEqual(
     JSON.parse(readFileSync(ledger, 'utf8')).leases.length,
     3,

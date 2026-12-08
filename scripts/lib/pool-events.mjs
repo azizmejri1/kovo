@@ -2,8 +2,9 @@
  * pool-events: append-only cluster telemetry journal (`pool-events.jsonl`) + the pure cluster-skew math
  * and formatters behind `scripts/parallel-pulse.sh`'s cluster bar (`scripts/lib/pulse-cluster.mjs`).
  *
- * Writers (pool-scheduler placement / wait / release / remote probe, wired in CLUSTER-LB S4) append one
- * sanitized JSON object per line; readers tail a bounded byte window, so the journal never needs a lock.
+ * Writers append one sanitized JSON object per line: pool-leases `transactPlacement` (`place` / `wait`) and
+ * `releasePlacementLease` (`release`) for every placer, and pool-scheduler `probePool` (`probe`, one per
+ * online node). Readers tail a bounded byte window, so the journal never needs a lock.
  *
  * File: `KOVO_POOL_EVENTS_PATH`, else `${KOVO_STATE_DIR:-~/.config/kovo}/pool-events.jsonl`.
  * Off: `KOVO_POOL_EVENTS_OFF=1`, or under `node --test` without an explicit path (mirrors pool-leases).
@@ -11,7 +12,9 @@
  *
  * Event schema v1 (allowlisted keys only; anything else is dropped before write):
  *   { v: 1, ts, type: 'place'|'wait'|'release'|'probe', node?, jobKind?, leaseId?, leased?, queueWaitMs?,
- *     psi?: { cpu?, mem?, io? }  (PSI `some avg10`, percent), byApp?: { [app]: standingContainers } }
+ *     psi?: { cpu?, mem? }  (PSI `some avg60`, percent), containers?: { standing?, active? } }
+ * `containers` = standing warm-farm vs active ephemeral counts from the probe's cgroup classification
+ * (scripts/lib/pool-disk-quota.mjs); probes carry no app names, so the journal stays per node.
  * No hosts, paths, commands, target URLs, or findings ever enter the journal.
  *
  * Zero dependencies.
@@ -35,8 +38,8 @@ const MAX_EVENTS_BYTES = 4 * 1024 * 1024
 const DEFAULT_TAIL_BYTES = 256 * 1024
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const LEASE_ID_RE = /^pl-[a-z0-9]+-[a-f0-9]{12}$/
-const MAX_APPS_PER_EVENT = 64
-const PSI_KEYS = ['cpu', 'mem', 'io']
+const PSI_KEYS = ['cpu', 'mem']
+const CONTAINER_KEYS = ['standing', 'active']
 
 export function poolEventsPath(env = process.env) {
   if (env.KOVO_POOL_EVENTS_PATH) return env.KOVO_POOL_EVENTS_PATH
@@ -54,13 +57,11 @@ export function poolEventsDisabled(env = process.env) {
 const nonNeg = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined)
 const name = v => (typeof v === 'string' && NAME_RE.test(v) ? v : undefined)
 
-function sanitizeByApp(raw) {
+function sanitizeContainers(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const out = {}
-  for (const [app, n] of Object.entries(raw).slice(0, MAX_APPS_PER_EVENT)) {
-    if (name(app) && Number.isInteger(n) && n >= 0) out[app] = n
-  }
-  return out
+  for (const k of CONTAINER_KEYS) if (Number.isInteger(raw[k]) && raw[k] >= 0) out[k] = raw[k]
+  return Object.keys(out).length ? out : undefined
 }
 
 function sanitizePsi(raw) {
@@ -88,29 +89,42 @@ export function sanitizePoolEvent(raw, now = Date.now()) {
   Object.assign(ev, {
     queueWaitMs: nonNeg(raw.queueWaitMs),
     psi: sanitizePsi(raw.psi),
-    byApp: sanitizeByApp(raw.byApp),
+    containers: sanitizeContainers(raw.containers),
   })
   for (const k of Object.keys(ev)) if (ev[k] === undefined) delete ev[k]
   return ev
 }
 
+const warnStderr = line => process.stderr.write(`${line}\n`)
+
 /**
- * Append one event (sanitized). Returns the written event, or null when disabled / rejected.
- * IO errors propagate: the caller decides how to degrade (pool-scheduler warns, never blocks placement).
+ * Append one event (sanitized). Returns the written event, or null when disabled / rejected / unwritable.
+ * Telemetry never blocks placement: an IO error is reported through `warn` (stderr by default) with its
+ * error code only, never thrown and never swallowed.
  */
-export function appendPoolEvent(event, { env = process.env, path, now = Date.now() } = {}) {
+export function appendPoolEvent(
+  event,
+  { env = process.env, path, now = Date.now(), warn = warnStderr } = {},
+) {
   const p = path ?? poolEventsPath(env)
   if (!path && poolEventsDisabled(env)) return null
   const ev = sanitizePoolEvent(event, now)
   if (!ev) return null
-  mkdirSync(dirname(p), { recursive: true })
   try {
-    if (statSync(p).size > MAX_EVENTS_BYTES) renameSync(p, `${p}.1`)
+    mkdirSync(dirname(p), { recursive: true })
+    try {
+      if (statSync(p).size > MAX_EVENTS_BYTES) renameSync(p, `${p}.1`)
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err
+    }
+    appendFileSync(p, `${JSON.stringify(ev)}\n`, { mode: 0o600 })
+    return ev
   } catch (err) {
-    if (err?.code !== 'ENOENT') throw err
+    warn(
+      `[pool-events] warn: ${ev.type} event not journaled (${err?.code ?? err?.name ?? 'Error'})`,
+    )
+    return null
   }
-  appendFileSync(p, `${JSON.stringify(ev)}\n`, { mode: 0o600 })
-  return ev
 }
 
 /**
@@ -173,7 +187,7 @@ function percentile(sorted, q) {
  * - jobsByNode: live placement leases per node (every pool node present, 0 when idle).
  * - headlessSkew: (max - min) / max over headless nodes' job counts (0 = perfectly balanced, 1 = one idle).
  * - queueWaitMs: { n, p50, p95, max } over `place` events in the window.
- * - containersByApp / containersByNode / psi: from the latest `probe` event per node in the window.
+ * - containersByNode ({ standing, active }) / psi: from the latest `probe` event per node in the window.
  * - unleasedPlacements: `place` events with `leased: false` (placements that bypassed the lease ledger).
  */
 export function computeClusterSkew({
@@ -201,19 +215,11 @@ export function computeClusterSkew({
     if (e.type === 'probe' && e.node && (!latestProbe[e.node] || latestProbe[e.node].ts <= e.ts))
       latestProbe[e.node] = e
   }
-  const containersByApp = {}
   const containersByNode = {}
-  const appsByNode = {}
   const psi = {}
   for (const [node, e] of Object.entries(latestProbe)) {
     if (e.psi) psi[node] = e.psi
-    if (!e.byApp) continue
-    appsByNode[node] = e.byApp
-    containersByNode[node] = 0
-    for (const [app, n] of Object.entries(e.byApp)) {
-      containersByApp[app] = (containersByApp[app] ?? 0) + n
-      containersByNode[node] += n
-    }
+    if (e.containers) containersByNode[node] = { ...e.containers }
   }
   return {
     jobsByNode,
@@ -225,9 +231,7 @@ export function computeClusterSkew({
       p95: percentile(waits, 0.95),
       max: waits.at(-1) ?? null,
     },
-    containersByApp,
     containersByNode,
-    appsByNode,
     psi,
     unleasedPlacements: recent.filter(e => e.type === 'place' && e.leased === false).length,
   }
@@ -246,13 +250,14 @@ export function formatPoolLeases(leases, now = Date.now()) {
   return leases.map(l => `  ${l.node} ${l.jobKind ?? 'generic'} ${age(l)}`)
 }
 
-/** Cluster bar: `cluster: local 1j | kovo-worker-1 3j psi(cpu 12 mem 0) 4c | ...  headlessSkew=0.67 qwait p95=12s (n=4)`. */
+/** Cluster bar: `cluster: local 1j | kovo-worker-1 3j psi(cpu 12 mem 0) 2+4w | ...  headlessSkew=0.67 qwait p95=12s (n=4)`. */
 export function formatPoolTop(skew, nodes) {
   const cells = nodes.map(n => {
     const p = skew.psi[n.name]
     const psi = p ? ` psi(cpu ${p.cpu ?? '-'} mem ${p.mem ?? '-'})` : ''
     const c = skew.containersByNode[n.name]
-    return `${n.name} ${skew.jobsByNode[n.name] ?? 0}j${psi}${c === undefined ? '' : ` ${c}c`}`
+    const ctrs = c ? ` ${c.active ?? '-'}+${c.standing ?? '-'}w` : ''
+    return `${n.name} ${skew.jobsByNode[n.name] ?? 0}j${psi}${ctrs}`
   })
   const q = skew.queueWaitMs
   return `cluster: ${cells.join(' | ')}  headlessSkew=${skew.headlessSkew} qwait p95=${fmtMs(q.p95)} (n=${q.n})`

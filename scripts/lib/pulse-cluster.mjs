@@ -6,9 +6,11 @@
  *    `active-jobs/` markers, live pool placement leases, and local job processes matching
  *    LIVENESS_PROC_RE. Remote-only work (`kovo-dispatch` → `pool-scheduler remote-exec`, `recall-feeder`)
  *    has no local worker process, so it is matched explicitly and never trips a false LEASE_IDLE_VIOLATION.
- *  - Cluster: jobsByNode / headlessSkew / queueWaitMs / containersByApp / PSI from `pool-leases.json` +
- *    `pool-events.jsonl` (scripts/lib/pool-events.mjs) and the warm-farm topology caps
- *    (`warm-farm-topology.json`: per-node `maxStandingContainers` + `appToNode`), plus ACTION alerts.
+ *  - Cluster: jobsByNode / headlessSkew / queueWaitMs / containersByNode / PSI from `pool-leases.json` +
+ *    `pool-events.jsonl` (scripts/lib/pool-events.mjs), checked against the warm-farm topology resolved by
+ *    the ONE canonical loader (scripts/lib/warm-farm-topology.mjs `loadWarmFarmTopology`: env override,
+ *    `nodes.<n>.apps` + `appToNode`, DEFAULT_TOPOLOGY fallback, fail-closed validation), plus ACTION alerts.
+ *    Until that module is present in the tree the report says `warm-farm topology: module_unavailable`.
  *
  * Read-only apart from pool-leases' own expired-lease pruning. Never probes nodes over SSH.
  *
@@ -20,7 +22,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { loadPoolConfig } from '../pool-scheduler.mjs'
 import { leasesDisabled, readLeaseSnapshot } from './pool-leases.mjs'
 import {
@@ -42,7 +44,7 @@ export const LIVENESS_PROC_RE = new RegExp(
 export const SKEW_ALERT_RATIO = 0.5
 const SKEW_ALERT_MIN_DELTA = 2
 const QUEUE_WAIT_ALERT_MS = 10 * 60_000
-const PSI_ALERT = Object.freeze({ cpu: 60, mem: 10, io: 40 })
+const PSI_ALERT = Object.freeze({ cpu: 60, mem: 10 })
 const JOB_MARKER_MAX_AGE_MS = 2 * 3600 * 1000
 const RECENT_EVENT_LINES = 3
 const IDLE_ACTION = 'dispatch next bottleneck from nextQueue immediately'
@@ -144,32 +146,48 @@ export function computeLeaseLiveness({ stateDir, nowMs, procJobs = 0, poolLeases
   return out
 }
 
-/** `{ caps: { [node]: maxStandingContainers }, appToNode, present, error? }` from warm-farm-topology.json. */
-export function loadWarmFarmTopology(stateDir) {
-  let raw
+const TOPOLOGY_MODULE_PATH = fileURLToPath(new URL('./warm-farm-topology.mjs', import.meta.url))
+
+/** The canonical topology module, or null while it is absent from the tree (never another loader). */
+async function importTopologyModule() {
   try {
-    raw = JSON.parse(readFileSync(join(stateDir, 'warm-farm-topology.json'), 'utf8'))
+    return await import(pathToFileURL(TOPOLOGY_MODULE_PATH).href)
   } catch (e) {
-    return {
-      caps: {},
-      appToNode: {},
-      present: false,
-      ...(e?.code === 'ENOENT' ? {} : { error: e?.name ?? 'Error' }),
-    }
+    const missing = e?.code === 'ERR_MODULE_NOT_FOUND'
+    if (missing && String(e.message).startsWith(`Cannot find module '${TOPOLOGY_MODULE_PATH}'`))
+      return null
+    throw e
   }
-  const caps = {}
-  for (const [node, v] of Object.entries(raw?.nodes ?? {})) {
-    if (Number.isInteger(v?.maxStandingContainers) && v.maxStandingContainers >= 0)
-      caps[node] = v.maxStandingContainers
+}
+const topologyModule = await importTopologyModule()
+
+/**
+ * `{ topology, error? }` through the canonical `loadWarmFarmTopology({ env })`. A malformed topology file
+ * (`TopologyError`) or an absent module degrades to `topology: null` + an error code the pulse prints.
+ */
+export function resolveClusterTopology(mod, env) {
+  if (!mod) return { topology: null, error: 'module_unavailable' }
+  try {
+    return { topology: mod.loadWarmFarmTopology({ env }) }
+  } catch (e) {
+    if (e instanceof mod.TopologyError) return { topology: null, error: 'invalid' }
+    throw e
   }
-  const appToNode = Object.fromEntries(
-    Object.entries(raw?.appToNode ?? {}).filter(([, n]) => typeof n === 'string'),
-  )
-  return { caps, appToNode, present: true }
 }
 
-/** ACTION/WARN alert lines for a skew snapshot (`computeClusterSkew`) against the topology caps. */
-export function computeClusterAlerts(skew, nodes, topology = { caps: {}, appToNode: {} }) {
+/** `{ [node]: maxStandingContainers }` for topology nodes that declare a cap. */
+function topologyCaps(topology) {
+  const caps = {}
+  for (const [node, v] of Object.entries(topology?.nodes ?? {}))
+    if (v.maxStandingContainers !== null) caps[node] = v.maxStandingContainers
+  return caps
+}
+
+/**
+ * ACTION/WARN alert lines for a skew snapshot (`computeClusterSkew`). Container alerts compare each node's
+ * standing count with the canonical topology (`loadWarmFarmTopology` shape); skipped when topology is null.
+ */
+export function computeClusterAlerts(skew, nodes, topology) {
   const alerts = []
   const add = (code, line) => alerts.push({ code, line })
   const headless = nodes
@@ -200,29 +218,31 @@ export function computeClusterAlerts(skew, nodes, topology = { caps: {}, appToNo
     if (hot.length)
       add(
         'CLUSTER_PSI',
-        `WARN CLUSTER_PSI: ${node} pressure ${hot.map(k => `${k}=${psi[k]}`).join(' ')} (some avg10 %)`,
+        `WARN CLUSTER_PSI: ${node} pressure ${hot.map(k => `${k}=${psi[k]}`).join(' ')} (some avg60 %)`,
       )
   }
-  for (const [node, total] of Object.entries(skew.containersByNode)) {
-    const cap = topology.caps[node]
-    if (cap === undefined && total > 0) {
-      add(
-        'CONTAINERS_UNCAPPED',
-        `ACTION CONTAINERS_UNCAPPED: ${node} runs ${total} containers, no maxStandingContainers in topology`,
-      )
-    } else if (cap !== undefined && total > cap) {
-      add(
-        'CONTAINERS_OVER_CAP',
-        `ACTION CONTAINERS_OVER_CAP: ${node} runs ${total}/${cap} containers — GC per hygiene Playbook F`,
-      )
-    }
-    for (const app of Object.keys(skew.appsByNode[node] ?? {})) {
-      const home = topology.appToNode[app]
-      if (home && home !== node)
+  if (topology) {
+    for (const [node, c] of Object.entries(skew.containersByNode)) {
+      const standing = c.standing ?? 0
+      const home = topology.nodes[node]
+      const cap = home?.maxStandingContainers ?? null
+      if (standing > 0 && !home?.apps.length) {
+        const why = `is home to no warm-farm app (topology ${topology.source})`
         add(
           'CONTAINERS_MISPLACED',
-          `WARN CONTAINERS_MISPLACED: ${app} runs on ${node} (topology home ${home})`,
+          `WARN CONTAINERS_MISPLACED: ${node} runs ${standing} standing warm container(s) but ${why}`,
         )
+      } else if (standing > 0 && cap === null) {
+        add(
+          'CONTAINERS_UNCAPPED',
+          `ACTION CONTAINERS_UNCAPPED: ${node} runs ${standing} standing containers, no maxStandingContainers in topology`,
+        )
+      } else if (cap !== null && standing > cap) {
+        add(
+          'CONTAINERS_OVER_CAP',
+          `ACTION CONTAINERS_OVER_CAP: ${node} runs ${standing}/${cap} standing containers — GC per hygiene Playbook F`,
+        )
+      }
     }
   }
   if (skew.unleasedPlacements > 0) {
@@ -262,8 +282,8 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
   } catch (e) {
     report.errors.push(`pool events: ${e?.code ?? e?.name ?? 'Error'}`)
   }
-  const topology = loadWarmFarmTopology(stateDir)
-  if (topology.error) report.errors.push(`warm-farm topology: ${topology.error}`)
+  const { topology, error: topologyError } = resolveClusterTopology(topologyModule, scoped)
+  if (topologyError) report.errors.push(`warm-farm topology: ${topologyError}`)
   const skew = computeClusterSkew({ nodes, leases, events: journal.events, now: nowMs })
   return Object.assign(report, {
     nodes,
@@ -274,7 +294,7 @@ export function buildClusterReport({ stateDir, nowMs, env = process.env }) {
       malformed: journal.malformed,
       truncated: journal.truncated,
     },
-    topology: { present: topology.present, caps: topology.caps },
+    topology: { source: topology?.source ?? topologyError, caps: topologyCaps(topology) },
     alerts: computeClusterAlerts(skew, nodes, topology),
     bar: formatPoolTop(skew, nodes),
     leaseLines: formatPoolLeases(leases, nowMs),

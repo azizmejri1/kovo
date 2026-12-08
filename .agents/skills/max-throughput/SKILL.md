@@ -101,9 +101,12 @@ hosts by hand, and do not set a static `--max-parallel N` to guess capacity.
   never fatal. Playbook F of the hygiene skill flags them each night.
 - **Cluster bar (`scripts/parallel-pulse.sh`, `cluster` in `--json`):**
   `jobsByNode` (live placement leases), `headlessSkew` ((max − min) / max over
-  the headless workers), `queueWaitMs` p50/p95, `containersByApp`, and remote
-  PSI, read from `pool-leases.json` + `pool-events.jsonl`
-  (`scripts/lib/pool-events.mjs`). `ACTION CLUSTER_SKEW` / `CLUSTER_QUEUE_WAIT` /
+  the headless workers), `queueWaitMs` p50/p95, per-node standing/active
+  `containersByNode`, and PSI, read from `pool-leases.json` +
+  `pool-events.jsonl` (`scripts/lib/pool-events.mjs`; written by every
+  pool-leases placement / release and every `probePool`). Container caps and
+  app homes come from the canonical `warm-farm-topology.mjs` loader only.
+  `ACTION CLUSTER_SKEW` / `CLUSTER_QUEUE_WAIT` /
   `CONTAINERS_OVER_CAP` / `CONTAINERS_UNCAPPED` / `UNLEASED_PLACEMENTS` mean
   placement is drifting; fix the routing, never add a static cap.
 

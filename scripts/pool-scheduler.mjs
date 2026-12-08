@@ -61,6 +61,7 @@ import {
   withContainerReservations,
 } from './lib/pool-leases.mjs'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
+import { appendPoolEvent } from './lib/pool-events.mjs'
 import { resolveRemoteRepoDir } from './lib/pool-remote-repo-dir.mjs'
 import { DEFAULT_JOB_KIND, DEFAULT_POOL, JOB_PROFILES, RESERVES, leaseTtlMs } from './lib/pool-profiles.mjs'
 import { REMOTE_DISK_PROBE_FIELDS, REMOTE_DISK_PROBE_SH, parseRemoteDiskFields } from './lib/pool-disk-quota.mjs'
@@ -375,7 +376,21 @@ export async function probePool({ nodes = loadPoolConfig(), sshTimeoutMs = DEFAU
   const states = await Promise.all(
     nodes.map((n) => (n.local ? probeLocal(n, deps.local) : probeRemote(n, { sshTimeoutMs, exec: deps.exec }))),
   )
-  return { probedAt: Date.now(), nodes: states }
+  const probedAt = Date.now()
+  for (const n of states) if (n.online) appendPoolEvent(probeEvent(n, probedAt))
+  return { probedAt, nodes: states }
+}
+
+/** pool-events `probe` record for one online node: PSI some-avg60 + standing/active container counts. */
+function probeEvent(n, ts) {
+  const count = (v) => (Number.isInteger(v) && v >= 0 ? v : undefined)
+  return {
+    type: 'probe',
+    ts,
+    node: n.name,
+    psi: { cpu: n.psiCpuSome60, mem: n.psiMemSome60 },
+    containers: { standing: count(n.standingWarmContainers), active: count(n.activeEphemeralContainers) },
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1309,11 +1324,12 @@ export function pickWithLeases(state, { job, dryRun = false, noLease = false, le
   const fileOff = !leaseOpts.store && (leaseOpts.path ? false : leasesDisabled(leaseOpts.env ?? process.env))
   const store = leaseOpts.store ?? (fileOff ? (memoryLeaseStore ??= createMemoryLeaseStore()) : undefined)
   try {
-    return transactPlacement({ select, lease, ...leaseOpts, ...(store ? { store } : {}), now })
+    return transactPlacement({ select, lease, jobKind: job, journal: !dryRun, ...leaseOpts, ...(store ? { store } : {}), now })
   } catch (err) {
     const reason = err instanceof Error ? err.name : 'Error'
     process.stderr.write(`[pool-scheduler] POOL_LEASE_UNAVAILABLE job=${job} (${reason}: ${err?.message ?? err}); not placing\n`)
     const decision = { action: 'wait', reason: 'lease_ledger_unavailable', bestHeadroom: null, bestNode: null, rejected: [] }
+    if (!dryRun) appendPoolEvent({ type: 'wait', jobKind: job }, { env: leaseOpts.env ?? process.env })
     return { decision, lease: null, activeLeases: 0 }
   }
 }
