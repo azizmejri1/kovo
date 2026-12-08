@@ -7,14 +7,23 @@
  *  - Slots: `WARM_FARM_PARALLEL_SCANS` (4) concurrent scans split evenly across the headless nodes
  *    (`perNodeScanSlots`: 2 nodes -> 2 + 2). `reserveSlot` counts live ledger leases of the same slot
  *    family per node (pool-leases.json, cross-process) plus this process's own in-flight slots, and only
- *    then runs pool-scheduler `selectNode` (load + disk + container admission) over the open nodes.
- *  - Leases are renewable: `startLeaseRenewal` rotates the lease (fresh TTL, then drops the old id) every
- *    TTL/3; `withFarmNodeLease` acquires, renews, and always stops + releases in `finally`.
+ *    then runs pool-scheduler `selectNode` (load + disk + container admission) over the open nodes, with
+ *    every ramping lease's container reservation folded in (`withContainerReservations`, as run-batch and
+ *    pool-daemon do), and records the lease with its profile's container weight.
+ *  - Leases are renewable: `startLeaseRenewal` heartbeats the SAME lease in place every TTL/3 through the
+ *    canonical `renewPlacementLease` (startedAt, ramp weight, container reservation and least-recently-placed
+ *    order are untouched); only a lease already pruned under us is re-recorded on the same node.
+ *    `withFarmNodeLease` acquires, renews, and always stops + releases in `finally`.
  * Zero dependencies beyond pool-scheduler / pool-leases.
  */
 import { hostname } from 'node:os'
 import { DEFAULT_JOB_KIND, leaseTtlMs, resolveProfile, selectNode } from '../pool-scheduler.mjs'
-import { releasePlacementLease, transactPlacement } from './pool-leases.mjs'
+import {
+  releasePlacementLease,
+  renewPlacementLease,
+  transactPlacement,
+  withContainerReservations,
+} from './pool-leases.mjs'
 import { assertNoRemoteDockerHost, headlessNodes, homeNodeFor } from './warm-farm-topology.mjs'
 
 export const WARM_FARM_VERIFY_CONCURRENCY = 4
@@ -70,19 +79,26 @@ export function localPoolNode(topology, env = process.env, host = hostname()) {
   return [env.KOVO_POOL_NODE, host].find(n => n && nodes.includes(n)) ?? null
 }
 
-/** Live leases per node within the job kind's slot family (minus one lease id being rotated). */
-export function countSlotLeases(leases, jobKind, excludeId = null) {
+/** Live leases per node within the job kind's slot family. */
+export function countSlotLeases(leases, jobKind) {
   const kinds = slotKinds(jobKind)
   const out = {}
   for (const l of leases ?? [])
-    if (l?.node && kinds.includes(l.jobKind) && l.id !== excludeId)
-      out[l.node] = (out[l.node] ?? 0) + 1
+    if (l?.node && kinds.includes(l.jobKind)) out[l.node] = (out[l.node] ?? 0) + 1
   return out
 }
 
 const leaseSpec = (jobKind, ttlMs) => {
   const prof = resolveProfile(jobKind)
-  return { jobKind, pid: process.pid, ttlMs, cores: prof.cores, ramGb: prof.ramGb }
+  return {
+    jobKind,
+    pid: process.pid,
+    caller: `warm-farm-placement:${jobKind}`,
+    ttlMs,
+    cores: prof.cores,
+    ramGb: prof.ramGb,
+    containers: prof.containers,
+  }
 }
 
 /**
@@ -100,15 +116,18 @@ export function reserveSlot({
   leaseOpts = {},
 }) {
   assertNoRemoteDockerHost(leaseOpts.env ?? process.env)
+  const now = leaseOpts.now ?? Date.now()
   const select = ({ inflightByNode, lastPlacedAt, leases }) => {
     const used = countSlotLeases(leases, jobKind)
     const open = nodes.filter(n => Math.max(used[n] ?? 0, localActive[n] ?? 0) < perNodeCap)
     if (open.length === 0) return { action: 'wait', reason: 'node_slots_full' }
     if (!state) return { action: 'place', node: open[0], host: open[0] }
-    const pool = { nodes: (state.nodes ?? []).filter(n => open.includes(n.name)) }
+    const probed = (state.nodes ?? []).filter(n => open.includes(n.name))
+    const pool = { nodes: withContainerReservations(probed, leases, now) }
     return selectNode(pool, jobKind, inflightByNode, { lastPlacedAt })
   }
-  const res = transactPlacement({ select, lease: () => leaseSpec(jobKind, ttlMs), ...leaseOpts })
+  const lease = () => leaseSpec(jobKind, ttlMs)
+  const res = transactPlacement({ ...leaseOpts, now, select, lease })
   return { decision: res.decision, lease: res.lease }
 }
 
@@ -134,14 +153,26 @@ export async function acquireSlot({ probe, waitMs = 0, pollMs = PLACEMENT_POLL_M
   }
 }
 
-/** Rotate a slot's lease: record a fresh-TTL lease on the same node, then drop the old one. */
+/**
+ * Heartbeat a slot's lease in place (`renewPlacementLease`: same id, fresh `expiresAt`, unchanged
+ * startedAt / container reservation / placement order). A lease already pruned under us (TTL lapsed while
+ * the event loop was blocked) is re-recorded on the same node, never left lease-less.
+ */
 export function renewSlotLease(slot, leaseOpts = {}) {
   if (!slot?.leaseId) return null
-  const select = () => ({ action: 'place', node: slot.node })
-  const lease = () => leaseSpec(slot.jobKind, slot.ttlMs)
-  const res = transactPlacement({ select, lease, ...leaseOpts })
+  if (renewPlacementLease(slot.leaseId, { ...leaseOpts, ttlMs: slot.ttlMs })) return slot.leaseId
+  const select = () => ({
+    action: 'place',
+    node: slot.node,
+    host: slot.host ?? slot.node,
+    forced: true,
+  })
+  const res = transactPlacement({
+    ...leaseOpts,
+    select,
+    lease: () => leaseSpec(slot.jobKind, slot.ttlMs),
+  })
   if (!res.lease) return null
-  releasePlacementLease(slot.leaseId, leaseOpts)
   slot.leaseId = res.lease.id
   return slot.leaseId
 }

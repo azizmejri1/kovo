@@ -187,25 +187,99 @@ describe('renewable slot leases (cross-process ledger)', () => {
     assert.deepEqual(late, { node: null, reason: 'node_slots_full' })
   })
 
-  test('renewal rotates the lease (fresh TTL, single live lease) and stop() releases it', async t => {
+  test('renewal heartbeats the SAME lease in place; stop() releases it', async t => {
     const leaseOpts = { path: join(tempDir(t), 'pool-leases.json') }
     const spec = { nodes, jobKind: 'flash-scan', perNodeCap: 2, ttlMs: 45 * MIN, leaseOpts }
     const slot = await place.acquireSlot(spec)
     const firstId = slot.leaseId
     assert.match(firstId, /^pl-/)
-    assert.equal(place.renewSlotLease(slot, leaseOpts), slot.leaseId)
-    assert.notEqual(slot.leaseId, firstId)
-    assert.deepEqual(
-      readLedger(leaseOpts.path).map(l => l.id),
-      [slot.leaseId],
+    const [placed] = readLedger(leaseOpts.path)
+    const renewAt = placed.startedAt + 10 * MIN
+    assert.equal(place.renewSlotLease(slot, { ...leaseOpts, now: renewAt }), firstId)
+    const [renewed] = readLedger(leaseOpts.path)
+    assert.equal(renewed.id, firstId, 'no rotation: one lease id for the whole scan')
+    assert.equal(
+      renewed.startedAt,
+      placed.startedAt,
+      'ramp weight / container reservation not restarted',
+    )
+    assert.equal(renewed.containers, placed.containers)
+    assert.equal(renewed.expiresAt, renewAt + 45 * MIN)
+    const ledger = JSON.parse(readFileSync(leaseOpts.path, 'utf8'))
+    assert.ok(
+      ledger.lastPlacedAt['kovo-worker-1'] <= placed.startedAt,
+      'renewal never bumps LRP order',
     )
     const renewal = place.startLeaseRenewal(slot, { leaseOpts, intervalMs: 5 })
-    const beforeTick = slot.leaseId
     await new Promise(r => setTimeout(r, 40))
-    assert.notEqual(slot.leaseId, beforeTick, 'the timer renewed the lease')
+    assert.equal(slot.leaseId, firstId, 'the timer renewed in place')
+    assert.deepEqual(
+      readLedger(leaseOpts.path).map(l => l.id),
+      [firstId],
+    )
     renewal.stop()
     renewal.stop()
     assert.deepEqual(readLedger(leaseOpts.path), [], 'stop() releases the lease (idempotent)')
+  })
+
+  test('a lease pruned under us is re-recorded on the same node, never left lease-less', async t => {
+    const leaseOpts = { path: join(tempDir(t), 'pool-leases.json') }
+    const spec = {
+      nodes: ['kovo-worker-2'],
+      jobKind: 'warm-farm',
+      perNodeCap: 2,
+      ttlMs: MIN,
+      leaseOpts,
+    }
+    const slot = await place.acquireSlot(spec)
+    const lostId = slot.leaseId
+    const [placed] = readLedger(leaseOpts.path)
+    const id = place.renewSlotLease(slot, { ...leaseOpts, now: placed.expiresAt + 1 })
+    assert.ok(id && id !== lostId)
+    const live = readLedger(leaseOpts.path)
+    assert.deepEqual(
+      live.map(l => [l.id, l.node]),
+      [[id, 'kovo-worker-2']],
+    )
+  })
+
+  test('placement folds ramping container reservations into Docker admission', t => {
+    const leaseOpts = { path: join(tempDir(t), 'pool-leases.json') }
+    const t0 = Date.now()
+    const probed = {
+      name: 'kovo-worker-1',
+      host: 'kovo-worker-1',
+      online: true,
+      load1: 0,
+      load5: 0,
+      nproc: 32,
+      memTotalKb: 256 * 1024 * 1024,
+      memAvailKb: 240 * 1024 * 1024,
+      hasClaude: true,
+      hasDocker: true,
+      hasKvm: true,
+      heavyProcs: null,
+      diskAvailGb: 500,
+      activeContainers: 42,
+    }
+    const spec = {
+      nodes: ['kovo-worker-1'],
+      jobKind: 'warm-farm',
+      perNodeCap: 4,
+      state: { nodes: [probed] },
+    }
+    const first = place.reserveSlot({ ...spec, leaseOpts: { ...leaseOpts, now: t0 } })
+    assert.equal(first.decision.action, 'place')
+    assert.equal(first.lease.containers, 6, 'lease records the warm-farm container weight')
+    const second = place.reserveSlot({ ...spec, leaseOpts: { ...leaseOpts, now: t0 + 1_000 } })
+    assert.equal(
+      second.decision.action,
+      'wait',
+      'the ramping reservation (42 + 6) hits the ceiling',
+    )
+    assert.equal(readLedger(leaseOpts.path).length, 1)
+    const settled = place.reserveSlot({ ...spec, leaseOpts: { ...leaseOpts, now: t0 + 2 * MIN } })
+    assert.equal(settled.decision.action, 'place', 'after the ramp only the probed count binds')
   })
 
   test('withFarmNodeLease: pool node leased + released; off-topology node runs unleased', async t => {
