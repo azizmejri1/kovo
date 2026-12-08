@@ -28,7 +28,7 @@ export abstract class VerifyRpcBrowserOobBase extends VerifyRpcExchangeBase {
 
   get browserDriver(): VerifyBrowserDriver | undefined {
     return resolveScopedBrowserDriverForVerify({
-      explicitDriver: this.options.browser,
+      ...(this.options.browser !== undefined ? { explicitDriver: this.options.browser } : {}),
       grant: this.options.grant,
       runId: this.options.runId,
       assignmentId: this.options.assignmentId,

@@ -34,6 +34,16 @@ const cryptoCapArg = (v: unknown): string =>
       .join(', ') || 'none'
 
 export abstract class VerifyRpcCryptoBase extends VerifyRpcBrowserOobBase {
+  /** Charges the run-scoped seal budget once (explicit run cap, else the safety-budget cap, else the default). */
+  private chargeRunSealBudget(): void {
+    const maxPerRun = this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun
+    consumeRunSealBudget(
+      this.options.runId,
+      undefined,
+      maxPerRun !== undefined ? { maxPerRun } : {},
+    )
+  }
+
   protected handleCryptoHmacSign(args: Record<string, unknown>, nonce: string): unknown {
     const secretHandle = cryptoCapArg(
       args.secretHandle ??
@@ -72,9 +82,7 @@ export abstract class VerifyRpcCryptoBase extends VerifyRpcBrowserOobBase {
     if (encoding !== 'hex' && encoding !== 'base64' && encoding !== 'base64url')
       throw new Error(`Unsupported HMAC encoding "${String(encoding)}".`)
     // R2-C-4: Charge run-scoped seal budget for every HMAC signing request.
-    consumeRunSealBudget(this.options.runId, undefined, {
-      maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun,
-    })
+    this.chargeRunSealBudget()
 
     if (!secretHandle) {
       const lit = computeNonSecretLiteralHmac({
@@ -187,10 +195,7 @@ export abstract class VerifyRpcCryptoBase extends VerifyRpcBrowserOobBase {
       ...(typeof args.suffix === 'string' ? { suffix: args.suffix } : {}),
     }
     // R2-C-4: Charge the run-scoped seal budget only for live sealed inputs (rejected placeholders/literals/unknown handles fail closed without burning budget).
-    if (this.capabilityVault.hasActive(inputHandle))
-      consumeRunSealBudget(this.options.runId, undefined, {
-        maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun,
-      })
+    if (this.capabilityVault.hasActive(inputHandle)) this.chargeRunSealBudget()
     const slotArgs = this.resolveDerivedSlotArgs(args, inputHandle, 'hash'),
       derived = hostHashDerive(
         {
@@ -368,9 +373,7 @@ export abstract class VerifyRpcCryptoBase extends VerifyRpcBrowserOobBase {
         : undefined
     const requestedSlot =
       typeof args.slot === 'string' && args.slot.trim() ? args.slot.trim() : undefined
-    consumeRunSealBudget(this.options.runId, undefined, {
-      maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun,
-    })
+    this.chargeRunSealBudget()
     const sourceMeta = this.capabilityVault.getMeta(secretHandle)
     const effectiveHopId = requestedHopId ?? sourceMeta?.hopReceiptId
     const effectiveSlot =

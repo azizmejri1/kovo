@@ -177,7 +177,7 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
       const kernelReqHeaders =
         prov?.kernelRequestHeaders ??
         (record.request?.headers ? this.scrubKernelHeaderMap(record.request.headers) : null)
-      const route = pathAndQuery.split('?')[0].replace(/\/+$/, '').toLowerCase() || '/'
+      const route = (pathAndQuery.split('?')[0] ?? '').replace(/\/+$/, '').toLowerCase() || '/'
       const status =
         record.response?.status != null && Number.isFinite(Number(record.response.status))
           ? Number(record.response.status)
@@ -192,6 +192,7 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
         (wireProv
           ? buildHostAuthPlacement({ wireProvenance: wireProv, requestHeaders: kernelReqHeaders })
           : undefined)
+      const hostRedirectCanaryHost = record.hostRedirectHost ?? record.hostRedirectCanary?.host
       const entry: HostTranscriptEntry = {
         exchangeId: record.exchangeId,
         seq: record.seq,
@@ -262,9 +263,7 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
           : {}),
         ...(record.hostTimingStamp ? { hostTimingChallenge: record.hostTimingStamp } : {}),
         ...(record.hostBooleanPair ? { hostBooleanPair: record.hostBooleanPair } : {}),
-        ...((record.hostRedirectHost ?? record.hostRedirectCanary?.host) !== undefined
-          ? { hostRedirectCanaryHost: record.hostRedirectHost ?? record.hostRedirectCanary?.host }
-          : {}),
+        ...(hostRedirectCanaryHost !== undefined ? { hostRedirectCanaryHost } : {}),
         ...(record.hostRedirectCanary ? { hostRedirectCanary: record.hostRedirectCanary } : {}),
       }
       entries.push(sign(entry))

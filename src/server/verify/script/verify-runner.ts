@@ -381,10 +381,10 @@ async function runAttempt(
       allowedExchangeIds: new Set(session.transcript.list().map(record => record.exchangeId)),
       claimedImpact: classifyImpactDescriptor({
         cwe: declaredCwe,
-        title: safeTitle ?? undefined,
-        description: parsed.description,
+        ...(safeTitle !== null ? { title: safeTitle } : {}),
+        ...(parsed.description !== undefined ? { description: parsed.description } : {}),
       }),
-      claimedBoundary: classifyBoundaryClaim({ title: safeTitle ?? undefined }),
+      claimedBoundary: classifyBoundaryClaim(safeTitle !== null ? { title: safeTitle } : {}),
     })
     const causal = causalFingerprints(session.transcript, oracle.checks, nonce)
     const serverError5xx = findUnhandledServerError5xx(session.transcript, parsed.claims)

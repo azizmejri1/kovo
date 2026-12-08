@@ -284,8 +284,8 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
       ...(body !== undefined ? { body } : {}),
       ...(persona ? { persona } : {}), ...(session ? { session } : {}),
       ...(persona && !isReadMethod(method) && args.csrfMode !== 'omit' && resolvePersonaAuthKind(this.options.grant.personas?.get(persona)) === 'cookie' ? { csrfBind: true } : {}), // live-seam symmetry
-      ...(role ? { sessionGroupRole: role as BrokerHttpRequest['sessionGroupRole'] } : {}),
-      ...(authMutation ? { authMutation: authMutation as BrokerHttpRequest['authMutation'] } : {}),
+      ...(role ? { sessionGroupRole: role as NonNullable<BrokerHttpRequest['sessionGroupRole']> } : {}),
+      ...(authMutation ? { authMutation: authMutation as NonNullable<BrokerHttpRequest['authMutation']> } : {}),
       ...(typeof args.followRedirects === 'boolean' ? { followRedirects: args.followRedirects } : {}),
       ...(hostRawWirePath ? { rawWirePath: true, followRedirects: false } : {}),
       ...(hostSessionDestructive ? { allowSessionDestructive: true } : {}),

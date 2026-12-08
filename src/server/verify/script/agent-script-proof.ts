@@ -19,7 +19,7 @@ import { createEgressSanitizer } from '../../boundary/egress/sanitizer.ts'
 /** Re-exported for retest replay: the host `'unauthenticated'` hop actor replays credentialless (never a default persona). */
 export { personaForHopActor } from '../../core/dedup/root-violation-edge.ts'
 import { parseRoleMemberships, resolvePersonaIdentity } from '../../oracle-invariants.ts'
-import { classifyPersonaMetadata } from '../../persona-privilege.ts'
+import { classifyPersonaMetadata, type PersonaMetadataInput } from '../../persona-privilege.ts'
 import { verifyScript } from '../rpc/verify-rpc.ts'
 import { peekSharedLabRunner } from '../../lab-runner.ts'
 import { prepareSessionScratchDir, resolveDoodScratchConfig } from '../../runtime/sandbox/worker-backend.ts'
@@ -107,6 +107,37 @@ export interface CrossTenantOwnerCandidate {
   readonly authState?: string | null
 }
 
+type GrantPersonaIdentity = {
+  readonly privilege?: string | null | undefined
+  readonly roleLabel?: string | null | undefined
+  readonly tenantRef?: string | null | undefined
+}
+
+/** Grant persona -> cross-tenant candidate; absent identity fields stay absent (never written as `undefined`). */
+function crossTenantCandidateOf(handle: string, persona: GrantPersonaIdentity): CrossTenantOwnerCandidate {
+  const { privilege, roleLabel, tenantRef } = persona
+  return {
+    handle,
+    ...(privilege !== undefined ? { privilege } : {}),
+    ...(roleLabel !== undefined ? { roleLabel } : {}),
+    ...(tenantRef !== undefined ? { tenantRef } : {}),
+  }
+}
+
+/** Candidate -> persona-metadata classifier input under `handle`; absent fields stay absent. */
+function personaMetadataOf(handle: string, c: CrossTenantOwnerCandidate): PersonaMetadataInput {
+  const { role, roleLabel, privilege, tenant, tenantRef, tenants } = c
+  return {
+    handle,
+    ...(role !== undefined ? { role } : {}),
+    ...(roleLabel !== undefined ? { roleLabel } : {}),
+    ...(privilege !== undefined ? { privilege } : {}),
+    ...(tenant !== undefined ? { tenant } : {}),
+    ...(tenantRef !== undefined ? { tenantRef } : {}),
+    ...(tenants !== undefined ? { tenants } : {}),
+  }
+}
+
 function normalizeCrossTenantId(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null
   const norm = raw.trim().toLowerCase().replace(/[\s-]+/g, '_')
@@ -183,15 +214,7 @@ export function resolveSingleTenantOwner(actor: CrossTenantOwnerCandidate): { el
   if (profile.isMixedDual || profile.allTenants.size > 1 || resolved.tenants.length > 1) {
     return { eligible: false, tenant: null }
   }
-  const cls = classifyPersonaMetadata({
-    handle,
-    role: actor.role,
-    roleLabel: actor.roleLabel,
-    privilege: actor.privilege,
-    tenant: actor.tenant,
-    tenantRef: actor.tenantRef,
-    tenants: actor.tenants,
-  })
+  const cls = classifyPersonaMetadata(personaMetadataOf(handle, actor))
   if (cls.multiTenant || cls.revokedStale) return { eligible: false, tenant: null }
   const isOwnerOrAdmin = resolved.privilege !== null
     ? (resolved.privilege === 'owner' || resolved.privilege === 'admin')
@@ -205,7 +228,7 @@ export function resolveSingleTenantOwner(actor: CrossTenantOwnerCandidate): { el
 export function isCrossTenantOwnerEligible(params: {
   readonly actor: CrossTenantOwnerCandidate
   readonly vulnClass: string | null | undefined
-  readonly oracleFamily?: string | null
+  readonly oracleFamily?: string | null | undefined
   readonly targetTenant?: string | null
 }): boolean {
   if (!isCrossTenantOwnerAuthzClass(params.vulnClass, params.oracleFamily)) return false
@@ -230,8 +253,8 @@ export function isCrossTenantOwnerPair(owner: CrossTenantOwnerCandidate, attacke
   const ownerTenant = resolvePersonaCrossTenant(owner)
   const attackerTenant = resolvePersonaCrossTenant(attacker)
   if (!ownerTenant || !attackerTenant || ownerTenant === attackerTenant) return false
-  const ownerCls = classifyPersonaMetadata({ handle: oh, role: owner.role, roleLabel: owner.roleLabel, privilege: owner.privilege, tenant: owner.tenant, tenantRef: owner.tenantRef, tenants: owner.tenants })
-  const attackerCls = classifyPersonaMetadata({ handle: ah, role: attacker.role, roleLabel: attacker.roleLabel, privilege: attacker.privilege, tenant: attacker.tenant, tenantRef: attacker.tenantRef, tenants: attacker.tenants })
+  const ownerCls = classifyPersonaMetadata(personaMetadataOf(oh, owner))
+  const attackerCls = classifyPersonaMetadata(personaMetadataOf(ah, attacker))
   if (ownerCls.multiTenant || ownerCls.revokedStale || attackerCls.multiTenant || attackerCls.revokedStale) return false
   if (ownerCls.elevated && !resolveSingleTenantOwner(owner).eligible) return false
   if (attackerCls.elevated && !resolveSingleTenantOwner(attacker).eligible) return false
@@ -280,13 +303,16 @@ function allowedPersonasForV9Verify(params: {
   if (!isCrossTenantOwnerAuthzClass(params.vulnClass, params.oracleFamily)) return base
   const ownerEntry = params.ownerPersonaHandle ? params.grant.personas.get(params.ownerPersonaHandle) : undefined
   const targetTenant = (ownerEntry
-    ? resolvePersonaCrossTenant({ handle: ownerEntry.handle, privilege: ownerEntry.privilege, roleLabel: ownerEntry.roleLabel, tenantRef: ownerEntry.tenantRef })
+    ? resolvePersonaCrossTenant(crossTenantCandidateOf(ownerEntry.handle, ownerEntry))
     : (params.ownerPersonaHandle ? resolvePersonaCrossTenant({ handle: params.ownerPersonaHandle }) : null))
-    ?? extractTargetTenantFromExchange({ pathAndQuery: params.terminalPath, responseJson: params.terminalResponseJson })
+    ?? extractTargetTenantFromExchange({
+      ...(params.terminalPath !== undefined ? { pathAndQuery: params.terminalPath } : {}),
+      responseJson: params.terminalResponseJson,
+    })
   const out = new Set(base)
   for (const [handle, persona] of params.grant.personas.entries()) {
     if (isCrossTenantOwnerEligible({
-      actor: { handle, privilege: persona.privilege, roleLabel: persona.roleLabel, tenantRef: persona.tenantRef },
+      actor: crossTenantCandidateOf(handle, persona),
       vulnClass: params.vulnClass,
       oracleFamily: params.oracleFamily,
       targetTenant,
@@ -334,16 +360,11 @@ export function buildCompositeVerifyOptionsFromGrant(
     }
     addSecretPrefix(persona.secret)
     for (const h of persona.secretHistory ?? []) addSecretPrefix(h)
-    const resolved = resolvePersonaIdentity({
-      roleLabel: persona.roleLabel,
-      tenantRef: persona.tenantRef,
-      privilege: persona.privilege,
-      handle,
-    })
+    const resolved = resolvePersonaIdentity(crossTenantCandidateOf(handle, persona))
     const profile = parsePersonaPrivilegeProfile(handle, resolved.privilege, persona.roleLabel)
     if (profile.alwaysForbidden) {
       if (allowCrossOwnerInContext && isCrossTenantOwnerEligible({
-        actor: { handle, privilege: persona.privilege, roleLabel: persona.roleLabel, tenantRef: persona.tenantRef },
+        actor: crossTenantCandidateOf(handle, persona),
         vulnClass: crossTenantContext?.vulnClass,
         oracleFamily: crossTenantContext?.oracleFamily,
         targetTenant: resolvedTargetTenant,

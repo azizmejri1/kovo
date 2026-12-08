@@ -386,13 +386,19 @@ export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
       effectivePersona = ephemeralHandle
     }
 
+    // Rebuilt hop: base headers are always replaced (or dropped), and a resolved persona supersedes the handle.
+    const { headers: _baseHeaders, personaHandle: baseReqPersonaHandle, ...baseRest } = baseReq
     const nextBrokerReq: BrokerHttpRequest = {
-      ...baseReq,
+      ...baseRest,
       origin: nextOrigin,
       pathAndQuery: nextPathAndQuery,
       ...(nextBody !== undefined ? { body: nextBody } : {}),
-      ...(Object.keys(nextHeaders).length > 0 ? { headers: nextHeaders } : { headers: undefined }),
-      ...(effectivePersona ? { persona: effectivePersona, personaHandle: undefined } : {}),
+      ...(Object.keys(nextHeaders).length > 0 ? { headers: nextHeaders } : {}),
+      ...(effectivePersona
+        ? { persona: effectivePersona }
+        : baseReqPersonaHandle !== undefined
+          ? { personaHandle: baseReqPersonaHandle }
+          : {}),
     }
     const nextBodyDig = nextBody !== baseReq.body ? this.workerBodyDigest(nextBody) : null
     const nextMeta: VerifyTranscriptRequest = {
@@ -550,16 +556,20 @@ export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
     } = request
     const endpointPath = (sourceRecord.request?.pathAndQuery ?? '/').split('?')[0]
     const endpointKey = `${sourceRecord.request?.origin ?? ''}|${endpointPath}|${sourceRecord.request?.personaHandle ?? ''}`
+    const maxSealsPerRun = this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun
+    const maxSealsPerEndpoint =
+      this.options.maxSealsPerEndpoint ?? this.options.safetyBudgets?.maxSealsPerEndpoint
     consumeRunSealBudget(this.options.runId, endpointKey, {
-      maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun,
-      maxPerEndpoint:
-        this.options.maxSealsPerEndpoint ?? this.options.safetyBudgets?.maxSealsPerEndpoint,
+      ...(maxSealsPerRun !== undefined ? { maxPerRun: maxSealsPerRun } : {}),
+      ...(maxSealsPerEndpoint !== undefined ? { maxPerEndpoint: maxSealsPerEndpoint } : {}),
     })
     this.totalSealAttempts = checkSealRateLimit(
       this.sealAttemptsByExchange,
       exchangeId,
       this.totalSealAttempts,
-      { maxPerExchange: this.options.maxSealsPerExchange },
+      this.options.maxSealsPerExchange !== undefined
+        ? { maxPerExchange: this.options.maxSealsPerExchange }
+        : {},
     )
 
     const {
@@ -644,7 +654,7 @@ export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
         continue
       const hits = this.capabilityVault.matchSealedHandlesInRequest({
         runId: this.capabilityVault.runId,
-        targetOrigin: exProv.rawRequestOrigin,
+        ...(exProv.rawRequestOrigin !== undefined ? { targetOrigin: exProv.rawRequestOrigin } : {}),
         parts: exProv.rawRequestParts,
       })
       if (hits.some(h => h.handleId === meta.handle)) {

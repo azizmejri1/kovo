@@ -211,7 +211,9 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
   const escrow = deps.escrow
   if (!escrow) return { observe: () => undefined }
   const personas = deps.personas ?? new Map<string, LeadTapPersona>()
-  const { maxObserved } = resolveReviewLeadRunBudget({ runWorkload: deps.runWorkload })
+  const { maxObserved } = resolveReviewLeadRunBudget(
+    deps.runWorkload !== undefined ? { runWorkload: deps.runWorkload } : {},
+  )
   const rejectedKis = new Map<string, KernelInputSnapshotV1>()
   let kisCursor = -1
 

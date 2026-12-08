@@ -366,8 +366,9 @@ export async function openCanarySession(
   const server: Server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const match = /^\/c\/(kovo-canary-[a-f0-9]{24})$/.exec(url.pathname)
-    if (match) {
-      callbacks.set(match[1], {
+    const canaryId = match?.[1]
+    if (canaryId) {
+      callbacks.set(canaryId, {
         method: req.method ?? 'GET',
         path: url.pathname,
         receivedAt: new Date().toISOString(),

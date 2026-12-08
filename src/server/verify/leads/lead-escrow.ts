@@ -76,7 +76,10 @@ export interface ReviewLeadEscrow {
 
 export function createReviewLeadEscrow(opts: ReviewLeadEscrowOptions = {}): ReviewLeadEscrow {
   const budget = resolveReviewLeadRunBudget(
-    { explicit: opts.maxLeads, runWorkload: opts.runWorkload },
+    {
+      ...(opts.maxLeads !== undefined ? { explicit: opts.maxLeads } : {}),
+      ...(opts.runWorkload !== undefined ? { runWorkload: opts.runWorkload } : {}),
+    },
     opts.env,
   )
   const pending = new Map<string, LeadCandidate[]>()
