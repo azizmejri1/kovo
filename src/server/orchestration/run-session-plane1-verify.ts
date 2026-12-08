@@ -49,6 +49,7 @@ import {
   type LiveTenancyVerifyMode,
 } from '../verify/inline/live-tenancy-verifier.ts'
 import type { TenantCustodyLease } from '../verify/inline/tenant-custody-lease.ts'
+import { attributePlane1Personas } from './plane1-persona-attribution.ts'
 
 /** Race `work` against `signal`: resolves `null` the moment the stage deadline fires (the work is abandoned). */
 export function raceStageSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T | null> {
@@ -553,6 +554,8 @@ export async function verifyPlane1Anomalies(
   const attempt = async (anomaly: AutorizeAnomaly): Promise<AttemptStep | null> => {
     const route = ORACLE_ROUTE[anomaly.kind]
     const ids = anomaly.hostExchangeIds
+    // Replay-attested actor attribution reaches the kernel (fill-only over operator-declared persona fields).
+    const aDeps = { ...deps, personas: attributePlane1Personas(deps.personas, anomaly) }
     const includeOwnerArm = !(
       anomaly.kind === 'ANOMALY_INTRA_TENANT_RBAC' &&
       anomaly.isMutation &&
@@ -599,7 +602,7 @@ export async function verifyPlane1Anomalies(
       ...(route.mode ? { mode: route.mode } : {}),
       vulnClassHint: route.vulnClassHint,
       recordedExchanges: recordedWithWitnesses,
-      personas: deps.personas,
+      personas: aDeps.personas,
       terminalExchangeId: ids.variant,
       ...(ids.owner ? { ownerExchangeId: ids.owner } : {}),
       controlExchangeId: ids.anon,
@@ -620,7 +623,7 @@ export async function verifyPlane1Anomalies(
       out.missingFact === 'before_after_readback'
     ) {
       const bracketed = await tryNonRestRbacMarkerBracket(anomaly, liveDenialWitnesses, {
-        deps,
+        deps: aDeps,
         adjudicate,
         hostMintLedger,
         stopped,
@@ -634,7 +637,7 @@ export async function verifyPlane1Anomalies(
       (out.missingFact === 'attacker_baseline' || out.missingFact === 'victim_seed')
     ) {
       const minted = await tryFactoryMode1CrossRead(anomaly, {
-        deps,
+        deps: aDeps,
         adjudicate,
         sendAsPersona,
         hostMintLedger,
