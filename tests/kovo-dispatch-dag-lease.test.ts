@@ -10,7 +10,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 type Rec = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const dag = (await import(pathToFileURL(join(REPO_ROOT, 'scripts/lib/kovo-dispatch-dag.mjs')).href)) as Rec
+const dag = (await import(
+  pathToFileURL(join(REPO_ROOT, 'scripts/lib/kovo-dispatch-dag.mjs')).href
+)) as Rec
 
 const dirs: string[] = []
 after(() => dirs.forEach(d => rmSync(d, { recursive: true, force: true })))
@@ -106,7 +108,11 @@ describe('DAG lease audit vs a moved / rebased base', () => {
     r.git('rebase', '-q', 'agents/c9-cutover')
     const plan = planOf(r.dir, r.base, { targetBranch: { ref: 'agents/c9-cutover' } })
     assert.equal(dag.auditNodeLease(node, plan).ok, true)
-    assert.equal(dag.auditNodeLease(node, planOf(r.dir, r.base)).ok, false, 'vs main it over-attributes')
+    assert.equal(
+      dag.auditNodeLease(node, planOf(r.dir, r.base)).ok,
+      false,
+      'vs main it over-attributes',
+    )
   })
 
   it('a real out-of-lease edit by the rebased job still fails closed (unmerged and merged)', () => {
@@ -115,10 +121,15 @@ describe('DAG lease audit vs a moved / rebased base', () => {
     const audit = dag.auditNodeLease(node, planOf(dir, base))
     assert.equal(audit.ok, false)
     assert.deepEqual(audit.outOfLease, ['src/server/kernel/k.ts'])
-    assert.match(audit.note, /lease-violation \(1 file\(s\) outside lease\): src\/server\/kernel\/k\.ts/)
+    assert.match(
+      audit.note,
+      /lease-violation \(1 file\(s\) outside lease\): src\/server\/kernel\/k\.ts/,
+    )
     git('checkout', '-q', 'main')
     git('merge', '-q', '--ff-only', 'agents/s')
-    assert.deepEqual(dag.auditNodeLease(node, planOf(dir, base)).outOfLease, ['src/server/kernel/k.ts'])
+    assert.deepEqual(dag.auditNodeLease(node, planOf(dir, base)).outOfLease, [
+      'src/server/kernel/k.ts',
+    ])
   })
 
   it('auto-maintained ledgers pass by default and fail under allowLedgers: false', () => {
@@ -144,7 +155,10 @@ describe('DAG lease audit vs a moved / rebased base', () => {
 
   it('missing branch fails closed', () => {
     const { dir, base } = repo()
-    assert.equal(dag.branchTouchedFiles({ repoRoot: dir, baseSha: base, branch: 'agents/nope' }), null)
+    assert.equal(
+      dag.branchTouchedFiles({ repoRoot: dir, baseSha: base, branch: 'agents/nope' }),
+      null,
+    )
     assert.equal(dag.auditNodeLease(node, planOf(dir, base)).ok, false)
   })
 })

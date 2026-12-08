@@ -51,7 +51,10 @@ function preMergeHead(git, tip, target) {
   }
   const reflog = git(['reflog', 'show', '--format=%H', `-n${MAX_REFLOG_SCAN}`, target])
   if (reflog.status !== 0) return null
-  for (const sha of String(reflog.stdout).split('\n').map(s => s.trim()).filter(Boolean)) {
+  for (const sha of String(reflog.stdout)
+    .split('\n')
+    .map(s => s.trim())
+    .filter(Boolean)) {
     if (git(['merge-base', '--is-ancestor', tip, sha]).status === 1) return sha
   }
   return null

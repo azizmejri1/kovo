@@ -110,8 +110,12 @@ function parseDagEntry(raw, where, { baseDir, normalizeJob, UsageError }) {
     if (typeof raw.id !== 'string' || !ID_RE.test(raw.id)) {
       throw new UsageError(`${where}: a cmd job needs an id ([A-Za-z0-9._-], max 64)`)
     }
-    if (Object.keys(jobFields).length || raw.autoMerge !== undefined || raw.lease !== undefined ||
-      raw.allowLedgers !== undefined) {
+    if (
+      Object.keys(jobFields).length ||
+      raw.autoMerge !== undefined ||
+      raw.lease !== undefined ||
+      raw.allowLedgers !== undefined
+    ) {
       throw new UsageError(`${where} (${raw.id}): a cmd job takes only id, dependsOn and cmd`)
     }
     return { id: raw.id, kind: 'cmd', cmd: raw.cmd, dependsOn: [...new Set(dependsOn)] }
