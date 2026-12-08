@@ -5,7 +5,15 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -109,7 +117,9 @@ describe('lintWorkerBrief', () => {
 
 describe('kovo-dispatch brief lint wiring', () => {
   const git = (cwd: string, ...args: string[]) =>
-    execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim()
+    execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], {
+      encoding: 'utf8',
+    }).trim()
   function setup() {
     const root = tmp()
     const repo = join(root, 'repo')
@@ -122,7 +132,11 @@ describe('kovo-dispatch brief lint wiring', () => {
     return { root, repo, bad: join(root, 'bad.md') }
   }
   const cli = (args: string[], cwd: string) =>
-    spawnSync(process.execPath, [DISPATCH, ...args], { cwd, encoding: 'utf8', env: { ...process.env, KOVO_POOL_OFF: '', CI: '' } })
+    spawnSync(process.execPath, [DISPATCH, ...args], {
+      cwd,
+      encoding: 'utf8',
+      env: { ...process.env, KOVO_POOL_OFF: '', CI: '' },
+    })
 
   it('dry-run reports the fail verdict; --allow-raw-security-terms marks it allowed', () => {
     const { repo, bad } = setup()
@@ -143,7 +157,10 @@ describe('kovo-dispatch brief lint wiring', () => {
   it('per-job "allowRawSecurityTerms": true in a --batch manifest', () => {
     const { root, repo, bad } = setup()
     const manifest = join(root, 'jobs.json')
-    writeFileSync(manifest, JSON.stringify([{ stream: 'b1', promptFile: bad, allowRawSecurityTerms: true }]))
+    writeFileSync(
+      manifest,
+      JSON.stringify([{ stream: 'b1', promptFile: bad, allowRawSecurityTerms: true }]),
+    )
     const r = cli(['--batch', manifest, '--pool', 'local', '--dry-run'], repo)
     assert.equal(r.status, 0, r.stderr)
     assert.equal(JSON.parse(r.stdout).briefLint.jobs[0].status, 'allowed')
@@ -161,10 +178,17 @@ describe('kovo-dispatch brief lint wiring', () => {
 
 describe('defensive-QA banner + safety-stop ledger', () => {
   it('banner only for implement/research when enabled', () => {
-    assert.ok(mod.withDefensiveQaBanner('T.', { mode: 'implement' }).prompt.startsWith(mod.DEFENSIVE_QA_BANNER))
+    assert.ok(
+      mod
+        .withDefensiveQaBanner('T.', { mode: 'implement' })
+        .prompt.startsWith(mod.DEFENSIVE_QA_BANNER),
+    )
     assert.ok(mod.withDefensiveQaBanner('T.', { mode: 'research' }).prompt.endsWith('T.'))
     assert.equal(mod.withDefensiveQaBanner('T.', { mode: 'review' }).prompt, 'T.')
-    assert.equal(mod.withDefensiveQaBanner('T.', { mode: 'implement', enabled: false }).prompt, 'T.')
+    assert.equal(
+      mod.withDefensiveQaBanner('T.', { mode: 'implement', enabled: false }).prompt,
+      'T.',
+    )
     assert.equal(mod.DEFENSIVE_QA_BANNER.trim().split('\n').length, 2)
   })
 
@@ -172,18 +196,36 @@ describe('defensive-QA banner + safety-stop ledger', () => {
     const state = join(tmp(), 'state')
     const env = { KOVO_STATE_DIR: state }
     const entry = mod.buildSafetyStopEntry({
-      stream: 's1', mode: 'implement', model: 'claude-opus-5-5', node: 'local', reason: 'safety_stops', prompt: OFFENSIVE_BRIEF, now: 0,
+      stream: 's1',
+      mode: 'implement',
+      model: 'claude-opus-5-5',
+      node: 'local',
+      reason: 'safety_stops',
+      prompt: OFFENSIVE_BRIEF,
+      now: 0,
     })
     const path = mod.appendSafetyStopLedger(entry, { env })
     mod.appendSafetyStopLedger({ ...entry, stream: 's2' }, { env })
     assert.equal(path, join(state, mod.SAFETY_STOP_LEDGER_FILENAME))
     const raw = readFileSync(path, 'utf8')
-    const rows = raw.trim().split('\n').map((l) => JSON.parse(l))
+    const rows = raw
+      .trim()
+      .split('\n')
+      .map(l => JSON.parse(l))
     assert.equal(rows.length, 2)
-    assert.deepEqual(Object.keys(rows[0]), ['ts', 'stream', 'mode', 'model', 'node', 'reason', 'matchedTriggerTerms'])
+    assert.deepEqual(Object.keys(rows[0]), [
+      'ts',
+      'stream',
+      'mode',
+      'model',
+      'node',
+      'reason',
+      'matchedTriggerTerms',
+    ])
     assert.equal(rows[0].ts, '1970-01-01T00:00:00.000Z')
     assert.ok(rows[0].matchedTriggerTerms.includes('actor-offensive-principal'))
-    for (const brief of OFFENSIVE_BRIEF.split('\n')) assert.ok(!raw.includes(brief), 'brief text never lands in the ledger')
+    for (const brief of OFFENSIVE_BRIEF.split('\n'))
+      assert.ok(!raw.includes(brief), 'brief text never lands in the ledger')
     assert.ok(!/attacker|payload/i.test(raw))
   })
 
@@ -192,7 +234,10 @@ describe('defensive-QA banner + safety-stop ledger', () => {
     writeFileSync(join(d, 'file'), 'x')
     const warnings: string[] = []
     const env = { KOVO_STATE_DIR: join(d, 'file', 'sub') }
-    const path = mod.appendSafetyStopLedger({ ts: 'x' }, { env, warn: (t: string) => warnings.push(t) })
+    const path = mod.appendSafetyStopLedger(
+      { ts: 'x' },
+      { env, warn: (t: string) => warnings.push(t) },
+    )
     assert.equal(path, null)
     assert.equal(warnings.length, 1)
     assert.match(warnings[0], /safety-stop ledger write skipped/)
@@ -201,8 +246,14 @@ describe('defensive-QA banner + safety-stop ledger', () => {
 
 describe('dispatch-worker exit-42 wiring', () => {
   const MODEL = 'claude-opus-5-5'
-  const gitEnv = { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' }
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { env: { ...process.env, ...gitEnv } })
+  const gitEnv = {
+    GIT_AUTHOR_NAME: 't',
+    GIT_AUTHOR_EMAIL: 't@t',
+    GIT_COMMITTER_NAME: 't',
+    GIT_COMMITTER_EMAIL: 't@t',
+  }
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', ['-C', cwd, ...args], { env: { ...process.env, ...gitEnv } })
 
   it('banner reaches the implement worker; a safety stop appends one ledger row with rule IDs only', () => {
     const root = tmp()
@@ -248,9 +299,15 @@ process.stdin.on('end', () => {
     const argv = [WORKER, '--worktree', wt, '--prompt', OFFENSIVE_BRIEF]
     const r = spawnSync(process.execPath, argv, { env, encoding: 'utf8', timeout: 30_000 })
     assert.equal(r.status, 42, r.stderr)
-    assert.ok(readFileSync(stdinCopy, 'utf8').startsWith(mod.DEFENSIVE_QA_BANNER), 'banner prefixes the worker prompt')
+    assert.ok(
+      readFileSync(stdinCopy, 'utf8').startsWith(mod.DEFENSIVE_QA_BANNER),
+      'banner prefixes the worker prompt',
+    )
     const raw = readFileSync(join(state, mod.SAFETY_STOP_LEDGER_FILENAME), 'utf8')
-    const rows = raw.trim().split('\n').map((l) => JSON.parse(l))
+    const rows = raw
+      .trim()
+      .split('\n')
+      .map(l => JSON.parse(l))
     assert.equal(rows.length, 1)
     assert.equal(rows[0].stream, 'ledger-test')
     assert.equal(rows[0].mode, 'implement')
