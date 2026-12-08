@@ -105,7 +105,8 @@ export const NEXT_TIER = 'gemini-neon'
 export const TERTIARY_TIER = OPENCODE_MODEL
 export const SECURITY_ADJACENT_REASON = 'pre-routed:security-adjacent'
 /** Model a dispatch actually starts on: security-adjacent + `--fallback opencode` never spawns claude. */
-export const startModel = (opts) => (opts.tier === 'security-adjacent' && opts.fallback === 'opencode' ? OPENCODE_MODEL : opts.expectedModel)
+export const startModel = (opts) =>
+  opts.tier === 'security-adjacent' && opts.fallback === 'opencode' ? OPENCODE_MODEL : opts.expectedModel
 export const REVIEW_TOOLS = 'Read,Grep,Glob'
 /**
  * research mode: read-only tools + `Agent`. `--tools` bounds EVERY subagent's tool pool too (built-in
@@ -1404,7 +1405,11 @@ export async function runDispatch(options, deps = {}) {
     if (!quiet) writeLine(stderr, text)
     log?.write(`${text}\n`)
   }
-  writeLine(stderr, `[dispatch-worker] start tier=${opts.tier} mode=${opts.mode} model=${startModel(opts)} mem_cap=${memCapToken(memCap)} log=${log?.path ?? '-'}${quiet ? '' : ' (stream)'}`)
+  writeLine(
+    stderr,
+    `[dispatch-worker] start tier=${opts.tier} mode=${opts.mode} model=${startModel(opts)} ` +
+      `mem_cap=${memCapToken(memCap)} log=${log?.path ?? '-'}${quiet ? '' : ' (stream)'}`,
+  )
 
   let opencodeTail = ''
   const captureOpencode = (chunk) => {
