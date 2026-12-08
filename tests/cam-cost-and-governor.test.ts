@@ -192,17 +192,23 @@ describe('CAM mission concurrency source', () => {
     assert.ok(run.result.maxConcurrent >= 2 && run.peak >= 2, `peak=${run.peak}`)
   })
 
-  it('an injected governor is read live (deterministic): limit 4 => one mission at a time', async () => {
-    const run = await runScheduler(
-      { repoDir: '.', runBudgetUsd: 8, poolCap: 4, governor: { snapshot: () => ({ limit: 4 }) } },
-      async () => {
-        await tick()
-        return covered(0.01)
-      },
-    )
-    const planned = run.events.find(e => e.kind === 'swarm.code_auditor.missions_planned')?.detail
-    assert.equal(planned?.workerCap, missionWorkerCap(4))
-    assert.equal(run.result.maxConcurrent, 1)
-    assert.equal(run.peak, 1)
-  })
+  for (const [limit, cap] of [
+    [4, 2],
+    [0, 1],
+  ] as const) {
+    it(`an injected governor is read live (deterministic): limit ${limit} => ${cap} mission(s) at a time`, async () => {
+      const run = await runScheduler(
+        { repoDir: '.', runBudgetUsd: 8, poolCap: 4, governor: { snapshot: () => ({ limit }) } },
+        async () => {
+          await tick(5)
+          return covered(0.01)
+        },
+      )
+      const planned = run.events.find(e => e.kind === 'swarm.code_auditor.missions_planned')?.detail
+      assert.equal(missionWorkerCap(limit), cap)
+      assert.equal(planned?.workerCap, cap)
+      assert.equal(run.result.maxConcurrent, cap)
+      assert.equal(run.peak, cap)
+    })
+  }
 })
