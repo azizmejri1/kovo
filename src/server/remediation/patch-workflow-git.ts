@@ -35,7 +35,7 @@ import {
   type ScopedRepoReadPolicy,
 } from '../core/fs/scoped-path.ts'
 import { parseUnifiedDiff } from '../unified-diff.ts'
-import { isSensitiveRepoEntry, isSensitiveRepoRelativePath } from '../verify/inline/exec-verify.ts'
+import { isSensitiveRepoEntry, isSensitiveRepoRelativePath } from '../safety-primitives.ts'
 import {
   entryHasToken,
   sha256Hex,

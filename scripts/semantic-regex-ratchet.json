@@ -105,9 +105,9 @@
     "verify/inline/live-tenancy-verifier.ts": {"NO-SEMANTIC-WORDLIST-MATCHER": 1},
     "verify/inline/role-premise-projection.ts": {"NO-SEMANTIC-REGEX": 7, "NO-SEMANTIC-WORDLIST-MATCHER": 2},
     "verify/inline/verify-auto-choreograph.ts": {"NO-SEMANTIC-REGEX": 4, "NO-SEMANTIC-WORDLIST-MATCHER": 1},
+    "verify/replay/composite-grant-helpers.ts": {"NO-SEMANTIC-REGEX": 5, "NO-SEMANTIC-WORDLIST-MATCHER": 3},
     "verify/replay/kernel-input-snapshot.ts": {"NO-SEMANTIC-REGEX": 1},
     "verify/rpc/verify-rpc.ts": {"NO-SEMANTIC-REGEX": 1},
-    "verify/script/agent-script-proof.ts": {"NO-SEMANTIC-REGEX": 5, "NO-SEMANTIC-WORDLIST-MATCHER": 3},
     "verify/script/plain-reproducer-shim.ts": {"NO-SEMANTIC-REGEX": 1},
     "verify/script/trace-proof-unique-fresh.ts": {"NO-SEMANTIC-REGEX": 2}
   }

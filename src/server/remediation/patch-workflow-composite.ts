@@ -13,7 +13,7 @@ import type {
 } from '../composite-receipt.ts'
 import { redact } from '../redact.ts'
 import { withConfinedPolicyJudgeRepoLoader } from '../verify/policy-loader.ts'
-import { buildCompositeVerifyOptionsFromGrant } from '../verify/script/agent-script-proof.ts'
+import { buildCompositeVerifyOptionsFromGrant } from '../verify/replay/composite-grant-helpers.ts'
 import {
   buildReplayedCompositeReceipt,
   createRetestTranscript,

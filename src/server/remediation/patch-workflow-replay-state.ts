@@ -10,7 +10,7 @@ import type { CompositeProofReceipt, HostTranscriptEntry } from '../composite-re
 import type { HostExchangeFact } from '../host-fact-log.ts'
 import type { ImpactStep } from '../proof-receipt.ts'
 import type { BrokerExchange } from '../storage/store-session.ts'
-import { buildCompositeVerifyOptionsFromGrant } from '../verify/script/agent-script-proof.ts'
+import { buildCompositeVerifyOptionsFromGrant } from '../verify/replay/composite-grant-helpers.ts'
 import {
   extractResponseSlotTokens,
   findReplaySpecStepBody,

@@ -18,7 +18,7 @@ import {
   type TelemetryCallback,
   type UsageCallback,
 } from '../runtime/llm/provider.ts'
-import { personaForHopActor } from '../verify/script/agent-script-proof.ts'
+import { personaForHopActor } from '../core/dedup/root-violation-edge.ts'
 import {
   findReplaySpecStepBody,
   normalizeReplayHttpMethod,

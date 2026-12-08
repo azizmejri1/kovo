@@ -16,7 +16,7 @@ import type {
 import type { HostExchangeFact } from '../host-fact-log.ts'
 import type { ImpactStep } from '../proof-receipt.ts'
 import type { BrokerExchange } from '../storage/store-session.ts'
-import { personaForHopActor } from '../verify/script/agent-script-proof.ts'
+import { personaForHopActor } from '../core/dedup/root-violation-edge.ts'
 import {
   findReplaySpecStepBody,
   inferEmittedCapabilitiesForHop,

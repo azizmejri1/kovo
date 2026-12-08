@@ -36,7 +36,7 @@ import type { WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 import type { Assignment, Run, Store } from '../../store.ts'
 import { recordWireExchange } from '../../verify/exchange-recorder.ts'
 import { createFindingSink, type FindingSink } from '../../verify/finding-sink.ts'
-import { createTenantCustodyLease } from '../../verify/inline/tenant-custody-lease.ts'
+import { createTenantCustodyLease } from '../../boundary/custody/tenant-custody-lease.ts'
 
 /** Composition-root inputs: app-lifetime collaborators + per-run policy hooks (defaults resolved by `composeRun`). */
 export interface RunComposeDeps {

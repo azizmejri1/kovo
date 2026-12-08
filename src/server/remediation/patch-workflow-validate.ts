@@ -13,7 +13,7 @@ import { extname, join } from 'node:path'
 import { applyUnifiedDiffToDirectory } from '../lab-runner.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import { parseUnifiedDiff } from '../unified-diff.ts'
-import { isSensitiveRepoRelativePath } from '../verify/inline/exec-verify.ts'
+import { isSensitiveRepoRelativePath } from '../safety-primitives.ts'
 import {
   copyRepoTreeWithoutSymlinks,
   isFixAfterInChangedHunks,

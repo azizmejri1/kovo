@@ -4,7 +4,7 @@
  * (`patch-workflow-*.ts`: types, git, persist, context, replay-state, generate, review, gate6, hop-targets,
  * validate, composite, composite-hops); this module re-exports their public API
  * unchanged and binds the stages' `PatchWorkflowHostPort` below. Confirmation-kernel primitives arrive through
- * the verify layer (`verify/inline/exec-verify-patch-retest-kernel.ts`): remediation only type-imports the kernel.
+ * the verify layer (`verify/replay/patch-retest-kernel.ts`): remediation only type-imports the kernel.
  */
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -13,8 +13,8 @@ import type { HostTranscriptEntry } from '../composite-receipt.ts'
 import type { ImpactStep } from '../proof-receipt.ts'
 import type { BrokerExchange } from '../storage/store-session.ts'
 import { parseUnifiedDiff } from '../unified-diff.ts'
-import { isSensitiveRepoEntry } from '../verify/inline/exec-verify.ts'
-import { patchRetestKernel } from '../verify/inline/exec-verify-patch-retest-kernel.ts'
+import { isSensitiveRepoEntry } from '../safety-primitives.ts'
+import { patchRetestKernel } from '../verify/replay/patch-retest-kernel.ts'
 import {
   buildSafeBaselineCandidate, inferSpecRouteHint, routePathOnly, synthesizeFromDeclarativeSpec, synthesizeFromRecipe,
 } from './patch-workflow-baseline.ts'
