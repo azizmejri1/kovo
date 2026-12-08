@@ -1898,13 +1898,24 @@ await Promise.all(Array.from({ length: orderedRunFiles.length > 0 ? effectiveJob
 
 // Contention-flake isolated retry: the pool has drained, so each candidate re-runs with zero
 // concurrent neighbours. Pass -> FLAKY_PASS (+ flake-ledger row); fail again -> hard FAIL.
-const flakeMod = await import(pathToFileURL(resolve(repoRoot, 'scripts/run-fast-tests.mjs')).href)
-const flakeRetryEnabled = !flakeMod.flakeRetryDisabled({ env: process.env })
-const flakeRetry = await flakeMod.runIsolatedFlakeRetries(results, {
-  concurrency: effectiveJobs,
-  enabled: flakeRetryEnabled,
-  rerun: file => runOne(file),
-})
+// The helper is optional (like the batch reporter): a checkout without scripts/run-fast-tests.mjs
+// never retries, so every failure stays a hard FAIL and a visible WARN names the missing helper.
+const FLAKE_HELPER_PATH = resolve(repoRoot, 'scripts/run-fast-tests.mjs')
+const flakeMod = existsSync(FLAKE_HELPER_PATH) ? await import(pathToFileURL(FLAKE_HELPER_PATH).href) : null
+const flakeRetryEnabled = flakeMod ? !flakeMod.flakeRetryDisabled({ env: process.env }) : false
+const flakeRetry = flakeMod
+  ? await flakeMod.runIsolatedFlakeRetries(results, {
+      concurrency: effectiveJobs,
+      enabled: flakeRetryEnabled,
+      rerun: file => runOne(file),
+    })
+  : {
+      concurrency: effectiveJobs,
+      skipped: results.some(r => r.ok === false) ? 'helper_missing' : null,
+      candidates: 0,
+      flaky: [],
+      failedAgain: [],
+    }
 for (const f of flakeRetry.flaky) {
   results[results.indexOf(f.first)] = { ...f.retry, mode: 'isolated-retry', flakyPass: true, firstRunReason: f.reason }
 }
@@ -1915,7 +1926,11 @@ const flakeLedger = flakeRetry.flaky.length > 0
       { path: flakeMod.flakeLedgerPath(process.env) },
     )
   : null
-const flakeRetryLines = flakeMod.formatFlakeRetrySummary(flakeRetry, flakeLedger)
+const flakeRetryLines = flakeMod
+  ? flakeMod.formatFlakeRetrySummary(flakeRetry, flakeLedger)
+  : flakeRetry.skipped === 'helper_missing'
+    ? [`WARN: flake retry unavailable (${relative(repoRoot, FLAKE_HELPER_PATH)} missing); failures stay hard FAIL`]
+    : []
 // --json keeps stdout machine-readable; the FLAKY_PASS lines still reach the CI log on stderr.
 if (jsonOut && flakeRetryLines.length > 0) console.error(flakeRetryLines.join('\n'))
 

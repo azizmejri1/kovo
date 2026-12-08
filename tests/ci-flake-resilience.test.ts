@@ -16,6 +16,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -229,12 +230,22 @@ describe('run-fast-tests.sh: isolated retry end to end', () => {
     t: { after: (fn: () => void) => void },
     fixture: string,
     extraArgs: string[] = [],
+    { withoutHelper = false }: { withoutHelper?: boolean } = {},
   ) {
     const dir = tempDir(t, 'kovo-flake-e2e-')
     const root = join(dir, 'shadow-root')
     const testsDir = join(root, 'tests')
     mkdirSync(testsDir, { recursive: true })
-    symlinkSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), 'dir')
+    if (withoutHelper) {
+      // Synthetic checkout without scripts/run-fast-tests.mjs (fixture repos copy only the .sh).
+      mkdirSync(join(root, 'scripts'))
+      for (const name of readdirSync(join(REPO_ROOT, 'scripts'))) {
+        if (name !== 'run-fast-tests.mjs')
+          symlinkSync(join(REPO_ROOT, 'scripts', name), join(root, 'scripts', name))
+      }
+    } else {
+      symlinkSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), 'dir')
+    }
     symlinkSync(join(REPO_ROOT, 'node_modules'), join(root, 'node_modules'), 'dir')
     writeFileSync(
       join(testsDir, 'subject.test.ts'),
@@ -274,6 +285,7 @@ describe('run-fast-tests.sh: isolated retry end to end', () => {
       ok: boolean
       failedFiles: Array<{ file: string }>
       flakeRetry: {
+        enabled: boolean
         flakyPass: Array<{ file: string }>
         failedAgain: string[]
         skipped: string | null
@@ -350,6 +362,19 @@ describe('run-fast-tests.sh: isolated retry end to end', () => {
       ['tests/subject.test.ts'],
     )
     assert.equal(r.parsed.flakeRetry.skipped, 'disabled')
+    assert.deepEqual(r.ledger, [])
+  })
+
+  test('checkout without scripts/run-fast-tests.mjs: no retry, failure stays hard FAIL with a visible WARN', t => {
+    const r = runner(t, FLAKY_ONCE, [], { withoutHelper: true })
+    assert.equal(r.status, 1)
+    assert.deepEqual(
+      r.parsed.failedFiles.map(f => f.file),
+      ['tests/subject.test.ts'],
+    )
+    assert.equal(r.parsed.flakeRetry.enabled, false)
+    assert.equal(r.parsed.flakeRetry.skipped, 'helper_missing')
+    assert.match(r.stderr, /WARN: flake retry unavailable \(scripts\/run-fast-tests\.mjs missing\)/)
     assert.deepEqual(r.ledger, [])
   })
 })
