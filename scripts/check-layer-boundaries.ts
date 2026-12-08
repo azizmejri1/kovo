@@ -24,6 +24,9 @@
  *                              `forbiddenEdges`), and (b) an SCC that is not a subset of a baselined SCC
  *                              (a layer newly pulled into a cycle) fails. A single all-layer baseline
  *                              SCC therefore no longer blesses arbitrary new back edges;
+ *   8. experiments fence    — `src/server/experiments/**` is a quarantine zone outside the layer DAG: its files
+ *                              need no layer (their outbound rules live in `scripts/check-experiments.ts`), and
+ *                              ANY import into it from a file outside it fails (never baselineable);
  *   7. new-file size cap     — newly authored (non-ledger-moved) files under layered `src/server/<layer>/`
  *                              dirs must stay <= `fileCaps.default` lines (except `fileCaps.data` globs).
  *
@@ -92,6 +95,8 @@ const SCAN_ROOTS = ['src', 'worker'] as const
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.output', '.vinxi'])
 const FLAT_SERVER_RE = /^src\/server\/[^/]+\.(?:ts|tsx|mts|cts)$/
 const LAYERED_SERVER_RE = /^src\/server\/([^/]+)\//
+const EXPERIMENTS_PREFIX = 'src/server/experiments/'
+const isExperimentFile = (f: string): boolean => f.startsWith(EXPERIMENTS_PREFIX)
 
 function isGlobPattern(s: string): boolean {
   return /[*?{]/.test(s)
@@ -176,6 +181,7 @@ export type ViolationKind =
   | 'layer-cycle-edge'
   | 'file-cap'
   | 'schema'
+  | 'experiments-fence'
 
 export interface Violation {
   readonly kind: ViolationKind
@@ -394,6 +400,10 @@ function scanEdges(
       if (shim && shim.targets.includes(edge.resolved)) continue // D3=A forwarding edge of a recorded shim
       for (const to of followShims(edge.resolved, shims)) {
         if (to === from) continue
+        if (isExperimentFile(to)) {
+          violations.push({ kind: 'experiments-fence', file: from, line: edge.line, detail: `1-way fence: import of quarantined '${to}' is forbidden outside src/server/experiments/**` })
+          continue
+        }
         let toLayer: string
         if (fileSet.has(to)) toLayer = ctx.resolver.layerOf(to) ?? '(unassigned)'
         else if (/^(?:src|worker)\//.test(to)) toLayer = ctx.resolver.layerOf(to) ?? '(unscanned)'
@@ -471,7 +481,8 @@ export function checkLayerBoundaries(options: CheckLayerBoundariesOptions = {}):
   const violations: Violation[] = []
   const warnings: string[] = []
 
-  const files = collectSourceFiles(rootDir)
+  // 8. Experiments are a quarantine zone outside the DAG (scripts/check-experiments.ts owns their outbound rules).
+  const files = collectSourceFiles(rootDir).filter(f => !isExperimentFile(f))
   const texts = new Map(files.map(f => [f, readFileSync(join(rootDir, f), 'utf8')] as const))
   const shims = detectShims(files, texts, ledger, ctx.config)
 
