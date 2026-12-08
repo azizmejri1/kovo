@@ -46,7 +46,11 @@ test('fills replay-attested tenant + role into unattributed attacker/owner perso
   assert.equal(out.get('p_owner')!.tenantRef, 'tenant-a')
   assert.equal(out.get('p_owner')!.privilege, 'owner')
   assert.equal(out.get('p_member')!.tenantRef, 'tenant-a')
-  assert.equal(out.get('p_member')!.privilege, 'member', 'non-enum roleLabel falls back to the replay role')
+  assert.equal(
+    out.get('p_member')!.privilege,
+    'member',
+    'non-enum roleLabel falls back to the replay role',
+  )
   assert.equal(out.get('p_other')!.tenantRef, null, 'personas outside the anomaly stay untouched')
   assert.equal(base.get('p_owner')!.tenantRef, null, 'input map is never mutated')
   assert.equal(base.get('p_member')!.privilege, null)
