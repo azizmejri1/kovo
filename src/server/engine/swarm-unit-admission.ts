@@ -1,13 +1,13 @@
 /**
- * C29 4-lane fair-share admission for the swarm coordinator's hunter pump (`swarm-coordinator.ts`).
+ * C32 2-lane fair-share admission for the swarm coordinator's hunter pump (`swarm-coordinator.ts`).
  *
- * Every free hunter slot runs ONE weighted deficit round-robin pick (`selectNextLaneUnit`) across the `hyp` / `bp` /
- * `autorize` / `sweep` lanes: planned units ride their module's lane, the streamed Code Auditor `bp/*` queue offers its
- * signal-density best unit to the `bp` lane, and auto-spawned `pending` workers (sibling sweeps / `spawn_worker`) head
- * the `sweep` lane. `hyp/*` units of EVERY structural priority tier get the lane's guaranteed share (highest SPT first;
- * no SPT floor lockout), and an empty lane's share is stolen by the others. Once the soft wind-down latches, planned
+ * Every free hunter slot runs ONE weighted deficit round-robin pick (`selectNextLaneUnit`) across the `leads` /
+ * `surface` lanes: planned units ride their module / track lane, the streamed Code Auditor `bp/*` queue offers its
+ * signal-density best unit to the `leads` lane, and auto-spawned `pending` workers (sibling sweeps / `spawn_worker`)
+ * head the `surface` lane. An empty lane's share is stolen by the other. Once the soft wind-down latches, planned
  * admission narrows to Tier-0 units (`autorize/*` dossiers, `hyp/*` sink hypotheses) and re-queued `bp/*` blueprints.
- * Every admission is reported (`SWARM_LANE_ADMITTED_EVENT`); skipped low-tier units are counted, never dropped silently.
+ * Every admission is reported (`SWARM_LANE_ADMITTED_EVENT` + its per-lane counter); skipped low-tier units are counted,
+ * never dropped silently.
  */
 import { isAutorizeUnitModule } from './autorize-handoff.ts'
 import {
@@ -46,6 +46,9 @@ export const windDownSkipDetail = (skipped: readonly SwarmWorkUnit[]) => ({
 
 /** Structured event: one hunter slot admitted from a fair-share lane (`selectNextLaneUnit`). */
 export const SWARM_LANE_ADMITTED_EVENT = 'swarm.scheduler.lane_admitted'
+/** Per-lane admission counter (`swarm.scheduler.lane_admitted.leads` / `.surface`), emitted beside the event. */
+export const swarmLaneAdmittedCounter = (lane: SwarmLane) =>
+  `${SWARM_LANE_ADMITTED_EVENT}.${lane}` as const
 
 /** Per-coordinator admission state (instance-scoped on `SwarmCoordinator`, never module-level). */
 export interface SwarmAdmissionState {
@@ -117,6 +120,7 @@ function admitted(
   stolenFrom: readonly SwarmLane[],
   unit: SwarmWorkUnit | null,
 ): void {
+  ctx.onEvent(swarmLaneAdmittedCounter(lane), { lane })
   ctx.onEvent(SWARM_LANE_ADMITTED_EVENT, {
     lane,
     stolenFrom: [...stolenFrom],

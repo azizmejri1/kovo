@@ -35,11 +35,9 @@ import {
 import { ArmedExchangeIndex } from './armed-exchange-index.ts'
 import { asyncPreSwarmOf, settleAsyncPreSwarm } from './async-pre-swarm-handoff.ts'
 import { autorizeLiveWireAnomalies, capturedTrpcProtocolFrames } from './autorize-handoff.ts'
-import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type { CapabilityNodeRecord, CrownJewelAsset, SecurityInvariantKind } from './engine-types.ts'
-import { EvidenceBus } from './evidence-bus.ts'
 import { assistantOutputOf, isTextOnlySettle, markTextOnlySettle } from './live-transcript-writer.ts'
 import { NegativeKnowledgeCache } from './negative-knowledge.ts'
 import {
@@ -63,7 +61,7 @@ import {
   summarizeAuthXRay,
 } from './option7-session-context.ts'
 import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
-import { ProxyGrid, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
+import { isAuthInfraRoute, ProxyGrid, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 import { routeModuleOf, SwarmBlackboard, type SwarmConfirmedFinding } from './swarm-blackboard.ts'
@@ -192,7 +190,6 @@ export const runOption7V9Engine = (deps: Option7EngineDeps): Promise<Option7RunR
 class SwarmEngineSession implements Option7ToolContext {
   readonly deps: Option7EngineDeps
   readonly now: () => number
-  readonly bus: EvidenceBus
   readonly grid: ProxyGrid
   readonly factLog: HostFactLog
   readonly ledger = new ResourceIsolationLedger()
@@ -211,7 +208,6 @@ class SwarmEngineSession implements Option7ToolContext {
     forksCreated: 0,
     prefixCachePreservedCount: 0,
     negativeCacheHits: 0,
-    capabilityUnlocks: 0,
     raceBurstsExecuted: 0,
     autoCompiledDrafts: 0,
     policyDenials: 0,
@@ -257,7 +253,6 @@ class SwarmEngineSession implements Option7ToolContext {
       code_graph: source && Boolean(oracle?.codeGraph),
       sandbox_repl: Boolean(deps.sandboxReplPool),
     })
-    this.bus = new EvidenceBus({ runId: deps.runId })
     this.grid = new ProxyGrid({ runId: deps.runId })
     this.circuit = runProviderCircuit(deps.runId, { now: this.now }) // the run-shared circuit the live turn driver records into
     if (typeof deps.turnDriver !== 'function') {
@@ -525,7 +520,6 @@ class SwarmEngineSession implements Option7ToolContext {
         forksCreated: swarm.siblingSweepsSpawned,
         prefixCachePreservedCount: this.counts.prefixCachePreservedCount,
         negativeCacheHits: this.counts.negativeCacheHits,
-        capabilityUnlocks: this.counts.capabilityUnlocks,
         raceBurstsExecuted: this.counts.raceBurstsExecuted,
         autoCompiledDrafts: this.counts.autoCompiledDrafts,
         confirmedFindings: [...this.confirmed],
@@ -533,7 +527,6 @@ class SwarmEngineSession implements Option7ToolContext {
         toolCounts: { ...this.toolCounts },
         authXRaySummary: summarizeAuthXRay(this.authXRayState),
         circuitBreakerSnapshot: this.circuit.getSnapshot(),
-        busStats: this.bus.getStats(),
         turnsExecuted: swarm.turnsUsed,
         notes: [...this.notes],
         ...(matrixSweep ? { matrixSweep } : {}),
@@ -547,7 +540,7 @@ class SwarmEngineSession implements Option7ToolContext {
   }
 
   /**
-   * One kernel-confirmed pre-swarm outcome (already persisted by `RunSession`) onto the engine ledgers + evidence bus;
+   * One kernel-confirmed pre-swarm outcome (already persisted by `RunSession`) onto the engine ledgers;
    * returns the blackboard finding whose Sibling-Sweep fan-out the swarm launches.
    */
   private ingestPreSwarmConfirmed(
@@ -568,10 +561,6 @@ class SwarmEngineSession implements Option7ToolContext {
         draftId: `matrix_${outcome.oracleId}`, summary: outcome.title,
         terminal: { origin: outcome.origin, method: outcome.method, path: outcome.path, impactTier: 'matrix_kernel_confirmed' },
         verifierReason: outcome.reason,
-      })
-      this.bus.publish({
-        kind: 'invariant_falsified', assetId: 'asset_matrix_sweep', invariantKind, principalId: 'host_verified',
-        findingId, draftId: `matrix_${outcome.oracleId}`, summary: outcome.reason,
       })
     }
     return {
@@ -764,28 +753,6 @@ class SwarmEngineSession implements Option7ToolContext {
       minted.push(capabilityId)
     }
     return minted
-  }
-
-  publishUnlocks(
-    asset: CrownJewelAsset,
-    capabilityId: string,
-    principalId: string | undefined,
-    unlocks: readonly CapabilityUnlockEvent[],
-  ): void {
-    for (const u of unlocks) {
-      this.counts.capabilityUnlocks += 1
-      this.bus.publish({
-        kind: 'access_unlocked',
-        assetId: asset.assetId,
-        capabilityId,
-        principalId: principalId ?? u.principalId ?? 'anon',
-        origin: u.origin,
-        method: u.method,
-        pathTemplate: u.pathTemplate,
-        fromStatus: u.previousStatus,
-        toStatus: u.unlockedStatus,
-      })
-    }
   }
 }
 

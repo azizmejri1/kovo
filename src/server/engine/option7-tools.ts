@@ -28,7 +28,6 @@ import {
   renderPolicyDenial,
   type V9PolicyTarget,
 } from './broker-policy.ts'
-import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import type { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import { decodeRecordedResponseJson } from './exchange-custody-helpers.ts'
 import {
@@ -44,7 +43,6 @@ import type {
   CrownJewelAsset,
   DerivedCryptoBindingRecord,
 } from './engine-types.ts'
-import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type {
   EngineHttpResponse,
@@ -65,7 +63,7 @@ import {
   summarizeText,
   type GridCapabilityTransport,
 } from './option7-helpers.ts'
-import { isAnonPrincipal } from './option7-reject-feedback.ts'
+import { isAnonReplayPersona } from '../core/auth/replay-sentinel-header.ts'
 import { buildPersonaSecretNeedles } from '../boundary/custody/vault.ts'
 import { capturedForkSources, resolveCapturedFork, swapEntityIdOf } from './captured-fork-source.ts'
 import {
@@ -94,6 +92,7 @@ import {
 import { renderWritePersonaRetryHint } from './prompt-views.ts'
 import {
   assertPrincipalAllowed,
+  isAuthInfraRoute,
   isDeniedObservation,
   isSucceedingObservation,
   PrincipalScopeDeniedError,
@@ -125,7 +124,6 @@ export interface Option7ToolCounts {
   forksCreated: number
   prefixCachePreservedCount: number
   negativeCacheHits: number
-  capabilityUnlocks: number
   raceBurstsExecuted: number
   autoCompiledDrafts: number
   policyDenials: number
@@ -136,7 +134,6 @@ export interface Option7ToolCounts {
 export interface Option7ToolContext {
   readonly deps: Option7EngineDeps
   readonly now: () => number
-  readonly bus: EvidenceBus
   readonly grid: ProxyGrid
   readonly factLog: HostFactLog
   readonly ledger: ResourceIsolationLedger
@@ -188,12 +185,6 @@ export interface Option7ToolContext {
     principalId: string,
     exchangeId: string,
   ): string[]
-  publishUnlocks(
-    asset: CrownJewelAsset,
-    capabilityId: string,
-    principalId: string | undefined,
-    unlocks: readonly CapabilityUnlockEvent[],
-  ): void
 }
 
 const HTTP_METHODS: ReadonlySet<string> = new Set([
@@ -613,7 +604,7 @@ async function executeHttpSend(ctx: Option7ToolContext, asset: CrownJewelAsset, 
       rawRequestBody: sub.body ?? null,
       responseHeaders: response.headers ?? {},
       rawResponseBody: response.bodyText ?? null,
-      actor: isAnonPrincipal(principalId.toLowerCase()) ? null : principalId,
+      actor: isAnonReplayPersona(principalId) ? null : principalId,
       sessionRole: effectiveArm ?? 'probe',
       durationMs: response.durationMs,
       ...liveExchangeWallClock({ sentAtMs, durationMs: response.durationMs }),
@@ -665,16 +656,6 @@ async function executeHttpSend(ctx: Option7ToolContext, asset: CrownJewelAsset, 
     ctx.vault,
     ctx.capabilityNodes,
   )
-  for (const capId of minted)
-    ctx.bus.publish({
-      kind: 'capability_minted',
-      assetId: asset.assetId,
-      principalId,
-      sourceExchangeId: exchangeId,
-      origin,
-      pathTemplate,
-      capabilityId: capId,
-    })
   const asyncNextStepHint = buildAsyncNextStepHint(response.status, rawCap?.body ?? response.bodyText)
   const retryHint = renderWritePersonaRetryHint({
     method,

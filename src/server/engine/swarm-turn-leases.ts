@@ -15,8 +15,8 @@ import {
   SWARM_HUNTER_WIND_DOWN_RUN_FRACTION,
   SWARM_WORK_CLASS_LEASES,
 } from '../core/budgets/run-safety-budgets-swarm.ts'
-import { SWARM_PROTOCOL_UNIT_PREFIX } from './swarm-blackboard.ts'
-import { swarmLaneOf } from './swarm-lane-scheduler.ts'
+import { isHypothesisUnitModule, SWARM_PROTOCOL_UNIT_PREFIX } from './swarm-blackboard.ts'
+import { SWARM_LANE_UNIT_PREFIXES } from './swarm-lane-scheduler.ts'
 
 export type SwarmWorkClass =
   | 'hypHighSpt'
@@ -44,17 +44,17 @@ export interface WorkClassLease {
   readonly maxConsecutiveNonConfirmingVerify: number
 }
 
-/** Work class of a unit: worker role first, then lane (crawled-space `hyp/*` at the high-priority SPT floor split). */
+/** Work class of a unit: worker role first, then module kind (crawled-space `hyp/*` at the high-priority SPT split). */
 export function swarmWorkClassOf(unit: LeaseUnit): SwarmWorkClass {
   if (unit.role === 'scout') return 'scout'
   if (unit.role === 'sibling_sweep') return 'siblingSweep'
   const module = unit.module ?? ''
-  const lane = swarmLaneOf(module)
-  if (lane === 'hyp') {
+  if (isHypothesisUnitModule(module)) {
     const spt = unit.structuralPriorityTier ?? 0
     return spt >= SWARM_FAIR_SCHEDULING_BUDGETS.highPriorityHypMinSpt ? 'hypHighSpt' : 'hyp'
   }
-  if (lane !== 'sweep') return lane
+  if (module.startsWith(SWARM_LANE_UNIT_PREFIXES.blueprint)) return 'bp'
+  if (module.startsWith(SWARM_LANE_UNIT_PREFIXES.autorize)) return 'autorize'
   return module.startsWith(SWARM_PROTOCOL_UNIT_PREFIX) ? 'proto' : 'rest'
 }
 

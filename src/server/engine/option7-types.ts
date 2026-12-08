@@ -25,7 +25,6 @@ import type {
   SecurityInvariant,
   SecurityInvariantKind,
 } from './engine-types.ts'
-import type { EvidenceBusStats } from './evidence-bus.ts'
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
 import type { NegativeKnowledgeCache } from './negative-knowledge.ts'
 import type { Option7OracleHandlers } from './oracle-tool-handlers.ts'
@@ -284,7 +283,6 @@ export interface Option7RunResult {
   readonly forksCreated: number
   readonly prefixCachePreservedCount: number
   readonly negativeCacheHits: number
-  readonly capabilityUnlocks: number
   readonly raceBurstsExecuted: number
   readonly autoCompiledDrafts: number
   readonly confirmedFindings: readonly Option7ConfirmedFinding[]
@@ -301,7 +299,6 @@ export interface Option7RunResult {
     readonly error?: string
   } | null
   readonly circuitBreakerSnapshot: ProviderCircuitRouterSnapshot
-  readonly busStats: EvidenceBusStats
   readonly turnsExecuted: number
   readonly notes: readonly string[]
   readonly matrixSweep?: MatrixSweepResult

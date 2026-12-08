@@ -123,7 +123,6 @@ import type { WorldSetupTransport } from './engine-types.ts'
 import type { CapturedWireVaultPort } from '../core/ports/run-graph.ts'
 import { resolveSwarmContextBudget } from './swarm-worker.ts'
 import { createSessionLeadTap, factLogExchangeResolver, settleVerifyFindingRejection } from './verify-reject-leads.ts'
-import { createWeakPermPivot } from './rbac-weak-perm-pivot.ts'
 import {
   resolveVerifyCustodyLeaseKeys, tenantCustodyKeysForActors, verifyCustodyTerminalOf, withTenantCustodyLease,
   type TenantCustodyActor, type TenantCustodyLease, type VerifyCustodyLeasePlan, type VerifyCustodyOracleClass,
@@ -454,23 +453,9 @@ export function buildV9LiveSeam(session: LiveSeamSession, handoff: LiveSeamHando
   const scriptProofEndpoints = createScriptProofEndpointTracker()
   const verifyFindingTransport = createVerifyFindingTransport(v9Transport)
   const lookupFactExchange = factLogExchangeResolver(factLog) // REPL-cited ids live only in the fact log
-  // W7-P1: a repeat RBAC attempt on a weak-perm-only operation is refused pre-kernel with a pivot hint (first attempt always runs).
-  const weakPermPivot = createWeakPermPivot({
-    resolveExchange: id => recordedExchanges.find(ex => ex.exchangeId === id) ?? lookupFactExchange(id),
-    policyIndex: () => session.staticSurface?.policyOperationIndex,
-    onEvicted: memoSize => onEvent('v9.rbac.weak_perm_pivot_evicted', 'Weak-perm pivot memo evicted its oldest entry.', { memoSize }),
-  })
   const verifyFinding = async (args: VerifyFindingArgs): Promise<VerifyFindingOutcome & ConfirmedEndpointHint> => {
     const citedIds = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
-    const gated = weakPermPivot.preGate(args, citedIds)
-    if (gated) {
-      onEvent('v9.option7.verify_result', 'verify_finding rejected', {
-        verified: false, outcome: 'rejected', mode: gated.mode, failedStage: gated.failureCode, rejectedBy: gated.rejectedBy,
-        reason: gated.failureCode, oracleId: args.oracle ?? null,
-      })
-      return gated
-    }
-    let out = scriptProofEndpoints.attach(await custodyGate(args, citedIds, () => executeVerifyFinding(args, {
+    const out = scriptProofEndpoints.attach(await custodyGate(args, citedIds, () => executeVerifyFinding(args, {
       factLog, personas: grant.personas ?? new Map(), runId: run.id, repoRoot: v9RepoDir,
       entityFactory: entityFactory.port, personaLedger, observedTenantHeaders: observedTenantHeaders(),
       allowedOrigins: [...approvedOrigins],
@@ -525,8 +510,6 @@ export function buildV9LiveSeam(session: LiveSeamSession, handoff: LiveSeamHando
             ...(settled?.premiseBasis ? { premiseBasis: settled.premiseBasis } : {}),
           }),
     })
-    const pivotHint = out.verified ? null : weakPermPivot.observe(args, citedIds, settled, out.probeExchangeId)
-    if (pivotHint && !out.verified) out = { ...out, nextHint: pivotHint } // W7-P1: replace the generic premise hint
     return out
   }
 

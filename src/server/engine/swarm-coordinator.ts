@@ -177,7 +177,8 @@ export class SwarmCoordinator {
     this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
     this.pacer = new SwarmBurnRatePacer(this.poolMax)
     // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0;
-    // Tier-0 `hyp/*` units come straight from the session's route-bound sink hypotheses and Tier-1 `proto/*` units
+    // Tier-0 `hyp/*` units come from the session's 0-hop route-bound sinks (>0-hop sinks go ONLY to the Code Auditor
+    // CAM, which mints `bp/*` blueprints for them) and Tier-1 `proto/*` units
     // from the protocol surface (never on a `--seed-surface-only` ablation run, which scopes the swarm to the seeded
     // lead); observed all-404 modules rank last.
     const seedOnly = armedRunSeedSurface(opts.runId)?.only === true
@@ -190,7 +191,7 @@ export class SwarmCoordinator {
             leadUnits: planAutorizeWorkUnits(opts.origins, opts.autorizeDossiers ?? [], {
               onCoalesced: group => this.event(AUTORIZE_UNIT_COALESCE_GROUPS, { ...group }),
             }),
-            hypotheses: opts.knowledge.surface.sinkHypotheses,
+            hypotheses: opts.knowledge.surface.sinkHypotheses.filter(h => h.hops === 0),
             protocols: swarmProtocolClusters(opts.knowledge, opts.routes),
           }),
     })
