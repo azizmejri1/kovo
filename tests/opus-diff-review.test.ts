@@ -286,24 +286,28 @@ describe('opus-diff-review shared review queue', () => {
 })
 
 describe('opus-diff-review prompt budget', () => {
-  test('reviewer runs turn-capped with the raised default timeout', () => {
-    assert.equal(odr.DEFAULT_TIMEOUT_SEC, 120)
-    assert.equal(odr.parseArgs(['--base', 'x']).timeoutSec, 120)
+  test('reviewer runs with no turn cap under a per-shard stall watchdog + runaway ceiling', () => {
+    assert.equal(odr.DEFAULT_TIMEOUT_SEC, 1800)
+    assert.equal(odr.DEFAULT_STALL_SEC, 300)
+    assert.deepEqual(odr.parseArgs(['--base', 'x']), { ...odr.parseArgs(['--base', 'x']), timeoutSec: 1800, stallSec: 300 })
+    assert.equal(odr.parseArgs(['--base', 'x', '--stall-sec', '7']).stallSec, 7)
+    assert.throws(() => odr.parseArgs(['--base', 'x', '--stall-sec', '0']), /--stall-sec must be a positive number/)
     const args: string[] = odr.claudeReviewArgs()
-    assert.equal(args[args.indexOf('--max-turns') + 1], String(odr.REVIEWER_MAX_TURNS))
-    assert.equal(odr.REVIEWER_MAX_TURNS, 4)
-    assert.ok(args.includes('-p') && args.includes('--safe-mode'))
+    assert.equal(args.includes('--max-turns'), false)
+    assert.equal(odr.REVIEWER_MAX_TURNS, undefined)
+    assert.equal(args[args.indexOf('--output-format') + 1], 'stream-json')
+    assert.ok(args.includes('-p') && args.includes('--safe-mode') && args.includes('--verbose'))
   })
 
   /** `n` lines of exported constants: ~`n * 30` bytes of `-U2` diff. */
   const bigFile = (tag: string, n: number) => Array.from({ length: n }, (_, i) => `export const ${tag}${i} = ${i}`).join('\n') + '\n'
 
-  test('diffs <= 48 KB review as ONE shard with no excerpt notice', (t) => {
+  test('diffs <= the shard ceiling review as ONE holistic shard with no excerpt notice', (t) => {
     const env = setup(t)
     const head = env.commit({ 'src/a-small.ts': 'export const s = 1\n', 'src/b-mid.ts': bigFile('m', 1200), 'src/c-after.ts': 'export const c = 1\n', 'tests/t.test.ts': 'x\n' }, 'wide')
     const files: string[] = odr.changedProdFiles(env.repo, env.base, head)
     assert.deepEqual(files, ['src/a-small.ts', 'src/b-mid.ts', 'src/c-after.ts'])
-    assert.equal(odr.MAX_PROMPT_DIFF_BYTES, 48 * 1024)
+    assert.equal(odr.MAX_PROMPT_DIFF_BYTES, 280 * 1024)
     const shards = odr.collectDiffShards(env.repo, env.base, head, files)
     assert.equal(shards.length, 1)
     const [d] = shards
@@ -314,40 +318,44 @@ describe('opus-diff-review prompt budget', () => {
     const prompt: string = odr.buildPrompt({ base: env.base, head, files, diffStat: odr.collectDiffStat(env.repo, env.base, head), ...d })
     assert.doesNotMatch(prompt, /DIFF EXCERPT|REVIEW SHARD/)
     assert.match(prompt, /tests\/t\.test\.ts/, 'diff stat covers the whole range')
-    assert.match(prompt, /hard limit: 4 turns/)
-    assert.match(prompt, /emit your JSON verdict IMMEDIATELY/)
+    assert.doesNotMatch(prompt, /SPEED CONTRACT|turns?, then you are cut off|IMMEDIATELY/)
+    assert.match(prompt, /VERIFICATION CONTRACT \(full depth, no turn budget\)/)
     assert.match(prompt, /EXHAUSTIVE CONTRACT/)
     assert.match(prompt, /Check EVERY rule R1-R8 against EVERY file/)
     assert.match(prompt, /Production diff \(-U2\)/)
     for (const f of files) assert.match(d.diff, new RegExp(`^diff --git a/${f} `, 'm'))
   })
 
-  test('planDiffShards packs balanced file-boundary shards and never drops a file', () => {
-    const fd = (file: string, kb: number) => ({
-      file,
-      diff: `diff --git a/${file} b/${file}\n${'+x\n'.repeat(Math.floor((kb * 1024 - 40) / 3))}`,
-      bytes: 0,
-    })
-    const input = [fd('src/a.ts', 30), fd('src/b.ts', 30), fd('src/c.ts', 30), fd('src/d.ts', 5), fd('src/e.ts', 5)].map((x) => ({
-      ...x,
-      bytes: Buffer.byteLength(x.diff),
-    }))
+  test('planDiffShards packs subsystem-coherent file-boundary shards and never drops a file', () => {
+    const fd = (file: string, kb: number) => {
+      const diff = `diff --git a/${file} b/${file}\n${'+x\n'.repeat(Math.floor((kb * 1024 - 40) / 3))}`
+      return { file, diff, bytes: Buffer.byteLength(diff) }
+    }
+    const input = [
+      fd('scripts/s.ts', 20),
+      fd('src/server/a/x.ts', 150), fd('src/server/a/y.ts', 100),
+      fd('src/server/b/w.ts', 100), fd('src/server/b/z.ts', 120),
+    ]
     const shards = odr.planDiffShards(input)
-    assert.equal(shards.length, 3)
-    assert.deepEqual(shards.flatMap((s: { files: string[] }) => s.files).sort(), input.map((x) => x.file))
+    assert.deepEqual(shards.map((s: { files: string[] }) => s.files), [
+      ['scripts/s.ts'],
+      ['src/server/a/x.ts', 'src/server/a/y.ts'],
+      ['src/server/b/w.ts', 'src/server/b/z.ts'],
+    ])
     for (const s of shards) {
       assert.ok(s.diffBytes <= odr.MAX_PROMPT_DIFF_BYTES, `${s.files} ${s.diffBytes}B`)
       assert.deepEqual(s.truncatedFiles, [])
-      assert.equal(s.diff, input.filter((x) => s.files.includes(x.file)).map((x) => x.diff).join(''), 'whole files in original order')
+      assert.equal(s.diff, input.filter((x) => s.files.includes(x.file)).map((x) => x.diff).join(''), 'whole files in path order')
     }
-    const sizes = shards.map((s: { diffBytes: number }) => s.diffBytes)
-    assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 6 * 1024, `balanced: ${sizes}`)
-    assert.deepEqual(odr.planDiffShards([]), [{ files: [], diff: '', truncatedFiles: [], diffBytes: 0, totalDiffBytes: 0 }])
+    assert.deepEqual(odr.planDiffShards([]), [{ files: [], diff: '', truncatedFiles: [], diffBytes: 0, totalDiffBytes: 0, fileDiffs: [] }])
   })
 
-  test('only a single file whose own diff exceeds 48 KB becomes an excerpt in its own shard', (t) => {
+  test('only a single file whose own diff exceeds the shard ceiling becomes an excerpt in its own shard', (t) => {
     const env = setup(t)
-    const head = env.commit({ 'src/a-small.ts': 'export const s = 1\n', 'src/b-huge.ts': bigFile('v', 4000), 'src/c-after.ts': 'export const c = 1\n' }, 'huge')
+    const head = env.commit(
+      { 'src/a-small.ts': 'export const s = 1\n', 'src/b-huge.ts': bigFile('v', 12000), 'src/c-after.ts': 'export const c = 1\n' },
+      'huge',
+    )
     const files: string[] = odr.changedProdFiles(env.repo, env.base, head)
     const shards = odr.collectDiffShards(env.repo, env.base, head, files)
     assert.equal(shards.length, 2)
@@ -356,7 +364,7 @@ describe('opus-diff-review prompt budget', () => {
     assert.deepEqual(huge.files, ['src/b-huge.ts'])
     assert.deepEqual(huge.truncatedFiles, ['src/b-huge.ts'])
     assert.ok(huge.diffBytes <= odr.MAX_PROMPT_DIFF_BYTES && huge.totalDiffBytes > odr.MAX_PROMPT_DIFF_BYTES)
-    assert.match(huge.diff, /\n\[\.\.\. src\/b-huge\.ts: diff excerpt, \d+ bytes exceed the 49152-byte per-file cap \.\.\.\]\n$/)
+    assert.match(huge.diff, /\n\[\.\.\. src\/b-huge\.ts: diff excerpt, \d+ bytes exceed the 286720-byte per-file cap \.\.\.\]\n$/)
     assert.deepEqual(rest.files, ['src/a-small.ts', 'src/c-after.ts'], 'small files are never dropped behind a big one')
     assert.deepEqual(rest.truncatedFiles, [])
     const prompt: string = odr.buildPrompt({ base: env.base, head, allFiles: files, shardIndex: 2, shardCount: 2, ...huge })
@@ -365,14 +373,14 @@ describe('opus-diff-review prompt budget', () => {
     assert.match(prompt, /Changed production files \(3\)/)
   })
 
-  test('> 48 KB multi-file diff fans out shards in parallel and merges every finding into one verdict', (t) => {
+  test('a multi-subsystem diff over the ceiling fans out one shard per subsystem and merges every finding', (t) => {
     const env = setup(t)
     env.commit(
       {
-        'src/a-p0.ts': bigFile('a', 1000),
-        'src/b-ok.ts': bigFile('b', 1000),
-        'src/c-p0.ts': bigFile('c', 1000),
-        'src/d-ok.ts': bigFile('d', 1000),
+        'src/alpha/a-p0.ts': bigFile('a', 6000),
+        'src/beta/b-ok.ts': bigFile('b', 6000),
+        'src/gamma/c-p0.ts': bigFile('c', 6000),
+        'src/delta/d-ok.ts': bigFile('d', 6000),
       },
       'wide',
     )
@@ -380,43 +388,45 @@ describe('opus-diff-review prompt budget', () => {
     assert.equal(r.code, 1, r.stderr)
     assert.equal(r.out.verdict, 'BLOCK')
     assert.equal(r.out.reviewerVerdict, 'BLOCK')
-    assert.ok(r.out.shards >= 2, `shards=${r.out.shards}`)
-    assert.deepEqual(env.stubCalls().sort(), Array.from({ length: r.out.shards }, (_, i) => `shard ${i + 1}/${r.out.shards}`))
+    assert.equal(r.out.shards, 4, 'one ~165 KB subsystem per shard')
+    assert.deepEqual(env.stubCalls().sort(), ['shard 1/4', 'shard 2/4', 'shard 3/4', 'shard 4/4'])
     const key = (f: { severity: string; ruleId: string; file: string }) => `${f.severity} ${f.ruleId} ${f.file}`
-    assert.deepEqual(r.out.findings.map(key).sort(), ['P0 R1 src/a-p0.ts', 'P0 R1 src/c-p0.ts', 'P1 R7 src/shared.ts', 'P1 R8 src/b-ok.ts', 'P1 R8 src/d-ok.ts'])
-    assert.deepEqual(r.out.blocking.map(key).sort(), ['P0 R1 src/a-p0.ts', 'P0 R1 src/c-p0.ts'])
+    assert.deepEqual(r.out.findings.map(key).sort(), [
+      'P0 R1 src/alpha/a-p0.ts', 'P0 R1 src/gamma/c-p0.ts', 'P1 R7 src/shared.ts', 'P1 R8 src/beta/b-ok.ts', 'P1 R8 src/delta/d-ok.ts',
+    ])
+    assert.deepEqual(r.out.blocking.map(key).sort(), ['P0 R1 src/alpha/a-p0.ts', 'P0 R1 src/gamma/c-p0.ts'])
     assert.deepEqual(
       env
         .queue()
         .map((e: { type: string; file: string }) => `${e.type} ${e.file}`)
         .sort(),
-      ['P1_FINDING src/b-ok.ts', 'P1_FINDING src/d-ok.ts', 'P1_FINDING src/shared.ts'],
+      ['P1_FINDING src/beta/b-ok.ts', 'P1_FINDING src/delta/d-ok.ts', 'P1_FINDING src/shared.ts'],
     )
   })
 
   test('a failed shard degrades only its files; surviving shard findings are kept and P0 still blocks', (t) => {
     const env = setup(t)
-    env.commit({ 'src/a-ok.ts': bigFile('a', 1000), 'src/b-ok.ts': bigFile('b', 1000), 'src/c-ok.ts': bigFile('c', 1000) }, 'wide')
+    env.commit({ 'src/a/a-ok.ts': bigFile('a', 6000), 'src/b/b-ok.ts': bigFile('b', 6000), 'src/c/c-ok.ts': bigFile('c', 6000) }, 'wide')
     const r = env.run('shardfail')
     assert.equal(r.code, 0, r.stderr)
-    assert.equal(r.out.shards, 3, '~25 KB files: no two fit one 48 KB shard')
+    assert.equal(r.out.shards, 3, '~165 KB subsystems: no two fit one shard')
     assert.equal(r.out.verdict, 'DEGRADED_ASYNC')
-    assert.equal(r.out.reason, 'shard 2/3 (src/b-ok.ts): reviewer exit 4')
-    assert.deepEqual(r.out.findings.map((f: { file: string }) => f.file).sort(), ['src/a-ok.ts', 'src/c-ok.ts', 'src/shared.ts'])
+    assert.equal(r.out.reason, 'shard 2/3 (src/b/b-ok.ts): reviewer exit 4')
+    assert.deepEqual(r.out.findings.map((f: { file: string }) => f.file).sort(), ['src/a/a-ok.ts', 'src/c/c-ok.ts', 'src/shared.ts'])
     const degraded = env.queue().filter((e: { type: string }) => e.type === 'DEGRADED_ASYNC')
-    assert.deepEqual(degraded.map((e: { files: string[] }) => e.files), [['src/b-ok.ts']])
+    assert.deepEqual(degraded.map((e: { files: string[] }) => e.files), [['src/b/b-ok.ts']])
     const env2 = setup(t)
-    env2.commit({ 'src/a-p0.ts': bigFile('a', 1000), 'src/b-ok.ts': bigFile('b', 1000), 'src/c-ok.ts': bigFile('c', 1000) }, 'wide')
+    env2.commit({ 'src/a/a-p0.ts': bigFile('a', 6000), 'src/b/b-ok.ts': bigFile('b', 6000), 'src/c/c-ok.ts': bigFile('c', 6000) }, 'wide')
     const r2 = env2.run('shardfail')
     assert.equal(r2.code, 1, 'a confirmed P0 in a healthy shard blocks despite the failed shard')
     assert.equal(r2.out.verdict, 'BLOCK')
-    assert.deepEqual(r2.out.blocking.map((f: { file: string }) => f.file), ['src/a-p0.ts'])
+    assert.deepEqual(r2.out.blocking.map((f: { file: string }) => f.file), ['src/a/a-p0.ts'])
     assert.deepEqual(
       env2
         .queue()
         .filter((e: { type: string }) => e.type === 'DEGRADED_ASYNC')
         .map((e: { files: string[] }) => e.files),
-      [['src/b-ok.ts']],
+      [['src/b/b-ok.ts']],
     )
   })
 
