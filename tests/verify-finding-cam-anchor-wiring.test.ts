@@ -95,10 +95,18 @@ describe('C32-E5 verify_finding CAM guard anchor wiring', () => {
     assert.deepEqual(resolveCamAnchorRef(root, 'src/actions/admin.ts#updateOrgSettings'), {
       anchor: 'src/actions/admin.ts:1',
     })
-    assert.deepEqual(resolveCamAnchorRef(root, ' src/actions/admin.ts:2 '), { anchor: 'src/actions/admin.ts:2' })
-    assert.deepEqual(resolveCamAnchorRef(root, 'src/actions/admin.ts#nope'), { rejected: 'symbol_not_found' })
+    assert.deepEqual(resolveCamAnchorRef(root, ' src/actions/admin.ts:2 '), {
+      anchor: 'src/actions/admin.ts:2',
+    })
+    assert.deepEqual(resolveCamAnchorRef(root, 'src/actions/admin.ts#nope'), {
+      rejected: 'symbol_not_found',
+    })
     assert.deepEqual(resolveCamAnchorRef(root, '../escape.ts#x'), { rejected: 'file_unreadable' })
-    assert.equal(resolveCamAnchorRef(root, 'updateOrgSettings'), null, 'bare symbols are not anchors')
+    assert.equal(
+      resolveCamAnchorRef(root, 'updateOrgSettings'),
+      null,
+      'bare symbols are not anchors',
+    )
   })
 
   it('a file#symbol handlerRef binds a host-verified premise; a refused anchor emits a typed rejection', t => {
@@ -106,7 +114,10 @@ describe('C32-E5 verify_finding CAM guard anchor wiring', () => {
     t.after(() => rmSync(root, { recursive: true, force: true }))
     const ok = capture()
     const good = resolveHostRolePremises(
-      { handlerRef: 'src/actions/admin.ts#updateOrgSettings', siblingRef: 'src/actions/admin.ts#nope' },
+      {
+        handlerRef: 'src/actions/admin.ts#updateOrgSettings',
+        siblingRef: 'src/actions/admin.ts#nope',
+      },
       { repoRoot: root, ...ok.deps },
       replayFor(),
       'intra_tenant_rbac_bfla',
@@ -149,7 +160,13 @@ describe('C32-E5 verify_finding CAM guard anchor wiring', () => {
         handler: { file: 'src/actions/admin.ts', line: 1 },
         guardOrigins: [{ label: 'inline', file: 'src/x.ts', line: 3, inlinePassthrough: true }],
       },
-      { protocol: 'graphql', method: 'MUTATION', pathTemplate: '#gql:x', sourceFile: 'src/g.ts', line: 1 },
+      {
+        protocol: 'graphql',
+        method: 'MUTATION',
+        pathTemplate: '#gql:x',
+        sourceFile: 'src/g.ts',
+        line: 1,
+      },
     ])
     assert.deepEqual(
       projected.map(a => `${a.operationKey}|${a.anchor}`),

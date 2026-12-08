@@ -48,10 +48,12 @@ export function projectCamGuardAnchors(
   }
   for (const r of routeIr) {
     const method = r.method.toUpperCase()
-    if (r.protocol !== 'http' || !HTTP_VERB_RE.test(method) || !r.pathTemplate.startsWith('/')) continue
+    if (r.protocol !== 'http' || !HTTP_VERB_RE.test(method) || !r.pathTemplate.startsWith('/'))
+      continue
     const operationKey = `${method} ${r.pathTemplate}`
     add(r.handler?.file ?? r.sourceFile, r.handler?.line ?? r.line, operationKey)
-    for (const g of r.guardOrigins ?? []) if (!g.inlinePassthrough) add(g.file, g.line, operationKey)
+    for (const g of r.guardOrigins ?? [])
+      if (!g.inlinePassthrough) add(g.file, g.line, operationKey)
   }
   return [...out.values()]
 }
@@ -112,7 +114,11 @@ export function resolveCamAnchorRef(
   } catch {
     return { rejected: 'file_unreadable' }
   }
-  const kind = /x$/.test(rel) ? ts.ScriptKind.TSX : /\.[cm]?jsx?$/.test(rel) ? ts.ScriptKind.JS : ts.ScriptKind.TS
+  const kind = /x$/.test(rel)
+    ? ts.ScriptKind.TSX
+    : /\.[cm]?jsx?$/.test(rel)
+      ? ts.ScriptKind.JS
+      : ts.ScriptKind.TS
   const sf = ts.createSourceFile(rel, source, ts.ScriptTarget.Latest, true, kind)
   const line = declarationLine(sf, m[2]!)
   return line === null ? { rejected: 'symbol_not_found' } : { anchor: `${rel}:${line}` }

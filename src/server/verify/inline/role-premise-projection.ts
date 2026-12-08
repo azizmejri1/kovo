@@ -297,7 +297,6 @@ export function rebindLiveServerAction(
 ): number {
   let rebound = 0
   const key = repoRoot?.trim() ? liveActionRepoKey(repoRoot) : null
-  for (const rebind of key ? (liveActionRebinders.get(key) ?? []) : [])
-    rebound += rebind(pairing)
+  for (const rebind of key ? (liveActionRebinders.get(key) ?? []) : []) rebound += rebind(pairing)
   return rebound
 }
