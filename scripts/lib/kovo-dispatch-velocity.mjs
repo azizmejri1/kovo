@@ -21,7 +21,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { basename, join } from 'node:path'
-import { HANDOFF_FILENAME, classifyGenuineStop } from '../dispatch-worker.mjs'
+import { HANDOFF_FILENAME } from '../dispatch-worker.mjs'
+import { parseHandoffRecord } from './dispatch-outcome.mjs'
 import { ensureKovoTmpEnv, resolveKovoTmpDir } from './kovo-tmpdir.mjs'
 
 // --- 1. seam-contract preamble ------------------------------------------------------------------
@@ -234,28 +235,23 @@ export function isCleanWorkerCommit(
 }
 
 /**
- * Fail-closed read of the exit-42 handoff record -> `{ ok, why, stop? }`. Refuses an unreadable / non-object
- * record, a missing `reason`, and a model downgrade (`model-mismatch`, via the shared classifyGenuineStop):
- * a downgraded worker's commits were not authored by the expected model, so they always stay a handoff.
+ * Fail-closed read of the exit-42 handoff record -> `{ ok, why, stop? }` via the v2 `stopKind` union. Salvage
+ * is allowed ONLY for a genuine `safety_stop` with zero model mismatches (`salvageEligible`); a downgrade,
+ * transient `<synthetic>` frame, CLI error, legacy v1, or corrupt record always stays a handoff.
  */
 export function readSalvageHandoff(path) {
   if (!path) return { ok: false, why: 'handoff-missing' }
-  let record
+  let raw
   try {
-    record = JSON.parse(readFileSync(path, 'utf8'))
+    raw = readFileSync(path, 'utf8')
   } catch {
-    return { ok: false, why: 'handoff-unreadable' } // fail closed: unknown stop reason is never salvaged
-  }
-  if (!record || typeof record !== 'object' || Array.isArray(record))
     return { ok: false, why: 'handoff-unreadable' }
-  if (typeof record.reason !== 'string' || !record.reason)
-    return { ok: false, why: 'handoff-no-reason' }
-  const stop = classifyGenuineStop(record.reason, {
-    safetyStops: record.safetyStops,
-    fallbackCredit: record.fallbackCredit,
-  })
-  if (stop === 'model-downgrade') return { ok: false, why: 'handoff-model-mismatch', stop }
-  return { ok: true, why: 'handoff-ok', stop }
+  }
+  const parsed = parseHandoffRecord(raw)
+  if (!parsed.ok) return { ok: false, why: parsed.why }
+  if (!parsed.salvageEligible)
+    return { ok: false, why: `handoff-not-salvageable:${parsed.stopKind}`, stop: parsed.stopKind }
+  return { ok: true, why: 'handoff-ok', stop: parsed.stopKind }
 }
 
 /** Salvage checks, in order, inside the detached scratch worktree. */

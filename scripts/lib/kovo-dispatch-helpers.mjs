@@ -5,9 +5,9 @@
  *      (branched from `main` when absent), fast-merge a green `agents/<stream>` onto it (fast-forward, else a
  *      conflict-free `git merge-tree --write-tree` merge commit; CAS `update-ref`) under a per-target lock,
  *      and the ONE authoritative `merge-stream.sh <ref>` promotion command.
- *   2. Transient `<synthetic>` frame retry: a `.kovo-handoff.json` whose only reason is
- *      `model-mismatch:assistant:<synthetic>` with `safetyStops === 0` (and no fallback credit) is a gateway
- *      blip worth ONE retry; any `safetyStops > 0` is a genuine stop that keeps the exit-42 escalation ladder.
+ *   2. Transient `<synthetic>` frame retry: a v2 `.kovo-handoff.json` with `stopKind: 'transient_synthetic'`
+ *      (only `<synthetic>` assistant mismatches, zero safety stops, no fallback credit) is a gateway blip worth
+ *      ONE retry; every other / legacy / corrupt record keeps the exit-42 escalation ladder.
  *   3. File-size headroom preflight: backticked `src/` / `scripts/` files in a brief that are already
  *      `>= 720` lines get a `## File-Size Headroom Warning` section (the 800-line layer cap).
  */
@@ -15,6 +15,7 @@
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { extractCitedPaths, indexTrackedFiles, resolveCitedPath } from './dispatch-preflight.mjs'
+import { parseHandoffRecord } from './dispatch-outcome.mjs'
 import { buildMergeCommand } from './kovo-dispatch-results.mjs'
 
 // ---------------------------------------------------------------------------------------------
@@ -218,26 +219,31 @@ export function formatTargetBranchPlan({ ref, autoMerge, promoteMain, jobCount, 
 // 2. Transient <synthetic> frame retry classifier
 // ---------------------------------------------------------------------------------------------
 
-export const TRANSIENT_SYNTHETIC_REASON = 'model-mismatch:assistant:<synthetic>'
 /** Clock skew allowed between the dispatcher and a handoff record's `createdAt`. */
 const HANDOFF_SKEW_MS = 5000
 
 /**
- * Classify a `.kovo-handoff.json` record. `{ retry, verdict }` where verdict is one of
- * `transient-synthetic` (retry once), `genuine-safety-stop`, `not-synthetic`, `fallback-credit`, `no-handoff`.
+ * Classify a `.kovo-handoff.json` record via the v2 `stopKind` union (`parseHandoffRecord`). `{ retry, verdict }`
+ * where verdict is one of `transient-synthetic` (retry once), `genuine-safety-stop`, `fallback-credit`,
+ * `not-synthetic` (any other variant), `no-handoff`, or `invalid-handoff` (legacy v1 / corrupt: never retried).
  */
 export function classifySyntheticHandoff(record) {
-  if (!record || typeof record !== 'object') return { retry: false, verdict: 'no-handoff' }
-  const stops =
-    typeof record.safetyStops === 'number' && Number.isFinite(record.safetyStops)
-      ? record.safetyStops
-      : null
-  if (stops === null || stops > 0) return { retry: false, verdict: 'genuine-safety-stop' }
-  if (record.fallbackCredit != null) return { retry: false, verdict: 'fallback-credit' }
-  const parts = typeof record.reason === 'string' ? record.reason.split(', ') : []
-  if (parts.length === 0 || !parts.every(p => p === TRANSIENT_SYNTHETIC_REASON))
-    return { retry: false, verdict: 'not-synthetic' }
-  return { retry: true, verdict: 'transient-synthetic' }
+  const parsed = parseHandoffRecord(record)
+  if (!parsed.ok)
+    return {
+      retry: false,
+      verdict: parsed.why === 'handoff-missing' ? 'no-handoff' : 'invalid-handoff',
+    }
+  switch (parsed.stopKind) {
+    case 'transient_synthetic':
+      return { retry: true, verdict: 'transient-synthetic' }
+    case 'safety_stop':
+      return { retry: false, verdict: 'genuine-safety-stop' }
+    case 'fallback_credit':
+      return { retry: false, verdict: 'fallback-credit' }
+    default:
+      return { retry: false, verdict: 'not-synthetic' }
+  }
 }
 
 /**

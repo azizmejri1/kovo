@@ -22,7 +22,7 @@ interface InspectorState {
   safetyStops: number
   fallbackCredit: unknown
   sawCleanResult: boolean
-  violation: { reason: string } | null
+  violation: { reason: string; signals: unknown[] } | null
 }
 
 interface SubagentModule {
@@ -34,7 +34,10 @@ interface SubagentModule {
     prompt: string,
     ctx: { worktree: string; readFile: (p: string) => string; baseline: unknown },
   ): { text: string }
-  classifyGenuineStop(reason: string, state?: { safetyStops?: number }): string | null
+  classifyDispatchOutcome(facts: Record<string, unknown>): {
+    stopKind: string
+    salvageEligible: boolean
+  }
   runDispatch(
     options: Record<string, unknown>,
     deps: Record<string, unknown>,
@@ -42,6 +45,8 @@ interface SubagentModule {
 }
 
 const mod = (await import(pathToFileURL(SCRIPT).href)) as SubagentModule
+const stopKindOf = (st: InspectorState): string =>
+  mod.classifyDispatchOutcome({ ...st, signals: st.violation?.signals ?? [] }).stopKind
 
 const tmpRoots: string[] = []
 after(() => {
@@ -70,7 +75,7 @@ describe('dispatch-worker: hybrid subagent frames', () => {
   it('root assistant frame on another Claude model still fails closed (model-mismatch)', () => {
     const st = parse([init(), assistant(SONNET), result()])
     assert.match(st.violation?.reason ?? '', /^model-mismatch:assistant:claude-sonnet-4-6/)
-    assert.equal(mod.classifyGenuineStop(st.violation?.reason ?? ''), 'model-downgrade')
+    assert.equal(stopKindOf(st), 'model_downgrade')
     assert.deepEqual(st.subagentModels, [])
     for (const parent of ['', undefined]) {
       const s = parse([init(), assistant(HAIKU, parent), result()])
@@ -112,7 +117,7 @@ describe('dispatch-worker: hybrid subagent frames', () => {
       const st = parse([init(), assistant(foreign, 'toolu_abc'), result()])
       assert.match(st.violation?.reason ?? '', /^model-mismatch:subagent\.assistant:/, foreign)
       assert.equal(st.sawCleanResult, false)
-      assert.equal(mod.classifyGenuineStop(st.violation?.reason ?? ''), 'model-downgrade')
+      assert.equal(stopKindOf(st), 'model_downgrade')
     }
   })
 
@@ -120,7 +125,7 @@ describe('dispatch-worker: hybrid subagent frames', () => {
     const stops = parse([init(), { ...assistant(HAIKU, 'toolu_abc'), safety_stops: 1 }, result()])
     assert.match(stops.violation?.reason ?? '', /safety_stops:1/)
     assert.equal(stops.safetyStops, 1)
-    assert.equal(mod.classifyGenuineStop(stops.violation?.reason ?? '', stops), 'safety-stop')
+    assert.equal(stopKindOf(stops), 'safety_stop')
     const nested = parse([init(), assistant(HAIKU, 'toolu_abc', { safety_stops: 2 }), result()])
     assert.match(nested.violation?.reason ?? '', /safety_stops:2/)
     const credit = parse([

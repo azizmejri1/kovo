@@ -84,7 +84,11 @@ import { buildScopeArgs, createMemCap, DEFAULT_WORKER_MEM_MAX, memCapToken, MEM_
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { createSubagentInvocationCounter, SUBAGENT_PARALLELISM_LINES } from './lib/dispatch-subagent-velocity.mjs'
 
+import {
+  classifyDispatchOutcome, exitCodeForOutcome, handoffOutcomeFields, isTransientViolation, makeViolation, violationSignal,
+} from './lib/dispatch-outcome.mjs'
 export { createSubagentInvocationCounter, SUBAGENT_PARALLELISM_LINES }
+export { classifyDispatchOutcome, isTransientViolation }
 
 export const HANDOFF_EXIT_CODE = 42
 export const USAGE_EXIT_CODE = 2
@@ -586,9 +590,10 @@ export function prepareWorkerPrompt(prompt, opts, { worktree, exists = existsSyn
   return { prompt: `${text}${prompt}`, preamble: text, headroom }
 }
 
-/** Build the `.kovo-handoff.json` record. */
+/** Build the `.kovo-handoff.json` record (v2 `stopKind` fields from `outcome` when given). */
 export function buildHandoffRecord({
   reason,
+  outcome = null,
   detectedModels = [],
   subagentModels = [],
   safetyStops = 0,
@@ -604,6 +609,7 @@ export function buildHandoffRecord({
   now = new Date(),
 }) {
   const record = {
+    ...(outcome ? handoffOutcomeFields(outcome) : {}),
     reason,
     detectedModels: [...detectedModels],
     safetyStops,
@@ -674,14 +680,14 @@ export function createFrameInspector(expectedModel = DEFAULT_EXPECTED_MODEL) {
   const checkModel = (m, where, reasons) => {
     if (typeof m !== 'string' || !m) return
     noteModel(m)
-    if (!isExpectedModel(m, expectedModel)) reasons.push(`model-mismatch:${where}:${m}`)
+    if (!isExpectedModel(m, expectedModel)) reasons.push(violationSignal('model_mismatch', { where, model: m }))
   }
   // Subagent frames may run any Claude model (fast Explore/Agent subagents); never a foreign one.
   const checkSubagentModel = (m, where, reasons) => {
     if (typeof m !== 'string' || !m) return
     if (!SUBAGENT_MODEL_RE.test(m)) {
       noteModel(m)
-      reasons.push(`model-mismatch:subagent.${where}:${m}`)
+      reasons.push(violationSignal('model_mismatch', { where: `subagent.${where}`, model: m }))
     } else if (!state.subagentModels.includes(m)) {
       state.subagentModels.push(m)
     }
@@ -699,12 +705,12 @@ export function createFrameInspector(expectedModel = DEFAULT_EXPECTED_MODEL) {
     const stops = Math.max(0, ...usages.map((u) => finiteNumber(u?.safety_stops) ?? 0))
     if (stops > 0) {
       state.safetyStops = Math.max(state.safetyStops, stops)
-      reasons.push(`safety_stops:${stops}`)
+      reasons.push(violationSignal('safety_stops', { count: stops }))
     }
     const credit = usages.map((u) => u?.fallback_credit).find((c) => c != null)
     if (credit != null) {
       state.fallbackCredit = credit
-      reasons.push('fallback_credit')
+      reasons.push(violationSignal('fallback_credit'))
     }
   }
 
@@ -731,11 +737,11 @@ export function createFrameInspector(expectedModel = DEFAULT_EXPECTED_MODEL) {
       if (typeof frame.result === 'string') state.resultText = frame.result
       const subtype = typeof frame.subtype === 'string' ? frame.subtype : ''
       if (frame.is_error === true) {
-        reasons.push(`is_error:${subtype || 'unknown'}`)
+        reasons.push(violationSignal('is_error', { subtype: subtype || 'unknown' }))
       } else if (/error|refus/i.test(subtype) && (frame.status === 'error' || frame.error != null)) {
-        reasons.push(`result-error:${subtype}`)
+        reasons.push(violationSignal('result_error', { subtype }))
       }
-      if (frame.stop_reason === 'refusal') reasons.push('stop_reason:refusal')
+      if (frame.stop_reason === 'refusal') reasons.push(violationSignal('refusal'))
       if (frame.modelUsage && typeof frame.modelUsage === 'object') {
         for (const [key, entry] of Object.entries(frame.modelUsage)) {
           checkUsageModel(key, 'modelUsage', reasons)
@@ -745,7 +751,7 @@ export function createFrameInspector(expectedModel = DEFAULT_EXPECTED_MODEL) {
       if (reasons.length === 0) state.sawCleanResult = true
     }
 
-    if (reasons.length > 0 && !state.violation) state.violation = { reason: reasons.join(', ') }
+    if (reasons.length > 0 && !state.violation) state.violation = makeViolation(reasons)
   }
 
   function inspect(frame) {
@@ -888,7 +894,8 @@ export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, veloc
     promptFile: opts.promptFile,
   }
   if (opts.tier === 'security-adjacent') {
-    const handoffPreview = buildHandoffRecord({ ...handoffBase, reason: SECURITY_ADJACENT_REASON })
+    const outcome = classifyDispatchOutcome({ preRouted: true })
+    const handoffPreview = buildHandoffRecord({ ...handoffBase, reason: SECURITY_ADJACENT_REASON, outcome })
     if (opts.fallback === 'opencode') {
       return { ...common, action: 'handoff+opencode', command: opencode.command, args: opencode.args, envOverrides: {}, handoffPreview, exitCode: 'opencode' }
     }
@@ -1113,22 +1120,6 @@ function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stde
   })
 }
 
-// `is_error` subtypes that are NOT transient: a policy/safety refusal, or a turn budget a retry would just exhaust again.
-const NON_TRANSIENT_ERROR_SUBTYPE_RE = /refus|safety|policy|max_turns/i
-
-/**
- * True when a violation is a transient CLI/network failure worth ONE retry before escalating:
- * every comma-joined reason is `is_error:<subtype>` (not a refusal/safety/policy/max-turns subtype),
- * `claude-no-result-frame`, `claude-spawn-error:*`, or `claude-exit:*`, and `safety_stops === 0`.
- * Safety stops, refusals, model mismatches, fallback credit, and signals always escalate immediately.
- */
-export function isTransientViolation(reason, { safetyStops = 0 } = {}) {
-  if (typeof reason !== 'string' || !reason || (finiteNumber(safetyStops) ?? 0) !== 0) return false
-  return reason.split(', ').every((r) =>
-    (r.startsWith('is_error:') && !NON_TRANSIENT_ERROR_SUBTYPE_RE.test(r)) ||
-    r === 'claude-no-result-frame' || r.startsWith('claude-spawn-error:') || r.startsWith('claude-exit:'))
-}
-
 export function resolveTransientRetryDelayMs(env = process.env) {
   const raw = env.KOVO_DISPATCH_TRANSIENT_RETRY_MS
   if (raw === undefined || raw === '') return TRANSIENT_RETRY_DELAY_MS
@@ -1161,19 +1152,6 @@ export function autoFallbackApplicability(opts) {
   if (opts.tier !== 'standard') return { mode, applies: false, why: `not-applicable:tier=${opts.tier}` }
   if (opts.fallback !== 'handoff') return { mode, applies: false, why: `superseded:--fallback ${opts.fallback}` }
   return { mode, applies: true, why: 'genuine-exit-42-stop-only' }
-}
-
-/**
- * Coarse, secret-free class of a GENUINE exit-42 stop, or null when the escalation is not one
- * (persistent transient CLI/network failure, max-turns, signal, abort). Never carries raw text.
- */
-export function classifyGenuineStop(reason, { safetyStops = 0, fallbackCredit = null } = {}) {
-  if (typeof reason !== 'string' || !reason || reason === 'dispatcher-aborted') return null
-  if ((finiteNumber(safetyStops) ?? 0) > 0 || /(?:^|, )safety_stops:/.test(reason)) return 'safety-stop'
-  if (/refus|safety|policy/i.test(reason)) return 'refusal'
-  if (/(?:^|, )model-mismatch:/.test(reason)) return 'model-downgrade'
-  if (fallbackCredit != null || /(?:^|, )fallback_credit(?:,|$)/.test(reason)) return 'fallback-credit'
-  return null
 }
 
 /** Resolve `bin` to an executable path (explicit path, or a `$PATH` lookup); null when unavailable. */
@@ -1279,7 +1257,7 @@ function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, 
       child = spawnImpl(inv.command, inv.args, { cwd: inv.cwd, env: inv.env, stdio: ['pipe', 'pipe', 'pipe'] })
       scope?.tracker.start()
     } catch (err) {
-      finish({ violation: { reason: `claude-spawn-error:${err?.code ?? err?.message}` }, exitCode: null })
+      finish({ violation: makeViolation([violationSignal('spawn_error', { code: err?.code ?? err?.message })]), exitCode: null })
       return
     }
     let violation = null
@@ -1290,7 +1268,7 @@ function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, 
       }
     }
     const onAbort = () => {
-      violation ??= { reason: 'dispatcher-aborted' }
+      violation ??= makeViolation([violationSignal('aborted')])
       kill()
     }
     signal?.addEventListener?.('abort', onAbort, { once: true })
@@ -1309,7 +1287,7 @@ function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, 
     })
     child.stderr?.on('data', (chunk) => rawErr?.write?.(chunk))
     child.on('error', (err) => {
-      violation ??= { reason: `claude-spawn-error:${err?.code ?? err?.message}` }
+      violation ??= makeViolation([violationSignal('spawn_error', { code: err?.code ?? err?.message })])
       finish({ violation, exitCode: null })
     })
     child.on('close', (code, sig) => {
@@ -1318,11 +1296,11 @@ function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, 
       const st = parser.state
       if (!violation) {
         if (typeof code === 'number' && code !== 0 && !st.sawCleanResult) {
-          violation = { reason: `claude-exit:${code}` }
+          violation = makeViolation([violationSignal('exit', { code })])
         } else if (code == null && sig) {
-          violation = { reason: `claude-signal:${sig}` }
+          violation = makeViolation([violationSignal('signal', { signal: sig })])
         } else if (!st.sawResult) {
-          violation = { reason: 'claude-no-result-frame' }
+          violation = makeViolation([violationSignal('no_result')])
         }
       }
       finish({ violation, exitCode: typeof code === 'number' ? code : null, signal: sig ?? null })
@@ -1435,7 +1413,8 @@ export async function runDispatch(options, deps = {}) {
   let memPeak = null
   const oomResult = (mem) => {
     writeLine(stderr, `[dispatch-worker] oom: scope ${mem.unit} hit MemoryMax=${memCap.config.memMax} (${mem.evidence}, peak ${mem.memPeak ?? '?'}B); worktree preserved, no handoff`)
-    return { exitCode: OOM_EXIT_CODE, oom: true, oomUnit: mem.unit, oomEvidence: mem.evidence, memPeak: maxPeak(memPeak, mem.memPeak) }
+    const exitCode = exitCodeForOutcome(classifyDispatchOutcome({ oom: true }))
+    return { exitCode, oom: true, oomUnit: mem.unit, oomEvidence: mem.evidence, memPeak: maxPeak(memPeak, mem.memPeak) }
   }
   // Single-job self-heal: opencode on the preserved worktree; anything short of a verified clean
   // result keeps the exit-42 handoff (annotated so the next tier knows opencode already ran).
@@ -1466,7 +1445,8 @@ export async function runDispatch(options, deps = {}) {
     return { exitCode: 0, action: 'auto-fallback', reason: record.reason, handoffPath, memPeak, autoFallback }
   }
 
-  const escalate = async (record, stopClass = null) => {
+  const escalate = async (record, outcome) => {
+    const stopClass = outcome.stopClass
     const handoffPath = writeHandoff(worktree, record, resolveHandoffPath({ mode: opts.mode, worktree, env }))
     writeLine(stderr, `[dispatch-worker] handoff written: ${handoffPath} (reason: ${record.reason})`)
     if (stopClass && autoFallbackApplicability(opts).applies) return runAutoFallback(record, handoffPath, stopClass)
@@ -1479,7 +1459,7 @@ export async function runDispatch(options, deps = {}) {
       return mem.oom ? { ...out, ...oomResult(mem) } : out
     }
     note(`[dispatch-worker] exit ${HANDOFF_EXIT_CODE}: coordinator should spawn a ${NEXT_TIER} worker on the preserved worktree`)
-    return { exitCode: HANDOFF_EXIT_CODE, action: 'handoff', reason: record.reason, handoffPath, memPeak }
+    return { exitCode: exitCodeForOutcome(outcome), action: 'handoff', reason: record.reason, handoffPath, memPeak }
   }
 
   const lifecycle = async () => {
@@ -1491,7 +1471,8 @@ export async function runDispatch(options, deps = {}) {
     }
 
     if (opts.tier === 'security-adjacent') {
-      return escalate(buildHandoffRecord({ ...handoffBase, reason: SECURITY_ADJACENT_REASON }))
+      const outcome = classifyDispatchOutcome({ preRouted: true })
+      return escalate(buildHandoffRecord({ ...handoffBase, reason: SECURITY_ADJACENT_REASON, outcome }), outcome)
     }
 
     const attempt = async (role) => {
@@ -1507,7 +1488,7 @@ export async function runDispatch(options, deps = {}) {
     let retriedReason = null
     // Transient CLI/network failures (never safety stops / refusals) get ONE retry after a backoff
     // before escalating, so an API blip does not burn a fallback-tier handoff.
-    if (!run.mem.oom && run.violation && isTransientViolation(run.violation.reason, run.state) && !deps.signal?.aborted) {
+    if (!run.mem.oom && run.violation && isTransientViolation(run.violation, run.state) && !deps.signal?.aborted) {
       retriedReason = run.violation.reason
       writeLine(stderr, `[dispatch-worker] transient error (${retriedReason}); retrying once in ${Math.round(retryDelayMs / 1000)}s`)
       log?.write(`[dispatch-worker] transient retry after: ${retriedReason}\n`)
@@ -1519,15 +1500,16 @@ export async function runDispatch(options, deps = {}) {
     }
     const { violation, exitCode, state, mem } = run
     if (mem.oom) return { action: 'oom', reason: `oom-kill:${mem.unit}`, ...oomResult(mem) }
-    if (!violation) {
+    if (violation?.signals.some((s) => s.kind === 'aborted')) {
+      writeLine(stderr, '[dispatch-worker] aborted; worktree preserved, no handoff written')
+      return { exitCode: 130, action: 'aborted', reason: violation.reason, memPeak }
+    }
+    const outcome = classifyDispatchOutcome({ ...state, signals: violation?.signals, retried: Boolean(retriedReason) })
+    if (outcome.stopKind === 'clean') {
       const subagents = state.subagentModels.length > 0 ? `; subagents: ${state.subagentModels.join(', ')}` : ''
       const models = `${state.detectedModels.join(', ') || 'none'}${subagents}`
       note(`[dispatch-worker] clean ${opts.expectedModel} session (models: ${models})${retriedReason ? ' after a transient retry' : ''}`)
-      return { exitCode: 0, action: 'claude', memPeak, ...(retriedReason ? { retriedReason } : {}) }
-    }
-    if (violation.reason === 'dispatcher-aborted') {
-      writeLine(stderr, '[dispatch-worker] aborted; worktree preserved, no handoff written')
-      return { exitCode: 130, action: 'aborted', reason: violation.reason, memPeak }
+      return { exitCode: exitCodeForOutcome(outcome), action: 'claude', memPeak, ...(retriedReason ? { retriedReason } : {}) }
     }
     const escalated = await escalate(
       buildHandoffRecord({
@@ -1538,8 +1520,9 @@ export async function runDispatch(options, deps = {}) {
         safetyStops: state.safetyStops,
         fallbackCredit: state.fallbackCredit,
         claudeExitCode: exitCode,
+        outcome,
       }),
-      classifyGenuineStop(violation.reason, state),
+      outcome,
     )
     return retriedReason ? { ...escalated, retriedReason } : escalated
   }
