@@ -14,8 +14,9 @@
  * Scope: same file, or (C21) the same router / action directory (one-procedure-per-file tRPC routers, Next.js
  * action folders) when the sibling enforces an explicit admin-or-higher guard and the handler is a mutation.
  * Multiplexed transports key every operation on its own id (GraphQL field, tRPC procedure, Next.js Server Action), so a
- * weakly guarded mutation instead attests against >= 2 admin-or-higher guarded mutations of the same resolver (resource
- * stem or single resolver class), tRPC router, or `'use server'` action module (`multiplexedSiblings`). That group is the
+ * weakly guarded mutation instead attests against >= 2 admin-or-higher guarded mutations (one, for an action module's lone
+ * weak mutation) of the same resolver (resource stem or single resolver class), tRPC router, or `'use server'` action module
+ * (`multiplexedSiblings`); live mid-run Server Action pairings re-bind onto the model (`rebindServerActionInModel`). That group is the
  * resource-level policy, so it binds as a kernel `scope: 'target'` white-box guard at the probed mutation's handler (a
  * multiplexed mount carries no path subject a sibling lattice premise could bind).
  */
@@ -30,7 +31,12 @@ import {
   type GuardLevelLead,
   type PolicyModel,
 } from './policy-model-extractor.ts'
-import { canonicalRoleOperationKey } from './policy-schema-premises.ts'
+import {
+  buildServerActionMap,
+  canonicalRoleOperationKey,
+  serverActionNameKey,
+  serverActionOperationHint,
+} from './policy-schema-premises.ts'
 import {
   READ_OPERATION_KEY_RE as READ_KEY_RE,
   slotResolvedRouteKey,
@@ -189,7 +195,10 @@ const GQL_MUTATION_RE = /#gql:mutation:([\w$]+)$/
 const ROUTE_PARAM_RE = /\/[:{[]/
 /** tRPC procedure mutation key (`POST /api/trpc/<router>.<proc>`): group 1 router path, group 2 procedure. */
 const TRPC_PROC_RE = /^POST \/api\/trpc\/([\w$-]+(?:\.[\w$-]+)*)\.([\w$-]+)$/
-/** Admin-or-higher guarded sibling mutations a multiplexed group needs before it attests the weak target. */
+/**
+ * Admin-or-higher guarded sibling mutations a multiplexed group needs before it attests the weak target; ONE suffices
+ * only for a `'use server'` action module whose lone weakly guarded mutation is the target (`loneWeakMutation`).
+ */
 const MULTIPLEXED_GROUP_MIN = 2
 /** Resource stem of a resolver file (`workspace-member.resolver.ts` -> `workspacemember`). */
 const fileStem = (file: string): string =>
@@ -310,7 +319,8 @@ function singleClassFile(model: PremiseModel, file: string): boolean {
 
 /**
  * Multiplexed resource-group siblings for the mutation `key` (GraphQL resolver, tRPC router, Server Action module). 0-FP:
- * binds ONLY when (a) >= 2 DISTINCT admin-or-higher guarded sibling mutations sit in the same group; (b) the target does
+ * binds ONLY when (a) >= 2 DISTINCT admin-or-higher guarded sibling mutations sit in the same group (or ONE, in an action
+ * module whose lone weakly guarded mutation is the target: `loneWeakMutation`); (b) the target does
  * selects a client-chosen entity (`targetInput`, or a route path parameter; structural, never names); (c) the target
  * has no own verified premise (any role, incl. member) and no role / ownership guard tier (only `none` / `authn_only`); and
  * (d) the floor is the LEAST privileged role among the counted siblings. Never on a query / read.
@@ -349,8 +359,12 @@ function multiplexedSiblings(model: PremiseModel, key: string): MultiplexedSibli
     )
       byOp.set(sib, p)
   }
-  if (byOp.size < MULTIPLEXED_GROUP_MIN) return undefined
   const siblings = [...byOp].map(([sib, premise]) => ({ premise, opId: sib }))
+  if (
+    siblings.length < MULTIPLEXED_GROUP_MIN &&
+    !(kind === 'next-action' && siblings.length === 1 && loneWeakMutation(model, lead, siblings))
+  )
+    return undefined
   const floor = rankRoles(siblings.map(s => floorOf(s.premise.requiredRoles)!)).at(-1)!
   const stem = fileStem(lead.file)
   const group =
@@ -360,6 +374,25 @@ function multiplexedSiblings(model: PremiseModel, key: string): MultiplexedSibli
         ? stem
         : lead.resource
   return { kind, lead, opId, group, floor, siblings }
+}
+
+/**
+ * True when the target lead is the ONLY weaker-than-role, non-read handler in its own and its guarded siblings' files
+ * (every other guard-level lead there is a privileged read, and no other handler is a missing-guard lead): one
+ * admin-or-higher guarded sibling mutation beside a lone unguarded one then attests the group's policy.
+ */
+function loneWeakMutation(
+  model: PremiseModel,
+  lead: GuardLevelLead,
+  siblings: readonly { readonly premise: ExtractedRolePremise }[],
+): boolean {
+  const files = new Set([lead.file, ...siblings.map(s => s.premise.file)])
+  const other = (l: { readonly file: string; readonly enclosingSymbol: string }): boolean =>
+    files.has(l.file) && l.enclosingSymbol !== lead.enclosingSymbol
+  return (
+    (model.guardLevelLeads ?? []).every(l => !other(l) || l.sensitivity === 'privileged_read') &&
+    !(model.missingGuardLeads ?? []).some(other)
+  )
 }
 
 /**
@@ -464,6 +497,96 @@ export function resolveVerifiedRolePremise(
   operationKey: string,
 ): VerifiedRolePremise | undefined {
   return resolvePremise(model, operationKey, true)
+}
+
+/** Structural mirror of the verify-layer `LiveServerActionPairing` (the `discovery` layer may not import `verify`). */
+export interface ServerActionPairing {
+  readonly actionId: string
+  readonly exportName: string
+  readonly pageRoute: string
+  readonly filePath?: string
+}
+/** Route-bound hint (`METHOD /path`, any `#next-action:` opId): never re-bound by an export name. */
+const ROUTED_HINT_RE = /^[A-Za-z]+\s+\/|#next-action:/
+/** Export a sibling-divergence premise names on an unrouted handler (`<verb> <resource> (<export>)`). */
+const SIBLING_HINT_EXPORT_RE = /\(([\w$]+)\)$/
+
+/**
+ * C32 live write-back: re-bind the unrouted `'use server'` export `pairing.exportName` (its white-box / sibling role
+ * premises, guard-level and missing-guard leads, and policy rules) onto `POST <pageRoute>#next-action:<id>`, exactly as
+ * the T=0 extractor binds a Phase-0 action (`serverActionOperationHint`). Fail closed (model unchanged, `rebound: 0`):
+ * a malformed id, an export declared in more than one file without a `filePath`, or an export already bound to a
+ * DIFFERENT action id. Idempotent: re-bound entries are routed, so a repeated pairing re-binds nothing.
+ */
+export function rebindServerActionInModel(
+  model: PolicyModel,
+  pairing: ServerActionPairing,
+): { readonly model: PolicyModel; readonly rebound: number } {
+  const unchanged = { model, rebound: 0 }
+  const key = serverActionNameKey(pairing.exportName)
+  const hit = buildServerActionMap([pairing]).get(key)
+  if (!key || !hit) return unchanged
+  const hint = serverActionOperationHint(hit)
+  const owned = (name: string | undefined, file: string, routed: string | undefined): boolean =>
+    name !== undefined &&
+    serverActionNameKey(name) === key &&
+    !ROUTED_HINT_RE.test(routed ?? '') &&
+    (!pairing.filePath || file === pairing.filePath || pairing.filePath.endsWith(`/${file}`))
+  const premiseName = (p: ExtractedRolePremise): string | undefined =>
+    p.kind === 'whitebox_guard_premise'
+      ? p.operationHint
+      : p.kind === 'sibling_handler_premise'
+        ? SIBLING_HINT_EXPORT_RE.exec(p.operationHint)?.[1]
+        : undefined
+  const premises = model.rolePremises.map(p =>
+    owned(premiseName(p), p.file, p.operationHint) ? p : undefined,
+  )
+  const weak = model.guardLevelLeads.map(l =>
+    owned(l.enclosingSymbol, l.file, l.routeHint ?? l.operationHint) ? l : undefined,
+  )
+  const missing = model.missingGuardLeads.map(l =>
+    owned(l.enclosingSymbol, l.file, l.routeHint ?? l.operationHint) ? l : undefined,
+  )
+  const rules = model.rules.map(r =>
+    owned(r.enclosingSymbol, r.file, r.routeHint) ? r : undefined,
+  )
+  const files = new Set(
+    [...premises, ...weak, ...missing, ...rules].flatMap(x => (x ? [x.file] : [])),
+  )
+  // Same export already paired to another id in that file (Phase 0 or an earlier pairing): ambiguous, fail closed.
+  const boundElsewhere = [...model.missingGuardLeads, ...model.guardLevelLeads].some(
+    l =>
+      files.has(l.file) &&
+      serverActionNameKey(l.enclosingSymbol) === key &&
+      l.nextActionId !== undefined &&
+      l.nextActionId.toLowerCase() !== hit.actionId.toLowerCase(),
+  )
+  if (files.size !== 1 || boundElsewhere) return unchanged
+  const rebound = [...premises, ...weak, ...missing, ...rules].filter(Boolean).length
+  return {
+    rebound,
+    model: {
+      ...model,
+      rolePremises: model.rolePremises.map((p, i) =>
+        premises[i] ? { ...p, operationHint: hint } : p,
+      ),
+      guardLevelLeads: model.guardLevelLeads.map((l, i) =>
+        weak[i] ? { ...l, routeHint: hint, operationHint: hint, nextActionId: hit.actionId } : l,
+      ),
+      missingGuardLeads: model.missingGuardLeads.map((l, i) =>
+        missing[i]
+          ? {
+              ...l,
+              routeHint: hint,
+              operationHint: hint,
+              nextActionId: hit.actionId,
+              rolePremise: { ...l.rolePremise, operationHint: hint },
+            }
+          : l,
+      ),
+      rules: model.rules.map((r, i) => (rules[i] ? { ...r, routeHint: hint } : r)),
+    },
+  }
 }
 
 /** Route-shaped ref (`METHOD /path`, a `#gql:` / `#next-action:` operation id) that binds through `sameOperation`. */

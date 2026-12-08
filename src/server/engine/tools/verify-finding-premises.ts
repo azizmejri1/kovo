@@ -16,6 +16,7 @@
  */
 import {
   attestSiblingRolePremise,
+  rebindServerActionInModel,
   resolveVerifiedRolePremise,
   type VerifiedRolePremise,
 } from '../../discovery/audit/sibling-role-attestation.ts'
@@ -42,6 +43,12 @@ import { buildHostRolePremisesFromPolicy } from '../../verify/inline/live-tenanc
 import {
   bindsThroughCandidate,
   premiseKeyCandidates,
+  registerLiveActionRebinder,
+} from '../../verify/inline/role-premise-projection.ts'
+// C32: the ONE live Server Action write-back (CAM on-demand pairing + REPL `ctx.nextAction`) into attached surfaces.
+export {
+  LIVE_ACTION_PREMISE_REBOUND_EVENT,
+  rebindLiveServerAction,
 } from '../../verify/inline/role-premise-projection.ts'
 import { matchHostRolePremise } from '../../verify/inline/role-premise-matcher.ts'
 
@@ -83,17 +90,33 @@ export interface SessionPolicySurface {
   readonly policyModel: PolicyModel
   readonly mountPrefixes: readonly string[]
 }
+/** A session's attached surface (`base`, its detach identity) and its live view after mid-run Server Action pairings. */
+interface LiveSessionSurface {
+  readonly base: SessionPolicySurface
+  live: SessionPolicySurface
+}
 /** Live run sessions' policy surfaces per repo root (latest attach wins; detached on session release). */
-const sessionPolicies = new Map<string, SessionPolicySurface[]>()
+const sessionPolicies = new Map<string, LiveSessionSurface[]>()
 
-/** Attach a session's policy surface for `repoRoot`; the returned detach is idempotent (called by the session's release). */
+/**
+ * Attach a session's policy surface for `repoRoot`; the returned detach is idempotent (called by the session's release).
+ * The session also registers its live rebinder: a mid-run Server Action pairing (`rebindLiveServerAction`) re-binds the
+ * export's static premises / leads onto `POST <page>#next-action:<id>` in this session's live view (never a re-walk).
+ */
 export function attachSessionPolicySurface(
   repoRoot: string,
   surface: SessionPolicySurface,
 ): () => void {
-  sessionPolicies.set(repoRoot, [...(sessionPolicies.get(repoRoot) ?? []), surface])
+  const entry: LiveSessionSurface = { base: surface, live: surface }
+  sessionPolicies.set(repoRoot, [...(sessionPolicies.get(repoRoot) ?? []), entry])
+  const unregister = registerLiveActionRebinder(repoRoot, pairing => {
+    const res = rebindServerActionInModel(entry.live.policyModel, pairing)
+    if (res.rebound > 0) entry.live = { ...entry.live, policyModel: res.model }
+    return res.rebound
+  })
   return () => {
-    const rest = (sessionPolicies.get(repoRoot) ?? []).filter(s => s !== surface)
+    unregister()
+    const rest = (sessionPolicies.get(repoRoot) ?? []).filter(s => s !== entry)
     if (rest.length) sessionPolicies.set(repoRoot, rest)
     else sessionPolicies.delete(repoRoot)
   }
@@ -107,7 +130,7 @@ function policySurfaceFor(
   repoRoot: string,
   runtimeServerActions?: readonly NextServerActionBinding[],
 ): SessionPolicySurface {
-  const attached = sessionPolicies.get(repoRoot)?.at(-1)
+  const attached = sessionPolicies.get(repoRoot)?.at(-1)?.live
   if (attached) return attached
   const policyModel = extractPolicyModel({
     repoRoot,
@@ -164,15 +187,21 @@ export function autoResolvedRolePremises(
       file: verified.file,
       line: verified.line,
       evidenceSummary: verified.evidenceSummary,
+      // `resolveVerifiedRolePremise` returns a sibling premise only when a verified sibling guard attests it.
+      siblingAttested: verified.kind === 'sibling_handler_premise',
     },
   ])
-  // A GraphQL resolver sibling group also carries its host-attested `scope: 'target'` guard (kernel re-validates it).
+  // A multiplexed sibling group carries its own host-attested `scope: 'target'` guard (kernel re-validates it), which
+  // supersedes the projected target guard of the same group.
   const host = verified.kernelPremise ? [verified.kernelPremise as IntraTenantRolePremise] : []
+  const own = host.length
+    ? built.filter(p => p.kind !== 'whitebox_guard' || p.scope !== 'target')
+    : built
   const rekey = (p: IntraTenantRolePremise): IntraTenantRolePremise =>
     rebound && p.kind === 'schema_role_annotation'
       ? { ...p, operationKey, operationRef: operationKey }
       : { ...p, operationKey }
-  return { premises: [...built, ...host].map(rekey), kind: verified.kind }
+  return { premises: [...own, ...host].map(rekey), kind: verified.kind }
 }
 
 /** Replay view the premise resolver reads (the attacker persona is the router sibling guard's non-self actor subject). */

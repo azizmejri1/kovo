@@ -19,10 +19,12 @@
  *     error is input checking), or its result is discarded (`await call(..);`) / passed to `.use(..)` / returned
  *     (`return call(..)`, a concise arrow body `=> call(..)`) AND every same-named in-repo definition carries a live
  *     deny signal (the helper throws / rejects; an unresolved helper never counts). A definition with no deny exit of
- *     its own still denies when it discards / returns a call to a directly denying helper whose argument list forwards
- *     the very declared parameter (positional slot, or destructured property key) that receives the role-set literal at
- *     the guarded call site: ONE hop, never transitive, purely structural parameter forwarding. A boolean predicate has
- *     no deny exit, so returning it never guards. Assigned and property values are data, never a guard;
+ *     its own still denies when it discards / returns a call to a denying helper whose argument list forwards the very
+ *     declared parameter (positional slot, or destructured property key) that receives the role-set literal at the
+ *     guarded call site: at most `MAX_FORWARD_DEPTH` (2) levels of purely structural parameter forwarding (wrapper ->
+ *     wrapper -> directly denying helper), where an inner wrapper counts only through the argument occupying one of ITS
+ *     forwarded slots; bounded per level, so acyclic by construction. A boolean predicate has no deny exit, so returning
+ *     it never guards. Assigned and property values are data, never a guard;
  *   - a role-keyed object inside an array has no sibling element without a role-set key (`access: [{ roles }, { team }]`
  *     is an OR of grant paths, so the roles alone restrict nobody).
  * Language grammar only, zero target-app identifiers; every scan is bounded by the enclosing statement / file.
@@ -94,6 +96,8 @@ const IDENT_TOKEN_RE = /[A-Za-z_$][\w$]*/g
 const IDENT_ONLY_RE = /^[A-Za-z_$][\w$]*$/
 /** Exit statement of a helper body: `throw`, promise `reject(..)`, or a 401 / 403 status response. */
 const DENY_EXIT_RE = /\bthrow\b|\breject\s*\(|\bstatus\s*[:(]\s*40[13]\b/
+/** Bounded acyclic wrapper-forwarding depth (structural parameter forwarding; 2 = wrapper -> wrapper -> denying helper). */
+const MAX_FORWARD_DEPTH = 2
 
 /** Same-length masking of string / comment contents so bracket balancing never counts quoted or commented text. */
 function maskSource(text: string): string {
@@ -310,15 +314,45 @@ function valueIdents(mk: string, from: number, to: number): Set<string> {
 }
 
 /**
+ * Identifiers referenced as values inside the arguments of the call opened at `open` that occupy a forwarded slot of
+ * `slots`: positional argument `i` for `#i`, or property `k` of an object-literal argument for `.k` (shorthand `{ k }`).
+ */
+function slotArgIdents(
+  mk: string,
+  open: number,
+  close: number,
+  slots: ReadonlySet<string>,
+): Set<string> {
+  const refs = new Set<string>()
+  const add = (t: string): void => {
+    for (const r of valueIdents(t, 0, t.length)) refs.add(r)
+  }
+  for (const [i, arg] of topLevelParts(mk, open + 1, close).entries()) {
+    if (slots.has(`#${i}`)) add(arg)
+    else if (arg.startsWith('{') && arg.endsWith('}')) {
+      for (const prop of topLevelParts(arg, 1, arg.length - 1)) {
+        const cut = bindingCut(prop),
+          key = prop.slice(0, cut).trim()
+        if (IDENT_ONLY_RE.test(key) && slots.has(`.${key}`))
+          add(prop[cut] === ':' ? prop.slice(cut + 1) : key)
+      }
+    }
+  }
+  return refs
+}
+
+/**
  * Parameter slots unit `u` (live lines `ls`) forwards into a discarded / returned call to a directly denying in-repo
- * helper (`direct`): a slot counts when its declared binding is referenced as a value in that call's argument list.
- * Fail-closed: a unit whose first parameter list is not immediately followed by its body (`=>` / `{` / return type), or
- * holds an unresolvable parameter shape, forwards nothing.
+ * helper (`direct`: a slot counts when its declared binding is referenced as a value anywhere in that call's argument
+ * list) or to a delegating helper of a previous hop level (`via`: only through the argument occupying one of ITS
+ * forwarded slots, `slotArgIdents`). Fail-closed: a unit whose first parameter list is not immediately followed by its
+ * body (`=>` / `{` / return type), or holds an unresolvable parameter shape, forwards nothing.
  */
 function forwardedSlots(
   ls: readonly string[],
   u: CallArgUnitLike,
   direct: ReadonlyMap<string, boolean>,
+  via: ReadonlyMap<string, ReadonlySet<string>>,
 ): Set<string> {
   const out = new Set<string>()
   const mk = maskSource(ls.slice(u.start - 1, u.end).join('\n'))
@@ -334,13 +368,16 @@ function forwardedSlots(
   for (const m of mk.slice(p1 + 1).matchAll(CALL_SITE_RE)) {
     const at = p1 + 1 + m.index,
       open = at + m[0].length - 1
-    if (m[1] === u.name || direct.get(m[1]!) !== true) continue
+    const viaSlots = direct.get(m[1]!) === true ? undefined : via.get(m[1]!)
+    if (m[1] === u.name || (direct.get(m[1]!) !== true && !viaSlots?.size)) continue
     const head = chainStart(mk, at),
       lead = mk.slice(statementStart(mk, head), head)
     if (!DISCARDED_LEAD_RE.test(lead) && !RETURNED_LEAD_RE.test(lead)) continue
     const close = closeOf(mk, open)
     if (close < 0) continue
-    const refs = valueIdents(mk, open + 1, close)
+    const refs = viaSlots
+      ? slotArgIdents(mk, open, close, viaSlots)
+      : valueIdents(mk, open + 1, close)
     for (const [slot, name] of bindings) if (refs.has(name)) out.add(slot)
   }
   return out
@@ -391,17 +428,23 @@ export function collectCallArgRoleGuards<U extends CallArgUnitLike>(
     if (list) list.push(u)
     else byFile.set(u.file, [u])
   }
-  // One bounded hop over the DIRECT deny map: a delegating definition (no deny exit of its own) denies only through the
-  // parameter slots it forwards into a discarded / returned call to a directly denying helper; the slots of every
-  // same-named delegating definition intersect (a directly denying definition admits every slot).
+  // Bounded acyclic forwarding over the DIRECT deny map, MAX_FORWARD_DEPTH levels: a delegating definition (no deny exit
+  // of its own) denies only through the parameter slots it forwards into a discarded / returned call to a directly
+  // denying helper, or (level >= 2) into a forwarded slot of a helper resolved at an EARLIER level (snapshot per level,
+  // so a level never feeds itself). Per level the slots of every same-named delegating definition intersect (a directly
+  // denying definition admits every slot); a name already resolved with a non-empty slot set is never recomputed.
   const hop = new Map<string, ReadonlySet<string>>()
-  for (const u of units) {
-    if (denies.get(u.name) === true || denyExit(u)) continue
-    const slots = forwardedSlots(liveLines(u.file), u, denies),
-      prev = hop.get(u.name)
-    hop.set(u.name, prev ? new Set([...prev].filter(x => slots.has(x))) : slots)
+  for (let level = 1; level <= MAX_FORWARD_DEPTH; level += 1) {
+    const next = new Map<string, ReadonlySet<string>>()
+    for (const u of units) {
+      if (denies.get(u.name) === true || hop.get(u.name)?.size || denyExit(u)) continue
+      const slots = forwardedSlots(liveLines(u.file), u, denies, hop),
+        prev = next.get(u.name)
+      next.set(u.name, prev ? new Set([...prev].filter(x => slots.has(x))) : slots)
+    }
+    for (const [name, slots] of next) hop.set(name, slots)
   }
-  /** The call-site role set reaches a forwarded slot of a 1-hop delegating callee (positional or direct object key). */
+  /** The call-site role set reaches a forwarded slot of a delegating callee (positional or direct object key). */
   const viaHop = (
     mk: string,
     call: EnclosingCall,
