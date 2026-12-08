@@ -93,7 +93,7 @@ export const EMIT_BLUEPRINT_TOOL = {
     `evaluator): vulnClass and defect.oracle ${TEMPLATE_EVAL_ORACLE} (${EXPRESSION_EVAL_ORACLE} for expression ` +
     'languages), proveMethod injection (host compute_expr bounded arithmetic canary evaluation), requestTemplate ' +
     'carrying the exact parameter where it travels.',
-  // Lazy: the recipe module reads `BLUEPRINT_PROOF_PATHS` through this module, so the schema binds at first use.
+  // Lazy: the recipe schema is bound at first use rather than at module evaluation.
   get parameters(): typeof CAM_RECIPE_JSON_SCHEMA {
     return CAM_RECIPE_JSON_SCHEMA
   },

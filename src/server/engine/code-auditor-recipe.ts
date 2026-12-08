@@ -17,8 +17,7 @@ import {
 import { NON_AUTHZ_ORACLE_IDS } from '../verify/compiler/non-authz-trace-verify.ts'
 import { HOST_CLAIM_ORACLES, WITNESS_KERNEL_ORACLES } from '../verify/compiler/trace-to-kernel.ts'
 import { NON_AUTHZ_PROVE_SDK_METHODS } from '../verify/script/plain-reproducer-shim.ts'
-import { BLUEPRINT_PROOF_PATHS } from './code-auditor-emit.ts'
-import { posixRepoPath } from './code-auditor-missions.ts'
+import { BLUEPRINT_PROOF_PATHS, posixRepoPath } from './code-auditor-missions.ts'
 
 export const CAM_RECIPE_SCHEMA_ID = 'kovo.cam.recipe/v1' as const
 export const CAM_RECIPE_TRANSPORTS = Object.freeze([

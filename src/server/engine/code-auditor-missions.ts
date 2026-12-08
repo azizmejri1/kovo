@@ -379,6 +379,17 @@ const targetLine = (t: CodeAuditorMissionTarget): string =>
     .filter(Boolean)
     .join(' ')
 
+/** Stateful byte-budget admitter: each line that fits (UTF-8 bytes + newline) consumes `budget`; others are rejected. */
+export function kickoffBudgetFitter(budget: number): (line: string) => boolean {
+  let room = budget
+  return line => {
+    const size = Buffer.byteLength(line, 'utf8') + 1
+    if (size > room) return false
+    room -= size
+    return true
+  }
+}
+
 /** Render one mission's kickoff (`<= CODE_AUDITOR_POOL_BOUNDS.kickoffBytes`), citing only contracts / refutations touching its files. */
 export function renderMissionKickoff(
   mission: CodeAuditorMission,
@@ -403,13 +414,9 @@ export function renderMissionKickoff(
     ...refuted.map(p => `- ${p.vulnClass} @ ${at(p.sinkFile)}${p.reason ? `: ${p.reason}` : ''}`),
   ]
   // Reserve room for the omission notice so a trimmed kickoff always says so.
-  let room = CODE_AUDITOR_POOL_BOUNDS.kickoffBytes - KICKOFF_NOTICE_RESERVE_BYTES
-  const kept = lines.filter(line => {
-    const size = Buffer.byteLength(line, 'utf8') + 1
-    if (size > room) return false
-    room -= size
-    return true
-  })
+  const kept = lines.filter(
+    kickoffBudgetFitter(CODE_AUDITOR_POOL_BOUNDS.kickoffBytes - KICKOFF_NOTICE_RESERVE_BYTES),
+  )
   const omitted = lines.length - kept.length
   const tail = omitted > 0 ? `\n(${omitted} line(s) omitted for the kickoff budget)` : ''
   const kickoff = `${kept.join('\n')}${tail}`

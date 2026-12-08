@@ -32,6 +32,7 @@ import { RELATION_LENS_IDS } from './code-auditor-lenses.ts'
 import {
   planCodeAuditorMissions,
   posixRepoPath,
+  kickoffBudgetFitter,
   renderMissionKickoff,
   type CamRouteRecord,
   type CodeAuditorMission,
@@ -333,13 +334,7 @@ export function renderCamKickoff(
     actionSection(state, mission, knowledge),
     callchainSection(state, mission, knowledge),
   ]
-  let room = Math.max(0, CODE_AUDITOR_POOL_BOUNDS.kickoffBytes - base.bytes)
-  const fits = (line: string): boolean => {
-    const size = Buffer.byteLength(line, 'utf8') + 1
-    if (size > room) return false
-    room -= size
-    return true
-  }
+  const fits = kickoffBudgetFitter(Math.max(0, CODE_AUDITOR_POOL_BOUNDS.kickoffBytes - base.bytes))
   const out: string[] = [base.kickoff]
   const packed: Record<KickoffSection['id'], number> = { mounts: 0, actions: 0, callchains: 0 }
   const omitted: Record<KickoffSection['id'], number> = { mounts: 0, actions: 0, callchains: 0 }
